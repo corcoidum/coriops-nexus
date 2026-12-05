@@ -24,5 +24,5 @@ app = ["web/templates/*.html", "web/static/*.css", "web/static/*.js"]
 include = ["app*"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests/prototype"]
+testpaths = ["tests/prototype", "tests/pdf_worker"]
 addopts = "-ra"

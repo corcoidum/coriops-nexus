@@ -62,3 +62,19 @@ jobs:
         run: |
           docker build -f Dockerfile.prototype -t coriops-nexus-prototype:local .
           python scripts/verify_backup.py
+
+  # 원내 서버는 Windows다. DB 없이 도는 PDF 추출 시험만 Windows에서 돌린다(PostgreSQL 서비스 컨테이너 미지원).
+  pdf-windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: 의존성 설치
+        run: python -m pip install '.[test]'
+      - name: PDF 추출 시험 (pytest, DB 없음)
+        run: python -m pytest -q tests/pdf_worker
