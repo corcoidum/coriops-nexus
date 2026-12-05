@@ -29,7 +29,9 @@ def service():
     candidates.append(Candidate("PATH.L04", "exam", uuid4(), "other", now))
     engine = TaskEngine(MemoryTaskStore(), RuleBook.load(), lambda _: candidates, clock)
     engine.run()
-    return TaskDashboardService(engine, lambda t: "/dashboard?selected_id=" + str(t.subject_id), nullcontext)
+    return TaskDashboardService(
+        engine, lambda tasks: {t.id: f"/dashboard?selected_id={t.subject_id}" for t in tasks}, nullcontext,
+    )
 
 
 def test_role_union_counts_and_boundary(service):
@@ -68,11 +70,22 @@ def test_other_role_is_forbidden_and_reason_is_required(service):
     assert service.snapshot(actor("NURSE"), "done")["rows"][0]["task"].status == "DISMISSED"
 
 
-def test_task_links_and_http_filters():
+def test_task_links_and_http_filters(monkeypatch):
     app = create_app(ManualDashboardService(clock=FixedClock()))
+    task_service = app.state.task_service
+    original = task_service.sources
+    batches = []
+
+    def sources(tasks):
+        batches.append(tasks)
+        return original(tasks)
+
+    monkeypatch.setattr(task_service, "sources", sources)
     with TestClient(app) as client:
         assert 'href="/tasks"' in client.get("/").text
+        assert batches == []
         page = client.get("/tasks")
+        assert len(batches) == 1 and len(batches[0]) > 1
         assert page.status_code == 200 and "내 역할의 할 일" in page.text
         assert "테스트환자" not in page.text
         for row in app.state.task_service.snapshot(actor("NURSE", "ADMIN", "DOCTOR"))["rows"]:

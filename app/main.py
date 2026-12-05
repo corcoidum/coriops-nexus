@@ -56,7 +56,7 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
     app = FastAPI(title="CoriOps Nexus · 조직검체 장부", docs_url=None, redoc_url=None, openapi_url=None)
     service = service or default_service()
     app.state.dashboard_service = service
-    app.state.task_service = TaskDashboardService(service.tasks, service.task_source, service.transaction)
+    app.state.task_service = TaskDashboardService(service.tasks, service.task_sources, service.transaction)
     app.state.recalls = RecallRegistry(service.clock)
     app.state.recalls.register("ENDOSCOPY", service.recall_items)
     if service.persistent:
