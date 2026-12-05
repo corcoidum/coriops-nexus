@@ -23,7 +23,8 @@ from .ledger import load_policy
 from .model import LabCase
 
 
-CONFIG = Path(__file__).resolve().parents[3] / "config/lab_pdf.yaml"
+ROOT = Path(__file__).resolve().parents[3]
+CONFIG = ROOT / "config/lab_pdf.yaml"
 
 
 @dataclass(frozen=True, repr=False)
@@ -110,8 +111,9 @@ def extract_pdf(data: bytes, limits: dict) -> str:
     if not data.startswith(b"%PDF-"):
         raise UserError("PDF 파일 형식을 확인해 주세요.", 422)
     try:
+        # 서버를 어느 폴더에서 띄워도 같은 app 패키지를 찾도록 실행 위치를 저장소 루트로 고정한다.
         result = subprocess.run([sys.executable, "-m", "app.modules.screening_lab.pdf_worker"], input=data,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=ROOT,
                                 timeout=limits["timeout_seconds"], check=False)
         if result.returncode != 0:
             raise ValueError()
