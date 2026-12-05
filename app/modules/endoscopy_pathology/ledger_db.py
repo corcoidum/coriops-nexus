@@ -10,9 +10,9 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import (
     CheckConstraint, Column, Date, DateTime, ForeignKey, Integer, MetaData, Table, Text,
-    UniqueConstraint, create_engine, delete, insert, select, update,
+    UniqueConstraint, any_, cast, create_engine, delete, insert, select, update,
 )
-from sqlalchemy.dialects.postgresql import JSONB, UUID as PgUUID, insert as pg_insert
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID as PgUUID, insert as pg_insert
 from sqlalchemy.engine import Engine
 
 from app.kernel.patients import PatientConflict, ensure_patient, patients
@@ -143,6 +143,7 @@ followups = Table(
 
 class LedgerStore(Protocol):
     def entries(self) -> list[LedgerEntry]: ...
+    def entry_kinds(self, entry_ids: set[UUID]) -> dict[UUID, str]: ...
     def handoffs(self) -> list[Handoff]: ...
     def imports(self) -> list[ImportBatch]: ...
     def exports(self) -> list[ExportRecord]: ...
@@ -166,6 +167,9 @@ class MemoryStore:
 
     def entries(self) -> list[LedgerEntry]:
         return list(self._entries.values())
+
+    def entry_kinds(self, entry_ids: set[UUID]) -> dict[UUID, str]:
+        return {entry_id: self._entries[entry_id].kind for entry_id in entry_ids & self._entries.keys()}
 
     def handoffs(self) -> list[Handoff]:
         return list(self._handoffs)
@@ -300,6 +304,15 @@ class PostgresStore:
     def entries(self) -> list[LedgerEntry]:
         with database_connection(self._engine) as connection:
             return [_from_row(row) for row in connection.execute(_entries_query())]
+
+    def entry_kinds(self, entry_ids: set[UUID]) -> dict[UUID, str]:
+        if not entry_ids:
+            return {}
+        # 화면의 검사 ID만 UUID 배열 한 개로 전달한다. 환자 테이블을 읽지 않는다.
+        ids = cast(list(entry_ids), ARRAY(PgUUID(as_uuid=True)))
+        query = select(exams.c.id, exams.c.kind).where(exams.c.id == any_(ids))
+        with database_connection(self._engine) as connection:
+            return dict(connection.execute(query).tuples().all())
 
     def handoffs(self) -> list[Handoff]:
         columns = [handoffs.c[name] for name in ("id", "handed_at", "registered_by", "handed_by",

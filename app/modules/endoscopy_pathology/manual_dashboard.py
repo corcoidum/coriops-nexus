@@ -26,7 +26,7 @@ import yaml
 from app.kernel.calendar import ClinicCalendar
 from app.kernel.clock import Clock, SystemClock
 from app.kernel.database import on_rollback, transaction as database_transaction
-from app.kernel.tasks import MemoryTaskStore, PostgresTaskStore, RuleBook, TaskEngine, TaskStore
+from app.kernel.tasks import MemoryTaskStore, PostgresTaskStore, RuleBook, Task, TaskEngine, TaskStore
 from app.kernel.recall import RecallItem
 from app.kernel.web import UserError
 
@@ -206,13 +206,11 @@ class ManualDashboardService:
         """그 검사가 속한 장부 화면 주소(조직검체 /dashboard, CLO /clo, 분변잠혈 /fobt)."""
         return self._config.ledger_path(self._get(entry_id).kind)
 
-    def task_source(self, task) -> str | None:
-        if task.subject_type != "exam":
-            return None
-        try:
-            return f"{self.ledger_path_of(task.subject_id)}?selected_id={task.subject_id}"
-        except UserError:
-            return None
+    def task_sources(self, tasks: list[Task]) -> dict[UUID, str]:
+        exams = {task.id: task.subject_id for task in tasks if task.subject_type == "exam"}
+        kinds = self._store.entry_kinds(set(exams.values()))
+        return {task_id: f"{self._config.ledger_path(kinds[entry_id])}?selected_id={entry_id}"
+                for task_id, entry_id in exams.items() if entry_id in kinds}
 
     def recall_items(self) -> list[RecallItem]:
         return [RecallItem("ENDOSCOPY", entry.id, entry.followup_due, entry.followup_done_on,
