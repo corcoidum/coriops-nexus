@@ -1,0 +1,137 @@
+"""격리된 장부 컨테이너에서 로그인·접수·엑셀 출력·접속기록을 확인한다."""
+
+from datetime import datetime, timedelta, timezone
+from http.client import HTTPConnection
+from http.cookies import SimpleCookie
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+from tempfile import TemporaryDirectory
+import time
+from urllib.parse import urlencode
+from uuid import uuid4
+from zipfile import ZipFile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+HOST, PORT = "127.0.0.1", 8766  # docker-compose.ledger.yml의 로컬 게시 주소
+USERNAME = "ci-smoke"
+CHART = "T-SMOKE0001"
+KST = timezone(timedelta(hours=9))
+CSRF = re.compile(r'name="csrf_token" value="([^"]+)"')
+
+
+class Client:
+    def __init__(self) -> None:
+        self.cookies = SimpleCookie()
+
+    def request(self, path: str, form: dict[str, str] | None = None) -> tuple[int, str, str]:
+        headers = {}
+        if "coriops_session" in self.cookies:
+            # 실제 사용자 세션과 분리된 루프백 HTTP 시험에서만 Secure 쿠키를 직접 전달한다.
+            headers["Cookie"] = self.cookies["coriops_session"].output(header="")
+        if form is not None:
+            headers.update({"Origin": f"http://{HOST}:{PORT}", "Content-Type": "application/x-www-form-urlencoded"})
+        connection = HTTPConnection(HOST, PORT, timeout=5)
+        try:
+            connection.request("GET" if form is None else "POST", path,
+                               body=None if form is None else urlencode(form), headers=headers)
+            response = connection.getresponse()
+            for name, value in response.getheaders():
+                if name.lower() == "set-cookie":
+                    self.cookies.load(value)
+            return response.status, response.getheader("Location", ""), response.read().decode("utf-8")
+        finally:
+            connection.close()
+
+    def check(self, path: str, expected: int, form: dict[str, str] | None = None) -> tuple[str, str]:
+        status, location, page = self.request(path, form)
+        if status != expected:
+            raise RuntimeError(f"{path}: HTTP {expected}를 기대했지만 {status}을 받았습니다.")
+        return location, page
+
+    def csrf(self, path: str) -> str:
+        _, page = self.check(path, 200)
+        token = CSRF.search(page)
+        if token is None:
+            raise RuntimeError(f"{path}: CSRF 토큰 없음")
+        return token.group(1)
+
+
+def wait_for_login(client: Client) -> None:
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        try:
+            if client.request("/login")[0] == 200:
+                return
+        except OSError:
+            pass
+        time.sleep(1)
+    raise RuntimeError("합성 장부 컨테이너의 로그인 화면이 열리지 않았습니다.")
+
+
+def verify(client: Client, password: str, export_dir: Path) -> None:
+    redirect, _ = client.check("/login", 303, {"username": USERNAME, "password": password})
+    if redirect != "/account/password" or "coriops_session" not in client.cookies:
+        raise RuntimeError("첫 로그인에 세션 발급과 비밀번호 변경이 필요합니다.")
+    new_password = secrets.token_hex(24)
+    client.check("/account/password", 303, {"csrf_token": client.csrf("/account/password"),
+                 "current": password, "new": new_password, "confirm": new_password})
+    client.check("/", 200)
+
+    today = datetime.now(KST).date().isoformat()
+    client.check("/ledger/register", 303, {"csrf_token": client.csrf("/dashboard?new=1"),
+                 "kind": "BIOPSY", "chart_no": CHART, "patient_name": "테스트환자",
+                 "exam_date": today, "procedure_type": "stomach", "specimen_count": "2"})
+    redirect, _ = client.check("/ledger/export", 303, {"csrf_token": client.csrf("/ledger/excel")})
+    files = list(export_dir.glob("*.xlsx"))
+    if "notice=exported" not in redirect or len(files) != 1:
+        raise RuntimeError("합성 엑셀 파일 하나가 생성되어야 합니다.")
+    with ZipFile(files[0]) as export:
+        if "xl/workbook.xml" not in export.namelist() or export.testzip() is not None:
+            raise RuntimeError("내보낸 엑셀 파일에 오류가 있습니다.")
+
+    _, page = client.check(f"/privacy/access-logs?actor={USERNAME}", 200)
+    rows = re.findall(r"<tr><td>\d+</td>(.*?)</tr>", page, re.S)
+    cells = [re.findall(r"<td[^>]*>(.*?)</td>", row, re.S) for row in rows]
+    actions = {(row[3], row[4]) for row in cells if len(row) == 8 and row[1] == USERNAME and row[7] == "OK"}
+    recorded_actions = {action for action, _ in actions}
+    if "해시 체인 일치" not in page or ("등록", CHART) not in actions or not {"로그인", "엑셀 출력"} <= recorded_actions:
+        raise RuntimeError("합성 계정의 로그인·접수·출력 기록 또는 해시 체인을 확인하지 못했습니다.")
+
+
+def main() -> None:
+    project = f"coriops-ledger-smoke-{uuid4().hex[:10]}"
+    with TemporaryDirectory(prefix=project + "-") as temp:
+        directory = Path(temp)
+        exports = directory / "exports"
+        exports.mkdir(mode=0o700)
+        override = directory / "smoke.yml"
+        # Linux bind mount에 쓰는 계정을 호스트 실행자와 맞춘다. 출력 폴더 권한은 넓히지 않는다.
+        uid, gid = getattr(os, "getuid", lambda: 0)(), getattr(os, "getgid", lambda: 0)()
+        override.write_text(f'services:\n  ledger:\n    user: "{uid}:{gid}"\n', encoding="utf-8")
+        env = dict(os.environ, CORIOPS_DB_PASSWORD=secrets.token_hex(24), CORIOPS_EXPORT_HOST_DIR=str(exports))
+        empty_env = directory / "smoke.env"
+        empty_env.touch()
+        compose = ["docker", "compose", "--env-file", str(empty_env), "-p", project,
+                   "-f", "docker-compose.ledger.yml", "-f", str(override)]
+        try:
+            subprocess.run([*compose, "up", "--build", "-d", "--wait", "--wait-timeout", "120"],
+                           cwd=ROOT, env=env, check=True)
+            client = Client()
+            wait_for_login(client)
+            password = secrets.token_hex(24)
+            subprocess.run([*compose, "exec", "-T", "ledger", "python", "-m", "app.manage", "create-staff",
+                            "--username", USERNAME, "--display-name", "테스트 담당자", "--roles", "DOCTOR,PRIVACY_OFFICER"],
+                           cwd=ROOT, env=env, input=f"{password}\n{password}\n", text=True, check=True)
+            verify(client, password, exports)
+        finally:
+            # 이번 실행이 만든 프로젝트의 합성 DB 볼륨과 네트워크만 정리한다.
+            subprocess.run([*compose, "down", "-v", "--timeout", "5"], cwd=ROOT, env=env, check=True)
+    print("합성 장부 스모크 테스트 통과")
+
+
+if __name__ == "__main__":
+    main()
