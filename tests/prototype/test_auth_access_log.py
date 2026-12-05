@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from pathlib import Path
+from threading import Event
 
 from alembic import command
 from alembic.config import Config
@@ -639,6 +641,52 @@ def test_lab_nurse_can_register_but_not_result_and_repeat_intake_is_idempotent(p
         assert lab_result(client, token, case.id).status_code == 403
         assert "조회 가능한 기록" in client.get(f"/lab?selected_id={case.id}").text
         assert client.post("/lab/cases", data={"chart_no": "T-L0103"}).status_code == 403
+
+
+@pytest.mark.parametrize("persistent", [False, True], ids=["memory", "postgres"])
+def test_lab_serializes_result_through_audit_and_commit(request, clock, persistent):
+    store = PostgresLabStore(request.getfixturevalue("clean")) if persistent else None
+    lab = LabDashboardService(clock=clock, store=store)
+    day = date(2026, 11, 5)
+    case_id = lab.register(chart_no="T-L0101", patient_name="테스트혈액", received_date=day,
+                           exam_kinds=["일반검진6종"], registered_by="테스트접수")
+    wrote_result = Event()
+    second_started = Event()
+    finish_audit = Event()
+
+    def save_first():
+        with lab.transaction():
+            lab.enter_result(case_id, report_ref="TEST-LAB-FIRST", report_date=day,
+                             rows=[("AST", "52", "H")], qualitative={}, no_flagged=False, entered_by="테스트직원1")
+            wrote_result.set()
+            assert finish_audit.wait(10)
+            assert lab.subject_of(case_id) == "T-L0101"
+
+    def save_second():
+        second_started.set()
+        from app.kernel.web import UserError
+        with pytest.raises(UserError) as error:
+            with lab.transaction():
+                lab.enter_result(case_id, report_ref="TEST-LAB-SECOND", report_date=day,
+                                 rows=[("AST", "53", "H")], qualitative={}, no_flagged=False, entered_by="테스트직원2")
+        return error.value.status_code
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(save_first)
+        try:
+            assert wrote_result.wait(10)
+            # 첫 요청이 접속기록을 남기기 전에 다른 요청에 서비스 잠금이 넘어가면 안 된다.
+            acquired = lab._lock.acquire(blocking=False)
+            if acquired:
+                lab._lock.release()
+            assert not acquired
+            second = executor.submit(save_second)
+            assert second_started.wait(10)
+        finally:
+            finish_audit.set()
+        first.result(timeout=10)
+        assert second.result(timeout=10) == 409
+    assert lab.case(case_id).record.report_ref == "TEST-LAB-FIRST"
 
 
 def test_lab_optimistic_updates_do_not_overwrite_concurrent_change(parts, clock):

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import date
 from threading import RLock
@@ -57,8 +58,12 @@ class LabDashboardService:
     def persistent(self) -> bool:
         return self._store.persistent
 
+    @contextmanager
     def transaction(self):
-        return self._store.transaction()
+        # 조회와 같은 순서로 서비스 잠금을 먼저 잡고, 접속기록과 저장이 확정될 때까지 유지한다.
+        with self._lock:
+            with self._store.transaction():
+                yield
 
     def now(self):
         return self._clock.now()
@@ -169,7 +174,7 @@ class LabDashboardService:
         with self._lock:
             case = self._get(case_id)
             if case.stage != "RESULT_PENDING":
-                raise UserError("결과 입력 대기 항목에서 입력해 주세요.")
+                raise UserError("이미 결과가 입력됐습니다. 새로 고친 뒤 확인해 주세요.", 409)
             name = self._name(entered_by, "입력한 직원")
             ref = report_ref.strip()
             if not ref or len(ref) > REF_MAX:
