@@ -4,7 +4,7 @@
 >
 > CoriOps Nexus는 의원의 실제 업무 흐름과 규칙에 맞춘 **원내 맞춤형 Clinic Operations Platform**이다. 의원에 흩어진 데이터와 업무 규칙을 연결하고, 놓치면 안 되는 후속 업무를 찾아내고 추적한다.
 
-- **업무 범위:** Endoscopy Scheduling(내시경 예약), Pathology / Specimen(병리·검체), Lab, Screening(검진), BMD / Vaccine / Recall, Task Center, Audit.
+- **업무 범위:** Endoscopy Scheduling(내시경 예약, ESops OS가 맡음·A39), Pathology / Specimen(병리·검체), Lab, Screening(검진), BMD / Vaccine / Recall, Task Center, Audit.
 - **공통 기반·확장 범위:** PostgreSQL / Ontology, Rule Engine, Task Engine, 향후 AI Agent Tool Layer.
 - **명시적 비범위:** PACS, DICOM storage/viewer(영상 저장·뷰어), EMR replacement(EMR 대체), insurance billing(보험 청구), prescription(처방), automated diagnosis(자동 진단).
 
@@ -139,6 +139,19 @@
 - 접속기록 외부 체크포인트, DB 계정 분리(app·migrator·backup)
 - 암호화 백업·복원 합성 리허설 구현(A37). 실제 원내 백업 경로·최소 권한 계정·키 담당·복원 시간은 OPS 확인이 남음
 - 원장 결재: 엑셀 출력 허용(P12 개정, D10), 보관기간(Q06), 권한표(Q01)
+
+### Stage P — 1월 병행 운영 (A40)
+
+2027년 1월 중 조직검체·CLO·혈액 장부를 기존 엑셀과 함께 입력하는 병행 운영을 시작한다. 실데이터는 아래 선행 조건이 모두 끝난 뒤에만 넣는다.
+
+- **선행 조건:** 위 "보안 단계와 함께 가야 하는 일"의 네 항목
+  - 원내 HTTPS와 업무 PC IP 허용 대역
+  - 접속기록 외부 체크포인트, DB 계정 분리
+  - 실제 원내 백업 경로·최소 권한 계정·키 담당·복원 시간 확인
+  - 원장 결재(엑셀 출력 P12·D10, 보관기간 Q06, 권한표 Q01)
+- **병행 방법:** 같은 건을 엑셀과 Nexus에 모두 입력하고, 매일 마감 때 장부별 대조 출력으로 차이를 확인한다. 차이는 원인과 함께 기록한다.
+- **완료 조건:** 2주 연속 설명되지 않은 엑셀·DB 차이 0건, Nexus가 먼저 찾은 누락 건수 기록, 원장이 엑셀 입력 중단 여부를 결정한다.
+- **하지 않는 것:** ESops OS 연동(A39의 후속 결정 뒤), 검진 F/U(Stage D), 새 Recall 종류.
 
 ## 6. Privacy & Security 등급
 
