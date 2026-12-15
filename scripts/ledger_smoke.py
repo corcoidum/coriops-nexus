@@ -127,6 +127,10 @@ def main() -> None:
                             "--username", USERNAME, "--display-name", "테스트 담당자", "--roles", "DOCTOR,PRIVACY_OFFICER"],
                            cwd=ROOT, env=env, input=f"{password}\n{password}\n", text=True, check=True)
             verify(client, password, exports)
+        except Exception:
+            # 정리하면 컨테이너와 함께 서버 오류 기록도 사라지므로, 실패 원인을 먼저 남긴다.
+            subprocess.run([*compose, "logs", "--no-color", "--tail", "200"], cwd=ROOT, env=env, check=False)
+            raise
         finally:
             # 이번 실행이 만든 프로젝트의 합성 DB 볼륨과 네트워크만 정리한다.
             subprocess.run([*compose, "down", "-v", "--timeout", "5"], cwd=ROOT, env=env, check=True)
