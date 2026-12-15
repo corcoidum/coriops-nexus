@@ -19,12 +19,15 @@ from app.main import create_app
 from app.manage import main as manage_main
 from app.modules.endoscopy_pathology.ledger_db import PostgresStore, database_url
 from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
-from ledger_helpers import FixedClock
+from app.modules.screening_lab.dashboard import LabDashboardService
+from app.modules.screening_lab.store import PostgresLabStore
+from ledger_helpers import FixedClock, biopsy_row, workbook_bytes
 
 ROOT = Path(__file__).resolve().parents[2]
 PASSWORD = "합성-비밀번호-0001"
-ALL_TABLES = ("access_log_reviews", "access_logs", "auth_sessions", "permission_history", "staff_roles", "staff",
-              "ledger_entries", "ledger_exports", "ledger_import_batches", "ledger_handoffs")
+ALL_TABLES = ("tasks", "rule_runs", "rules", "access_log_reviews", "access_logs", "auth_sessions", "permission_history", "staff_roles", "staff",
+              "followups", "doctor_reviews", "exam_results", "specimens", "exams", "patients", "ledger_exports",
+              "ledger_import_batches", "ledger_handoffs")
 
 
 def alembic_config() -> Config:
@@ -88,6 +91,121 @@ def csrf(client) -> str:
 def logs(engine):
     with engine.connect() as connection:
         return connection.execute(select(access_logs).order_by(access_logs.c.sequence_no)).all()
+
+
+def test_task_close_is_audited_atomic_and_role_checked(parts, clock, monkeypatch):
+    app, auth, logger, service = parts
+    make_staff(auth, "tasknurse", ["NURSE"])
+    make_staff(auth, "taskadmin", ["ADMIN"])
+    entry_id = service.register("BIOPSY", "T-0910", "테스트할일", date(2026, 11, 4),
+                                procedure_type="stomach", specimen_count="1")
+    service.tasks.run()
+    task = next(t for t in service.tasks.store.tasks() if t.rule_id == "PATH.L01")
+    path = f"/tasks/{task.id}/close"
+    with client_for(app) as client:
+        login(client, "taskadmin")
+        response = client.post(path, data={"status": "DONE", "csrf_token": csrf(client)})
+        assert response.status_code == 403
+    original = logger.record
+    def fail(**kwargs):
+        original(**kwargs)
+        if kwargs["target_type"] == "task_close":
+            raise RuntimeError("SYNTHETIC_AUDIT_FAILURE")
+    with client_for(app) as client:
+        login(client, "tasknurse")
+        token = csrf(client)
+        before = len(logs(service.engine))
+        monkeypatch.setattr(logger, "record", fail)
+        with pytest.raises(RuntimeError):
+            client.post(path, data={"status": "DONE", "csrf_token": token})
+        assert next(t for t in service.tasks.store.tasks() if t.id == task.id).status == "OPEN"
+        assert len(logs(service.engine)) == before
+        monkeypatch.setattr(logger, "record", original)
+        response = client.post(path, data={"status": "DONE", "csrf_token": token}, follow_redirects=False)
+        assert response.status_code == 303
+        assert next(t for t in service.tasks.store.tasks() if t.id == task.id).resolved_by == "tasknurse"
+        assert service.subject_of(entry_id) == "T-0910"
+        assert client.post(path, data={"status": "DONE", "csrf_token": token}).status_code == 409
+
+
+@pytest.mark.parametrize("operation,target", [
+    ("register", "ledger_entry"), ("handoff", "ledger_handoff"), ("receive", "ledger_result"),
+    ("decide", "ledger_decision"), ("bulk", "ledger_decision_bulk"), ("followup", "ledger_followup"),
+    ("import", "excel_commit"), ("export", "excel_export"), ("export_followups", "followup_list"),
+    ("export_paper", "paper_ledger"),
+])
+def test_audit_failure_rolls_back_business_tasks_and_outputs(parts, clean, tmp_path, monkeypatch, operation, target):
+    app, auth, logger, service = parts
+    make_staff(auth, "atomicdoctor", ["DOCTOR"])
+    day = date(2026, 11, 5)
+    entry_ids = []
+    if operation not in {"register", "import"}:
+        count = 2 if operation == "bulk" else 1
+        for index in range(count):
+            entry_ids.append(service.register("BIOPSY", f"T-94{index:02}", "테스트원자성", day,
+                                               procedure_type="stomach", specimen_count="1"))
+        if operation not in {"handoff", "export", "export_paper"}:
+            service.handoff("테스트접수", "테스트인계", "테스트수령", count)
+        if operation in {"decide", "bulk", "followup", "export_followups"}:
+            for index, entry_id in enumerate(entry_ids):
+                service.receive(entry_id, f"T94000{index}", "H#1", "합성 위치")
+        if operation in {"followup", "export_followups"}:
+            service.decide(entry_ids[0], "required", date(2026, 11, 20), actor="atomicdoctor")
+    token = None
+    if operation == "import":
+        content = workbook_bytes(biopsy=[biopsy_row(day, "T9499999", "T-9499", "테스트가져오기")])
+        token = service.preview_import(content)
+    paths = {
+        "register": ("/ledger/register", {"kind": "BIOPSY", "chart_no": "T-9498", "patient_name": "테스트신규",
+                                         "exam_date": day.isoformat(), "procedure_type": "stomach", "specimen_count": "1"}),
+        "handoff": ("/ledger/handoff", {"registered_by": "테스트접수", "handed_by": "테스트인계",
+                                        "receiver_name": "테스트수령", "confirmed_count": "1"}),
+        "bulk": ("/ledger/bulk-decide", {"entry_ids": [str(i) for i in entry_ids], "reason": "합성 원장 지시"}),
+        "import": ("/ledger/import/commit", {"token": token}),
+        "export": ("/ledger/export", {}),
+        "export_followups": ("/ledger/export/followups", {}),
+        "export_paper": ("/ledger/paper/export", {}),
+    }
+    if operation in {"receive", "decide", "followup"}:
+        action, data = {
+            "receive": ("receive", {"report_ref": "T9499998", "result_notation": "H#1", "site_summary": "합성 위치"}),
+            "decide": ("decide", {"mode": "not_required", "reason": "합성 원장 지시"}),
+            "followup": ("followup-done", {"done_on": day.isoformat()}),
+        }[operation]
+        paths[operation] = (f"/ledger/cases/{entry_ids[0]}/{action}", data)
+    before_entries = {e.id: e for e in service._store.entries()}
+    before_tasks = service.tasks.store.tasks()
+    before_runs = service.tasks.store.runs()
+    original = logger.record
+    failing = True
+
+    def fail_after_record(**kwargs):
+        original(**kwargs)
+        if failing and kwargs["target_type"] == target:
+            raise RuntimeError("SYNTHETIC_AUDIT_FAILURE")
+
+    monkeypatch.setattr(logger, "record", fail_after_record)
+    with TestClient(app, base_url="https://testserver", client=OFFICE_PC, raise_server_exceptions=False) as client:
+        assert login(client, "atomicdoctor").status_code == 303
+        csrf_token = csrf(client)
+        before_logs = len(logs(clean))
+        path, data = paths[operation]
+        response = client.post(path, data={"csrf_token": csrf_token, **data}, follow_redirects=False)
+        assert response.status_code == 500
+        assert {e.id: e for e in service._store.entries()} == before_entries
+        assert service.tasks.store.tasks() == before_tasks
+        assert service.tasks.store.runs() == before_runs
+        assert service._store.exports() == [] and list(tmp_path.glob("*.xlsx")) == []
+        assert len(logs(clean)) == before_logs and logger.verify()["ok"]
+        if token is not None:
+            assert service.preview(token)["new_total"] == 1
+            assert service._store.imports() == []
+        # rollback 뒤 같은 입력으로 다시 시도할 수 있어야 한다(미리보기·파일명·규칙 ID 포함).
+        failing = False
+        retried = client.post(path, data={"csrf_token": csrf_token, **data}, follow_redirects=False)
+        assert retried.status_code == 303
+        assert logger.verify()["ok"] and len(logs(clean)) > before_logs
+        assert service.tasks.store.runs()[-1].status == "SUCCEEDED"
 
 
 # ---------- 스키마·추가 전용
@@ -258,7 +376,7 @@ def test_views_changes_and_exports_are_logged_per_chart_and_chain_verifies(parts
     app, auth, logger, service = parts
     make_staff(auth, "admin1", ["ADMIN"])
     service.register("BIOPSY", "C-0001", "합성일", date(2026, 11, 5), procedure_type="colon", specimen_count="1")
-    service.register("CLO", "C-0002", "합성이", date(2026, 11, 5))
+    service.register("BIOPSY", "C-0002", "합성이", date(2026, 11, 5), procedure_type="stomach", specimen_count="1")
     with client_for(app) as client:
         login(client, "admin1")
         client.get("/dashboard")
@@ -382,7 +500,8 @@ def test_manage_cli_creates_the_first_officer_with_forced_change(clean):
                        read_password=lambda _: next(mismatch)) == 2
 
 
-def test_memory_demo_keeps_working_without_login():
+def test_memory_demo_keeps_working_without_login(monkeypatch):
+    monkeypatch.delenv("CORIOPS_DATABASE_URL", raising=False)
     app = create_app()
     with TestClient(app) as client:
         assert client.get("/dashboard").status_code == 200
@@ -390,19 +509,190 @@ def test_memory_demo_keeps_working_without_login():
         assert client.get("/login", follow_redirects=False).headers["location"] == "/"
 
 
-def test_lab_demo_tab_is_not_mounted_in_db_mode(parts):
-    # 혈액검체 탭은 저장소가 없는 합성 시연이므로 DB 모드에서는 화면·메뉴가 없어야 한다.
+def test_lab_db_mode_starts_empty_without_synthetic_seed(parts):
     app, auth, _, _ = parts
-    assert app.state.lab_service is None
+    assert app.state.lab_service.persistent
+    assert app.state.lab_service.snapshot()["total"] == 0
     make_staff(auth, "admin1", ["ADMIN"])
     with client_for(app) as client:
         login(client, "admin1")
-        assert 'href="/lab"' not in client.get("/dashboard").text
-        assert client.get("/lab").status_code == 404
-        # 첫 화면에는 조직검체 카드만 있고 위급치 알림도 없다.
+        assert 'href="/lab"' in client.get("/dashboard").text
+        assert client.get("/lab").status_code == 200
+        assert client.get("/lab/paper").status_code == 200
+        assert client.get("/critical").status_code == 200
         home = client.get("/").text
         assert "오늘 할 일" in home and "조직검체 장부 열기" in home
-        assert "혈액검체 장부 열기" not in home and "critical-alert" not in home
+        assert "혈액검체 장부 열기" in home and "critical-alert" not in home
+
+
+def lab_intake(client, token, **changes):
+    data = {"csrf_token": token, "chart_no": "T-L0101", "patient_name": "테스트혈액",
+            "received_date": "2026-11-05", "exam_kinds": ["일반검진6종"], "sex": "F", "age": "45"}
+    data.update(changes)
+    return client.post("/lab/cases", data=data, follow_redirects=False)
+
+
+def lab_result(client, token, case_id, **changes):
+    data = {"csrf_token": token, "report_ref": "TEST-LAB-0101", "report_date": "2026-11-05",
+            "item_name": ["AST"], "item_value": ["52"], "item_flag": ["H"], "entered_by": "FORGED"}
+    data.update(changes)
+    return client.post(f"/lab/cases/{case_id}/result", data=data, follow_redirects=False)
+
+
+def test_lab_persistent_workflow_survives_new_service_and_ignores_forged_staff(parts, clock):
+    app, auth, _, service = parts
+    make_staff(auth, "labdoctor", ["DOCTOR"])
+    with client_for(app) as client:
+        login(client, "labdoctor")
+        token = csrf(client)
+        response = lab_intake(client, token)
+        assert response.status_code == 303
+        case = app.state.lab_service.snapshot()["cases"][0]
+        assert case.registered_by == "labdoctor" and case.stage == "RESULT_PENDING"
+        assert lab_result(client, token, case.id).status_code == 303
+        assert client.post(f"/lab/cases/{case.id}/mark-critical", data={"csrf_token": token,
+                           "critical_items": ["AST"], "marked_by": "FORGED"}).status_code == 200
+        assert "원장 보고 대기 1건" in client.get("/critical").text
+        assert client.post(f"/lab/cases/{case.id}/check", data={"csrf_token": token}).status_code == 400
+        assert client.post(f"/lab/cases/{case.id}/report-critical", data={"csrf_token": token,
+                           "reported_by": "FORGED", "back": "critical"}, follow_redirects=False).status_code == 303
+        assert client.post(f"/lab/cases/{case.id}/check", data={"csrf_token": token,
+                           "checked_by": "FORGED", "followup_note": "테스트 대조 완료"}).status_code == 200
+        restarted = LabDashboardService(clock=clock, store=PostgresLabStore(service.engine))
+        [saved] = restarted.snapshot()["cases"]
+        assert saved.id == case.id and saved.stage == "DONE"
+        assert {saved.registered_by, saved.result_entered_by, saved.critical_marked_by,
+                saved.critical_reported_by, saved.checked_by} == {"labdoctor"}
+        assert saved.record.items[0].value == "52" and saved.version == 5
+        page = client.get("/lab/paper").text
+        assert "AST 52 H" in page and "테스트 대조 완료" in page
+        assert client.post("/lab/reset", data={"csrf_token": token}).status_code == 403
+        assert restarted.snapshot()["total"] == 1
+
+
+def test_lab_reuses_patient_and_rejects_name_or_receipt_conflicts(parts):
+    app, auth, _, service = parts
+    service.register("BIOPSY", "T-L0101", "테스트혈액", date(2026, 11, 5),
+                     procedure_type="stomach", specimen_count="1")
+    make_staff(auth, "labadmin", ["ADMIN"])
+    with client_for(app) as client:
+        login(client, "labadmin")
+        token = csrf(client)
+        assert lab_intake(client, token, patient_name="테스트다른이름").status_code == 409
+        assert app.state.lab_service.snapshot()["total"] == 0
+        assert lab_intake(client, token).status_code == 303
+        assert lab_intake(client, token, chart_no="T-L0102").status_code == 303
+        first, second = app.state.lab_service.snapshot()["cases"]
+        assert lab_result(client, token, first.id).status_code == 303
+        assert lab_result(client, token, second.id).status_code == 409
+        assert app.state.lab_service.snapshot(selected_id=second.id)["selected"].stage == "RESULT_PENDING"
+        with service.engine.connect() as connected:
+            assert connected.execute(text("SELECT count(*) FROM patients WHERE chart_no = 'T-L0101'")).scalar() == 1
+
+
+@pytest.mark.parametrize("operation,target", [("register", "lab_entry"), ("result", "lab_result"),
+    ("mark", "lab_critical_mark"), ("report", "lab_critical_report"), ("check", "lab_check")])
+def test_lab_audit_failure_rolls_back_changes(parts, monkeypatch, operation, target):
+    app, auth, logger, _ = parts
+    make_staff(auth, "atomiclab", ["DOCTOR"])
+    lab = app.state.lab_service
+    with client_for(app) as client:
+        login(client, "atomiclab")
+        token = csrf(client)
+        if operation != "register":
+            lab_intake(client, token)
+            case = lab.snapshot()["cases"][0]
+            if operation in {"mark", "report", "check"}:
+                lab_result(client, token, case.id)
+            if operation == "report":
+                lab.mark_critical(case.id, ["AST"], "atomiclab")
+        before = lab.snapshot()
+        original = logger.record
+        def fail(**kwargs):
+            original(**kwargs)
+            if kwargs["target_type"] == target:
+                raise RuntimeError("SYNTHETIC_AUDIT_FAILURE")
+        monkeypatch.setattr(logger, "record", fail)
+        with pytest.raises(RuntimeError):
+            if operation == "register":
+                lab_intake(client, token)
+            elif operation == "result":
+                lab_result(client, token, case.id)
+            else:
+                suffix = {"mark": "mark-critical", "report": "report-critical", "check": "check"}[operation]
+                client.post(f"/lab/cases/{case.id}/{suffix}", data={"csrf_token": token, "critical_items": ["AST"]})
+        assert lab.snapshot()["cases"] == before["cases"]
+
+
+def test_lab_nurse_can_register_but_not_result_and_repeat_intake_is_idempotent(parts):
+    from uuid import uuid4
+    app, auth, _, _ = parts
+    make_staff(auth, "labnurse", ["NURSE"])
+    with client_for(app) as client:
+        login(client, "labnurse")
+        token = csrf(client)
+        intake_id = str(uuid4())
+        assert lab_intake(client, token, intake_id=intake_id).status_code == 303
+        assert lab_intake(client, token, intake_id=intake_id).status_code == 303
+        assert app.state.lab_service.snapshot()["total"] == 1
+        case = app.state.lab_service.snapshot()["cases"][0]
+        assert lab_result(client, token, case.id).status_code == 403
+        assert "조회 가능한 기록" in client.get(f"/lab?selected_id={case.id}").text
+        assert client.post("/lab/cases", data={"chart_no": "T-L0103"}).status_code == 403
+
+
+def test_lab_optimistic_updates_do_not_overwrite_concurrent_change(parts, clock):
+    from dataclasses import replace
+    app, _, _, service = parts
+    lab = app.state.lab_service
+    case_id = lab.register(chart_no="T-L0101", patient_name="테스트혈액", received_date=date(2026, 11, 5),
+                           exam_kinds=["일반검진6종"], registered_by="테스트계정")
+    before = lab.snapshot(selected_id=case_id)["selected"]
+    store = PostgresLabStore(service.engine)
+    store.write(replace(before, checked_by="FIRST"), clock.now(), before.version)
+    from app.kernel.web import UserError
+    with pytest.raises(UserError) as error:
+        store.write(replace(before, checked_by="SECOND"), clock.now(), before.version)
+    assert error.value.status_code == 409
+    assert lab.snapshot(selected_id=case_id)["selected"].checked_by == "FIRST"
+
+
+def test_lab_migration_can_downgrade_and_upgrade_again(clean):
+    command.downgrade(alembic_config(), "0004_rules_tasks")
+    assert "lab_cases" not in inspect(clean).get_table_names()
+    command.upgrade(alembic_config(), "head")
+    assert "lab_cases" in inspect(clean).get_table_names()
+
+
+def test_pdf_confirmation_audit_failure_rolls_back_and_preserves_preview(parts, monkeypatch):
+    from pdf_helpers import pdf_bytes
+    app, auth, logger, _ = parts
+    make_staff(auth, "pdfadmin", ["ADMIN"])
+    with client_for(app) as client:
+        login(client, "pdfadmin")
+        token = csrf(client)
+        lab_intake(client, token, chart_no="T-PDF0001", patient_name="테스트PDF",
+                   exam_kinds=["일반검진6종", "추가b형간염", "추가c형간염"])
+        case = app.state.lab_service.snapshot()["cases"][0]
+        response = client.post(f"/lab/pdf/preview/{case.id}", data={"csrf_token": token},
+                               files={"file": ("synthetic.pdf", pdf_bytes())}, follow_redirects=False)
+        assert response.status_code == 303
+        preview_token = response.headers["location"].rsplit("/", 1)[1]
+        path = f"/lab/pdf/commit/{preview_token}"
+        original = logger.record
+        def fail(**kwargs):
+            original(**kwargs)
+            if kwargs["target_type"] == "lab_pdf_commit":
+                raise RuntimeError("SYNTHETIC_AUDIT_FAILURE")
+        monkeypatch.setattr(logger, "record", fail)
+        with pytest.raises(RuntimeError):
+            client.post(path, data={"csrf_token": token, "acknowledged": "1"})
+        assert app.state.lab_service.case(case.id) == case
+        assert client.get(response.headers["location"]).status_code == 200
+        monkeypatch.setattr(logger, "record", original)
+        assert client.post(path, data={"csrf_token": token, "acknowledged": "1"}).status_code == 200
+        assert app.state.lab_service.case(case.id).result_entered_by == "pdfadmin"
+        assert app.state.lab_service.case(case.id).version == 2
 
 
 # ---------- 접속 대역 제한 (고시 제6조①)

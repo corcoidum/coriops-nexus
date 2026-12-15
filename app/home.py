@@ -14,11 +14,16 @@ router = APIRouter()
 @router.get("/")
 def today(request: Request):
     actor = current_actor(request)
-    context: dict = {"tissue": None, "blood": None}
+    context: dict = {"tissue": None, "clo": None, "fobt": None, "blood": None}
     if actor.can("ledger.view"):
-        snap = request.app.state.dashboard_service.snapshot()
-        context.update(tissue=snap, today=snap["today"])
+        service = request.app.state.dashboard_service
+        snap = service.snapshot()
+        # 장부별 업무를 따로 센다. 분변잠혈은 조직검체 인계에 포함하지 않는다(A31).
+        context.update(tissue=snap, clo=service.snapshot(ledger="clo"), fobt=service.snapshot(ledger="fobt"),
+                       today=snap["today"])
         lab = request.app.state.lab_service
         if lab is not None:
             context["blood"] = lab.snapshot()
+        tasks = request.app.state.task_service.snapshot(actor)
+        context["task_counts"] = tasks["counts"]
     return render(request, "home.html", context)

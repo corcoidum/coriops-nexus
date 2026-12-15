@@ -1,8 +1,14 @@
 # CoriOps Nexus Roadmap
 
-> **Clinic Operations Knowledge & Workflow Engine**
-> 의원에 흩어진 데이터와 업무 규칙을 하나의 의미 체계로 연결하고,
-> 놓치면 안 되는 후속 업무를 찾아내고 추적하는 내부망 기반 Clinic Operations System.
+> **CoriOps Nexus = Clinic Operations Platform**
+>
+> CoriOps Nexus는 의원의 실제 업무 흐름과 규칙에 맞춘 **원내 맞춤형 Clinic Operations Platform**이다. 의원에 흩어진 데이터와 업무 규칙을 연결하고, 놓치면 안 되는 후속 업무를 찾아내고 추적한다.
+
+- **업무 범위:** Endoscopy Scheduling(내시경 예약), Pathology / Specimen(병리·검체), Lab, Screening(검진), BMD / Vaccine / Recall, Task Center, Audit.
+- **공통 기반·확장 범위:** PostgreSQL / Ontology, Rule Engine, Task Engine, 향후 AI Agent Tool Layer.
+- **명시적 비범위:** PACS, DICOM storage/viewer(영상 저장·뷰어), EMR replacement(EMR 대체), insurance billing(보험 청구), prescription(처방), automated diagnosis(자동 진단).
+
+이 범위는 플랫폼의 목표이며 각 기능의 구현 완료를 뜻하지 않는다. EMR은 진료 원본, 기존 PACS/DICOM 서버는 영상 원본을 맡고, Nexus는 원내 LAN에서 운영 업무를 관리한다. AI Agent Tool Layer는 권한·사람 승인·감사기록을 전제로 하는 향후 단계다.
 
 이 문서는 사용자가 작성한 로드맵 초안(2026-10-25)을 **현재 저장소 상태에 맞춰** 정리한 것이다. 비전·원칙은 초안을 따르고, 단계 순서·상태·세부 결정은 실제 구현과 업무 확인 결과(A01~A13)를 반영했다. 작업 규칙은 [AGENTS.md](AGENTS.md), 결정 기록은 [docs/open-questions.md](docs/open-questions.md)에 있다.
 
@@ -28,20 +34,20 @@
 | Human-in-the-Loop | 진단·처방·재검 주기·의료적 의미는 사람이 최종 확인 | 재검 날짜는 원장이 정한 값을 그대로 입력. 시스템은 기한·누락·경과일만 계산 |
 | 작게 만들고 검증한다 | Analyze → Design → Build → Test → Review → Document, PR 하나에 목적 하나 | 실제 PostgreSQL 시험, GitHub Actions CI, 브라우저로 직접 확인 |
 
-## 3. 현재 상태 한눈에 보기 (2026-10-25)
+## 3. 현재 상태 한눈에 보기 (2026-11-05)
 
 | 초안 Phase | 내용 | 상태 | 근거 |
 |---|---|---|---|
-| 0 Foundation | README·개인정보 원칙·Python·pytest·CI·AGENTS.md | ✅ | `pyproject.toml`, `tests/` 267개, `.github/workflows/ci.yml`, `AGENTS.md` |
-| 1 Ontology | Entity·관계·상태·FHIR | ✅ v0.2 / 🟡 장부 테이블 이전 남음 | `ontology/coriops.yaml` v0.2 21클래스(구현 12·예정 9)·`scripts/gen_docs.py`·일치 시험 |
-| 2 PostgreSQL ERD | 테이블·FK·제약·마이그레이션·감사 필드 | 🟡 | Alembic 0001~0002. 운영 테이블은 `ledger_*` 실용 모델 |
-| 3 Endoscopy + Specimen MVP | 접수 → 인계 → 결과 → 원장 지시 → 재검 | ✅ | DB 저장 장부, 3자 인계·병 수 대조, 엑셀 가져오기·대조·출력 |
-| 4 Rule Engine | 규칙이 누락을 찾아냄 | 🔴 | 지연·도래는 화면에서 즉석 계산. `config/rules.yaml`은 설계만 |
-| 5 Task Engine | 담당·상태·출처가 있는 Task | 🔴 | Task 테이블 없음 |
-| 6 Lab Integration | 씨젠 결과 → Observation | ⚪ | — |
+| 0 Foundation | README·개인정보 원칙·Python·pytest·CI·AGENTS.md | ✅ | PostgreSQL 시험·정적 검사·문서 일치 검사·CI. 실행 증거는 2026-11-05 진행 기록 |
+| 1 Ontology | Entity·관계·상태·FHIR | ✅ | 구현/예정 클래스·`scripts/gen_docs.py`·YAML=코드=DB 일치 시험. FHIR는 개념 대응 |
+| 2 PostgreSQL ERD | 테이블·FK·제약·마이그레이션·감사 필드 | ✅ | Alembic 0001~0005. 공통 환자·조직검체·Task·혈액 접수·결과·처리 |
+| 3 Endoscopy + Specimen MVP | 접수 → 인계 → 결과 → 원장 지시 → 재검 | ✅ | DB 저장 장부, 3자 인계·병 수 대조, 엑셀 가져오기·대조·출력, 종이 대장 ①·② 대조·같은 양식 출력(A15). 장부별 화면: 조직검체·CLO 대장 5열(A27)·분변잠혈 대장(A22) |
+| 4 Rule Engine | 규칙이 누락을 찾아냄 | ✅ | L01~L05(`config/rules.yaml` v0.3), 실행 기록, 중복 방지·자동 해소(B-1) |
+| 5 Task Engine | 담당·상태·출처가 있는 Task | ✅ B-2 | 담당별 목록·기간 필터·확인 완료·해당 없음·접속기록·원본 연결 |
+| 6 Lab Integration | 혈액 접수·결과·직원 확인 | 🟡 | DB 저장·로컬 PDF 대조 구현. 실제 서식 호환·검진 후속관리는 추가 확인 |
 | 7 Screening F/U | 검진 결과 후속관리 | ⚪ | — |
 | 8 Recall Engine | 정기 재검·주사·백신 | 🟡 | 내시경 재검만: 재검 도래·기간 필터·대상자 출력 |
-| 9 Dashboard v1.0 | 오늘 놓치면 안 되는 일 | 🟡 | 조직검체·CLO·Stool만 |
+| 9 Dashboard v1.0 | 오늘 놓치면 안 되는 일 | 🟡 | 장부별 현황·역할별 Task·혈액 위급치·현재 내시경 Recall. 다른 Recall 종류는 미조립 |
 | 10~12 Ontology v1.0·FHIR·KG | RDF/OWL/SHACL, FHIR 변환, 그래프 | ⚪ | FHIR 개념 대응 문서만 |
 | 13~14 AI Copilot·Agent Harness | 도구 계층·사람 승인 | ⚪ | 서비스 단일 통로·권한표·접속기록은 준비됨 |
 | 9장 Privacy & Security | 개인 계정·접속기록 | ✅ 2단계 | argon2id 로그인, 권한표, 추가 전용 해시 체인 접속기록 |
@@ -70,16 +76,21 @@
 - DB 장부 Compose를 `docker-compose.ledger.yml`로 분리: 메모리 시연·시험 파일이 `.env` 없이 다시 실행된다(DB 장부의 필수 비밀값 때문에 파일 전체가 실패하던 문제)
 - **완료 조건:** PR에서 CI가 초록색이다.
 
-### Stage A — 공통 모델 통일 (초안 Phase 1·2)
+### Stage A — 공통 모델 통일 (초안 Phase 1·2) ✅
 
-지금은 정식 모델(`ontology/coriops.yaml`)과 운영 테이블(`ledger_entries` 한 줄에 환자·검사·결과·지시·재검이 모두 있음)이 갈라져 있다. Lab·검진·Recall을 붙이기 전에 합친다.
+정식 모델(`ontology/coriops.yaml`)과 운영 테이블(`ledger_entries` 한 줄에 환자·검사·결과·지시·재검이 모두 있음)이 갈라져 있던 것을 Lab·검진·Recall을 붙이기 전에 합쳤다.
 
 - **A-1 ✅** `ontology/coriops.yaml` v0.2: 실제 운영 흐름(A04~A13)에 맞게 줄였다(이전 검토안은 `docs/archive/`, D11). 문서 생성기 `scripts/gen_docs.py`, 시험 `test_ontology.py`로 YAML·코드 테이블·문서 일치를 검사한다
-- **A-2** 테이블: `patients`, `exams`, `specimens`, `exam_results`, `doctor_reviews`, `followups`(재검 계획), 기존 `ledger_entries`에서 Alembic 데이터 이전(A14: Stool은 내시경이 아니고 CLO·Stool 결과는 병리 판독이 아니므로 `endoscopies`·`pathology_reports` 대신 이 이름을 쓴다)
+- **A-2 ✅** 테이블: `patients`, `exams`, `specimens`, `exam_results`, `doctor_reviews`, `followups`(재검 계획), 기존 `ledger_entries`에서 Alembic 데이터 이전(A14: Stool은 내시경이 아니고 CLO·Stool 결과는 병리 판독이 아니므로 `endoscopies`·`pathology_reports` 대신 이 이름을 쓴다)
 - 환자는 차트번호로 한 번만 저장하고, 이름 변경·충돌은 덮어쓰지 않고 거부한다(A14). 원장 지시·재검 완료의 기록자를 새로 남긴다
+- 남은 일: 이전 시점 사본 `ledger_entries_legacy`는 Stage B 첫 리비전에서 지운다
 - **완료 조건:** 기존 화면·시험이 그대로 통과하고, 이전 전후 건수·결과·재검 일정이 일치하며, upgrade·downgrade·upgrade가 된다
 
 ### Stage B — Rule + Task Engine (초안 Phase 4·5)
+
+- **B-1 ✅** 규칙 L01~L05·실행기·`rules`·`rule_runs`·`tasks`(Alembic 0004), `ledger_entries_legacy` 삭제(A17). Stool 당일 인계(A16)
+- **CLO 대장 분리 ✅** (B-2 전에 끼워 넣음, A27): `/clo`, 수기 엑셀과 같은 5열 목록·출력, 결과 기록으로 종결(L03 없음), 장부 종류를 골라 가져오기
+- **B-2 ✅** `/tasks` 담당별 목록(기한 지남·오늘·이후 대기·처리됨), 확인 완료·해당 없음, 첫 화면 숫자 연결. 담당 역할만 처리하며 검사 상태는 바꾸지 않는다(A33)
 
 - 규칙이 Task를 **DB에 저장**한다. 같은 대상·같은 회차는 한 번만 저장하고(중복 방지), 실행 이력을 남긴다
 - 첫 규칙: 인계 누락(수령 시각 경과), 결과 지연(2진료일 초과), 원장 지시 대기, 재검 30일 이내, 재검 도래·경과
@@ -88,22 +99,24 @@
 
 ### Stage C — Recall 일반화 (초안 Phase 8)
 
+- 현재 내시경 재검의 공통 조회(`/recalls`)·종류 등록 경계·기간/상태·원본 연결 구현(A36). 기존 원본 날짜·완료 기록을 읽으며 새 임상 주기는 만들지 않는다.
+
 - 재검 종류를 등록식으로 만든다(내시경 재검, BMD, 골다공증 주사, 예방접종). 원장이 정한 다음 일정과 연락 여부를 기록한다
 - 완료 후 다음 Recall은 **원장이 날짜를 지정**해 만든다(자동 주기 계산 없음)
 - **완료 조건:** 종류별 도래·기간 목록과 대상자 출력이 되고, 미완료 Recall을 조회할 수 있다
 
 ### Stage D — Lab·검진 모듈 (초안 Phase 6·7)
 
-- 씨젠 XLSX → 검사 결과(Observation) → 원장 확인 Task. 지금의 엑셀 가져오기 방식을 재사용한다(메모리 읽기, 무저장 미리보기, 신규만 저장, 셀 값 없는 오류 보고)
+- 혈액 신규 접수·DB 저장 → 직원의 PDF 수기 결과 입력 → 로컬 PDF 입력 보조(추출·대조·미리보기·직원 확정). XLSX 수신을 전제하지 않는다(A20·A33)
 - 검진: 완료 → 결과 도착 → 원장 확인 → F/U 필요 Task
 - **완료 조건:** 가상 Lab 파일 가져오기, 항목 매핑, 환자 연결, 결과 미확인 Task 생성
-- 선행 시연(A15): 혈액검체 13열 합성 Excel·메모리 대시보드 탭(`/lab`, DB 모드에서는 꺼짐). Stage D 완료로 보지 않는다. [계획](docs/blood-ledger-plan.md)
+- 혈액 수기 입력·DB 저장 구현(A34): 신규 접수·공통 환자 대조·직원 계정 기록·원장 보고·확인·13열 종이대장. PDF 입력 보조와 검진 후속관리는 다음 단계다. [계획](docs/blood-ledger-plan.md)
 
 ### Stage E — Clinic Dashboard v1.0 (초안 Phase 9)
 
 - 출근 후 한 화면: 오늘 인계·결과 지연·원장 확인·재검 도래·검진 F/U·7일 이내 Recall
 - **완료 조건:** 실제 환자정보 없이 시연할 수 있고, 항목을 누르면 상세 흐름으로 이어진다
-- 첫 형태(A16): `/` '오늘 할 일'에 조직검체·혈액검체 건수 카드와 모든 화면 상단 위급치 알림. 검진 F/U·Recall이 빠져 있어 Stage E 완료로 보지 않는다.
+- 첫 형태(A26): `/` '오늘 할 일'에 조직검체·혈액검체 건수 카드와 모든 화면 상단 위급치 알림. 검진 F/U·Recall이 빠져 있어 Stage E 완료로 보지 않는다.
 
 ### Stage F — AI Copilot (초안 Phase 13·14)
 
@@ -124,7 +137,7 @@
 
 - 원내 HTTPS(Caddy)와 업무 PC IP 허용 대역
 - 접속기록 외부 체크포인트, DB 계정 분리(app·migrator·backup)
-- 암호화 백업과 복원 리허설
+- 암호화 백업·복원 합성 리허설 구현(A37). 실제 원내 백업 경로·최소 권한 계정·키 담당·복원 시간은 OPS 확인이 남음
 - 원장 결재: 엑셀 출력 허용(P12 개정, D10), 보관기간(Q06), 권한표(Q01)
 
 ## 6. Privacy & Security 등급

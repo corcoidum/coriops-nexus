@@ -1,6 +1,6 @@
 # Ontology 데이터 사전
 
-> 원천: `ontology/coriops.yaml` · SHA-256 `f9ad6cd3e45b76acf54899bf86d16f2988145caab91a03917e52fec335b31f19`
+> 원천: `ontology/coriops.yaml` · SHA-256 `c65e6059f4f9086321f4652afe28af048c4c035e28e565cfc06bcee17df23933`
 > `python scripts/gen_docs.py`가 만든 문서다. 직접 고치지 말고 YAML을 고친 뒤 다시 만든다.
 
 실제 운영 흐름(A04~A13)에 맞춘 정식 모델이다. `implemented`는 실제 테이블이 있고 시험(`tests/prototype/test_ontology.py`)이 열·타입·NULL·FK·UNIQUE 일치를 검사한다. `planned`는 표시된 단계에서 구현한다.
@@ -15,21 +15,22 @@
 | [AuthSession](#authsession) | kernel | 구현됨 | 테이블 `auth_sessions` | 로그인 세션. 토큰 원문은 저장하지 않는다 |
 | [AccessLog](#accesslog) | kernel | 구현됨 | 테이블 `access_logs` | 누가 언제 어느 대상에 무엇을 했는지 한 줄. 해시 사슬로 변조를 찾는다 |
 | [AccessLogReview](#accesslogreview) | kernel | 구현됨 | 테이블 `access_log_reviews` | 개인정보 책임자의 접속기록 점검 |
-| [Patient](#patient) | kernel | 예정(Stage A-2) | 테이블 `patients` | 차트번호당 1명. 여러 업무 모듈이 함께 쓴다 |
-| [Exam](#exam) | endoscopy_pathology | 예정(Stage A-2) | 테이블 `exams` | 검사 1건(조직검사·CLO·Stool). 단계는 저장하지 않고 연결된 기록으로 계산한다 |
-| [Specimen](#specimen) | endoscopy_pathology | 예정(Stage A-2) | 테이블 `specimens` | 검사 1건의 검체 묶음과 인계 3자(접수인·인계인·인수인) |
-| [ExamResult](#examresult) | endoscopy_pathology | 예정(Stage A-2) | 테이블 `exam_results` | 결과 1건. 등록 코드 표기만 저장한다(A11) |
-| [DoctorReview](#doctorreview) | endoscopy_pathology | 예정(Stage A-2) | 테이블 `doctor_reviews` | 원장 지시 1건(재검 필요 또는 불필요) |
-| [FollowUp](#followup) | endoscopy_pathology | 예정(Stage A-2) | 테이블 `followups` | 원장이 정한 재검 계획 1건. Stage C에서 Recall로 일반화한다 |
+| [Patient](#patient) | kernel | 구현됨 | 테이블 `patients` | 차트번호당 1명. 여러 업무 모듈이 함께 쓴다 |
+| [Exam](#exam) | endoscopy_pathology | 구현됨 | 테이블 `exams` | 검사 1건(조직검사·CLO·Stool). 단계는 저장하지 않고 연결된 기록으로 계산한다 |
+| [Specimen](#specimen) | endoscopy_pathology | 구현됨 | 테이블 `specimens` | 검사 1건의 검체 묶음과 인계 3자(접수인·인계인·인수인) |
+| [ExamResult](#examresult) | endoscopy_pathology | 구현됨 | 테이블 `exam_results` | 결과 1건. 등록 코드 표기만 저장한다(A11) |
+| [DoctorReview](#doctorreview) | endoscopy_pathology | 구현됨 | 테이블 `doctor_reviews` | 원장 지시 1건(재검 필요 또는 불필요) |
+| [FollowUp](#followup) | endoscopy_pathology | 구현됨 | 테이블 `followups` | 원장이 정한 재검 계획 1건. Stage C에서 Recall로 일반화한다 |
 | [Handoff](#handoff) | endoscopy_pathology | 구현됨 | 테이블 `ledger_handoffs` | 하루 한 번 이상의 검체 인계. 병 수 대조 결과를 남긴다 |
 | [ImportBatch](#importbatch) | endoscopy_pathology | 구현됨 | 테이블 `ledger_import_batches` | 엑셀 가져오기 1회 |
 | [LedgerExport](#ledgerexport) | endoscopy_pathology | 구현됨 | 테이블 `ledger_exports` | 지정 원내 폴더로의 엑셀 출력 1회 |
 | [ReportFinding](#reportfinding) | endoscopy_pathology | 구현됨 | `ExamResult.findings` 안의 JSONB | 결과 코드 1개. 예 TA#2(L) = code TA, lesion_count 2, modifiers [L] |
 | [SydneyGrading](#sydneygrading) | endoscopy_pathology | 구현됨 | `ExamResult.sydney` 안의 JSONB | Sydney 표기 HP-/Neu++/Mon++/Atr+/IM-의 구조화 |
 | [ResultCode](#resultcode) | endoscopy_pathology | 구현됨 | 등록값 `config/result_codes.yaml` | 등록 결과 코드. 화면에서 편집하지 않는다 |
-| [Rule](#rule) | kernel | 예정(Stage B) | 테이블 `rules` | 상태·기한·누락을 찾는 규칙 1개. 매개변수는 config/rules.yaml |
-| [RuleRun](#rulerun) | kernel | 예정(Stage B) | 테이블 `rule_runs` | 규칙 실행 1회 |
-| [Task](#task) | kernel | 예정(Stage B) | 테이블 `tasks` | 규칙이 만든 할 일 1건. 같은 대상·같은 회차는 한 번만 |
+| [Rule](#rule) | kernel | 구현됨 | 테이블 `rules` | 상태·기한·누락을 찾는 규칙 1개. 제목·담당·일수는 config/rules.yaml에서 맞춘다 |
+| [RuleRun](#rulerun) | kernel | 구현됨 | 테이블 `rule_runs` | 규칙 실행 1회. 전체(ALL) 또는 방금 바뀐 검사(SUBJECTS) |
+| [LabReceipt](#labreceipt) | screening_lab | 구현됨 | 테이블 `lab_cases` | 공통 환자에 연결된 혈액 접수·결과·직원 처리 사실. 임상 판단은 하지 않는다 |
+| [Task](#task) | kernel | 구현됨 | 테이블 `tasks` | 규칙이 만든 할 일 1건. 같은 규칙·대상·기준날짜는 한 번만 |
 
 ## 공통 필드
 
@@ -152,21 +153,20 @@
 
 차트번호당 1명. 여러 업무 모듈이 함께 쓴다
 
-위치 `kernel` · 예정(Stage A-2) · 테이블 `patients` · FHIR `Patient`
+위치 `kernel` · 구현됨 · 테이블 `patients` · FHIR `Patient`
 
 | 필드 | 타입 | NULL | 제약 |
 |---|---|---|---|
 | chart_no | string | 금지 | unique=True |
 | name | string | 금지 | — |
-| sex | enum | 허용 | enum Sex |
 
-제약: 같은 차트번호에 다른 이름이 들어오면 덮어쓰지 않고 거부 / 주민번호·연락처·주소는 저장하지 않음
+제약: 같은 차트번호에 다른 이름이 들어오면 덮어쓰지 않고 거부 / 주민번호·연락처·주소는 저장하지 않음 / 성별·나이는 장부 행마다 적힌 값이라 Exam에 둔다
 
 ### Exam
 
 검사 1건(조직검사·CLO·Stool). 단계는 저장하지 않고 연결된 기록으로 계산한다
 
-위치 `endoscopy_pathology` · 예정(Stage A-2) · 테이블 `exams` · FHIR `ServiceRequest / Procedure`
+위치 `endoscopy_pathology` · 구현됨 · 테이블 `exams` · FHIR `ServiceRequest / Procedure`
 
 | 필드 | 타입 | NULL | 제약 |
 |---|---|---|---|
@@ -175,6 +175,7 @@
 | exam_date | date | 금지 | — |
 | procedure_type | enum | 허용 | enum ProcedureType |
 | age | integer | 허용 | — |
+| sex | enum | 허용 | enum Sex |
 | report_ref | string | 허용 | — |
 | source | enum | 금지 | enum EntrySource |
 | import_batch_id | uuid | 허용 | FK → ImportBatch (importedIn) |
@@ -182,13 +183,13 @@
 
 복합 UNIQUE: `kind, report_ref`
 
-제약: age는 검사 당시 나이 / report_ref는 수탁기관 접수번호 / version은 화면 동시 수정 확인용
+제약: age는 검사 당시 나이 / sex는 장부 행에 적힌 값 그대로(다른 행으로 채우지 않음) / report_ref는 수탁기관 접수번호 / version은 화면 동시 수정 확인용
 
 ### Specimen
 
 검사 1건의 검체 묶음과 인계 3자(접수인·인계인·인수인)
 
-위치 `endoscopy_pathology` · 예정(Stage A-2) · 테이블 `specimens` · FHIR `Specimen`
+위치 `endoscopy_pathology` · 구현됨 · 테이블 `specimens` · FHIR `Specimen`
 
 | 필드 | 타입 | NULL | 제약 |
 |---|---|---|---|
@@ -207,7 +208,7 @@
 
 결과 1건. 등록 코드 표기만 저장한다(A11)
 
-위치 `endoscopy_pathology` · 예정(Stage A-2) · 테이블 `exam_results` · FHIR `DiagnosticReport`
+위치 `endoscopy_pathology` · 구현됨 · 테이블 `exam_results` · FHIR `DiagnosticReport`
 
 | 필드 | 타입 | NULL | 제약 |
 |---|---|---|---|
@@ -224,7 +225,7 @@
 
 원장 지시 1건(재검 필요 또는 불필요)
 
-위치 `endoscopy_pathology` · 예정(Stage A-2) · 테이블 `doctor_reviews` · FHIR `직접 대응 없음`
+위치 `endoscopy_pathology` · 구현됨 · 테이블 `doctor_reviews` · FHIR `직접 대응 없음`
 
 | 필드 | 타입 | NULL | 제약 |
 |---|---|---|---|
@@ -239,7 +240,7 @@
 
 원장이 정한 재검 계획 1건. Stage C에서 Recall로 일반화한다
 
-위치 `endoscopy_pathology` · 예정(Stage A-2) · 테이블 `followups` · FHIR `ServiceRequest`
+위치 `endoscopy_pathology` · 구현됨 · 테이블 `followups` · FHIR `ServiceRequest`
 
 | 필드 | 타입 | NULL | 제약 |
 |---|---|---|---|
@@ -343,9 +344,9 @@ Sydney 표기 HP-/Neu++/Mon++/Atr+/IM-의 구조화
 
 ### Rule
 
-상태·기한·누락을 찾는 규칙 1개. 매개변수는 config/rules.yaml
+상태·기한·누락을 찾는 규칙 1개. 제목·담당·일수는 config/rules.yaml에서 맞춘다
 
-위치 `kernel` · 예정(Stage B) · 테이블 `rules` · FHIR `PlanDefinition`
+위치 `kernel` · 구현됨 · 테이블 `rules` · FHIR `PlanDefinition`
 
 | 필드 | 타입 | NULL | 제약 |
 |---|---|---|---|
@@ -354,44 +355,84 @@ Sydney 표기 HP-/Neu++/Mon++/Atr+/IM-의 구조화
 | enabled | boolean | 금지 | — |
 | config_hash | string | 금지 | — |
 
+제약: 설정에서 빠진 규칙은 지우지 않고 끈다(기존 할 일의 출처 보존)
+
 ### RuleRun
 
-규칙 실행 1회
+규칙 실행 1회. 전체(ALL) 또는 방금 바뀐 검사(SUBJECTS)
 
-위치 `kernel` · 예정(Stage B) · 테이블 `rule_runs` · FHIR `직접 대응 없음`
+위치 `kernel` · 구현됨 · 테이블 `rule_runs` · FHIR `직접 대응 없음`
 
 | 필드 | 타입 | NULL | 제약 |
 |---|---|---|---|
-| rule_id | uuid | 금지 | FK → Rule (evaluates) |
 | evaluated_at | timestamptz | 금지 | — |
-| finished_at | timestamptz | 허용 | — |
+| finished_at | timestamptz | 금지 | — |
+| scope | enum | 금지 | enum RuleRunScope |
 | status | enum | 금지 | enum RuleRunStatus |
 | config_hash | string | 금지 | — |
 | candidate_count | integer | 금지 | — |
+| created_count | integer | 금지 | — |
+| resolved_count | integer | 금지 | — |
 | error_code | string | 허용 | — |
+
+제약: 이름·차트번호를 기록하지 않음 / 실패해도 업무 기록은 되돌리지 않고 실패만 남김
+
+### LabReceipt
+
+공통 환자에 연결된 혈액 접수·결과·직원 처리 사실. 임상 판단은 하지 않는다
+
+위치 `screening_lab` · 구현됨 · 테이블 `lab_cases` · FHIR `DiagnosticReport`
+
+| 필드 | 타입 | NULL | 제약 |
+|---|---|---|---|
+| patient_id | uuid | 금지 | FK → Patient |
+| received_date | date | 금지 | — |
+| report_ref | string | 금지 | — |
+| sex | string | 허용 | — |
+| age | string | 허용 | — |
+| exam_kinds | jsonb | 금지 | — |
+| entrusted_date | date | 허용 | — |
+| report_date | date | 허용 | — |
+| items | jsonb | 금지 | — |
+| result_received | boolean | 금지 | — |
+| followup_note | string | 허용 | — |
+| critical_marked_at | timestamptz | 허용 | — |
+| critical_reported_at | timestamptz | 허용 | — |
+| result_entered_at | timestamptz | 허용 | — |
+| checked_at | timestamptz | 허용 | — |
+| critical_marked_by | string | 금지 | — |
+| critical_reported_by | string | 금지 | — |
+| result_entered_by | string | 금지 | — |
+| checked_by | string | 금지 | — |
+| registered_by | string | 금지 | — |
+| version | integer | 금지 | — |
+
+제약: 공통 환자 대조 / 비어 있지 않은 접수번호 유일 / version 낙관적 동시성 제어
 
 ### Task
 
-규칙이 만든 할 일 1건. 같은 대상·같은 회차는 한 번만
+규칙이 만든 할 일 1건. 같은 규칙·대상·기준날짜는 한 번만
 
-위치 `kernel` · 예정(Stage B) · 테이블 `tasks` · FHIR `Task`
+위치 `kernel` · 구현됨 · 테이블 `tasks` · FHIR `Task`
 
 | 필드 | 타입 | NULL | 제약 |
 |---|---|---|---|
 | rule_id | uuid | 금지 | FK → Rule (createdBy) |
+| run_id | uuid | 금지 | FK → RuleRun (openedIn) |
 | subject_type | string | 금지 | — |
 | subject_id | uuid | 금지 | — |
 | dedupe_key | string | 금지 | unique=True |
 | title | string | 금지 | — |
+| priority | enum | 금지 | enum TaskPriority |
 | assignee_role | enum | 금지 | enum StaffRoleCode |
 | opened_at | timestamptz | 금지 | — |
 | due_at | timestamptz | 금지 | — |
 | status | enum | 금지 | enum TaskStatus |
 | resolved_at | timestamptz | 허용 | — |
 | resolved_by | string | 허용 | — |
-| condition_cleared_at | timestamptz | 허용 | — |
+| resolution_note | string | 금지 | — |
 
-제약: 제목은 고정 문구이며 이름·차트번호·결과 금지
+제약: dedupe_key={rule_id}:{subject_type}:{subject_id}:{anchor} / 제목은 고정 문구이며 이름·차트번호·결과 금지 / OPEN이면 resolved_at 없음 / 사람이 닫은(DONE·DISMISSED) 키는 조건이 남아도 다시 만들지 않음 / DISMISSED는 사유 필수
 
 ## Enum
 
@@ -407,7 +448,9 @@ Sydney 표기 HP-/Neu++/Mon++/Atr+/IM-의 구조화
 | ResultCodeScope | UPPER_GI, LOWER_GI, ANY |
 | ResultSeverityTier | ROUTINE, ATTENTION, CRITICAL |
 | SydneyGrade | NEG, POS1, POS2, POS3 |
-| RuleRunStatus | RUNNING, SUCCEEDED, FAILED |
+| RuleRunStatus | SUCCEEDED, FAILED |
+| RuleRunScope | ALL, SUBJECTS |
+| TaskPriority | NORMAL, HIGH, URGENT |
 | TaskStatus | OPEN, DONE, DISMISSED, AUTO_RESOLVED |
 
 ## 등록값
@@ -421,7 +464,7 @@ Sydney 표기 HP-/Neu++/Mon++/Atr+/IM-의 구조화
 
 ## 전환기 테이블
 
-- `ledger_entries`: Stage A-2에서 Patient·Exam·Specimen·ExamResult·DoctorReview·FollowUp으로 이전
+없음
 
 ## 규칙
 

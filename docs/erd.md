@@ -1,6 +1,6 @@
 # ERD
 
-> 원천: `ontology/coriops.yaml` · SHA-256 `f9ad6cd3e45b76acf54899bf86d16f2988145caab91a03917e52fec335b31f19`
+> 원천: `ontology/coriops.yaml` · SHA-256 `c65e6059f4f9086321f4652afe28af048c4c035e28e565cfc06bcee17df23933`
 > `python scripts/gen_docs.py`가 만든 문서다. 직접 고치지 말고 YAML을 고친 뒤 다시 만든다.
 
 공통 필드(id·created_at·updated_at)는 모든 테이블에 있다. 관계는 각 클래스의 `references` 필드에서 만든다. JSONB 안에 들어가는 구성 요소(ReportFinding·SydneyGrading)와 config 등록값(ResultCode)은 그림에서 뺐다.
@@ -86,7 +86,6 @@ erDiagram
         timestamptz updated_at
         string chart_no
         string name
-        enum sex
     }
     Exam {
         uuid id PK
@@ -97,6 +96,7 @@ erDiagram
         date exam_date
         enum procedure_type
         integer age
+        enum sex
         string report_ref
         enum source
         uuid import_batch_id FK
@@ -186,30 +186,60 @@ erDiagram
         uuid id PK
         timestamptz created_at
         timestamptz updated_at
-        uuid rule_id FK
         timestamptz evaluated_at
         timestamptz finished_at
+        enum scope
         enum status
         string config_hash
         integer candidate_count
+        integer created_count
+        integer resolved_count
         string error_code
+    }
+    LabReceipt {
+        uuid id PK
+        timestamptz created_at
+        timestamptz updated_at
+        uuid patient_id FK
+        date received_date
+        string report_ref
+        string sex
+        string age
+        jsonb exam_kinds
+        date entrusted_date
+        date report_date
+        jsonb items
+        boolean result_received
+        string followup_note
+        timestamptz critical_marked_at
+        timestamptz critical_reported_at
+        timestamptz result_entered_at
+        timestamptz checked_at
+        string critical_marked_by
+        string critical_reported_by
+        string result_entered_by
+        string checked_by
+        string registered_by
+        integer version
     }
     Task {
         uuid id PK
         timestamptz created_at
         timestamptz updated_at
         uuid rule_id FK
+        uuid run_id FK
         string subject_type
         uuid subject_id
         string dedupe_key
         string title
+        enum priority
         enum assignee_role
         timestamptz opened_at
         timestamptz due_at
         enum status
         timestamptz resolved_at
         string resolved_by
-        timestamptz condition_cleared_at
+        string resolution_note
     }
     StaffRole }o--|| Staff : roleOf
     PermissionHistory }o--|| Staff : changesPermissionOf
@@ -224,8 +254,9 @@ erDiagram
     ExamResult |o--|| Exam : resultOf
     DoctorReview |o--|| Exam : reviews
     FollowUp |o--|| DoctorReview : plannedBy
-    RuleRun }o--|| Rule : evaluates
+    LabReceipt }o--|| Patient : patient_id
     Task }o--|| Rule : createdBy
+    Task }o--|| RuleRun : openedIn
 ```
 
 ## 단계별 테이블
@@ -238,15 +269,16 @@ erDiagram
 | AuthSession | `auth_sessions` | 구현됨 |
 | AccessLog | `access_logs` | 구현됨 |
 | AccessLogReview | `access_log_reviews` | 구현됨 |
-| Patient | `patients` | 예정(Stage A-2) |
-| Exam | `exams` | 예정(Stage A-2) |
-| Specimen | `specimens` | 예정(Stage A-2) |
-| ExamResult | `exam_results` | 예정(Stage A-2) |
-| DoctorReview | `doctor_reviews` | 예정(Stage A-2) |
-| FollowUp | `followups` | 예정(Stage A-2) |
+| Patient | `patients` | 구현됨 |
+| Exam | `exams` | 구현됨 |
+| Specimen | `specimens` | 구현됨 |
+| ExamResult | `exam_results` | 구현됨 |
+| DoctorReview | `doctor_reviews` | 구현됨 |
+| FollowUp | `followups` | 구현됨 |
 | Handoff | `ledger_handoffs` | 구현됨 |
 | ImportBatch | `ledger_import_batches` | 구현됨 |
 | LedgerExport | `ledger_exports` | 구현됨 |
-| Rule | `rules` | 예정(Stage B) |
-| RuleRun | `rule_runs` | 예정(Stage B) |
-| Task | `tasks` | 예정(Stage B) |
+| Rule | `rules` | 구현됨 |
+| RuleRun | `rule_runs` | 구현됨 |
+| LabReceipt | `lab_cases` | 구현됨 |
+| Task | `tasks` | 구현됨 |

@@ -1,6 +1,7 @@
 """조직검체·CLO·Stool 장부 업무 서비스. 라우트는 이 서비스만 호출한다.
 
 흐름: 접수 → 인계 대기 → 결과 대기 → 원장 지시 대기 → 재검 예정 → 종결.
+CLO는 원내 판정이라 인계가 없고, 결과를 기록하면 종결한다(A27).
 결과 설명·환자 안내는 EMR에서 관리하므로 기록하지 않는다(A12).
 저장소: 시연은 MemoryStore(합성 seed), 실사용은 PostgresStore(Alembic 스키마).
 """
@@ -8,7 +9,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from hashlib import sha256
 import json
@@ -23,11 +25,14 @@ import yaml
 
 from app.kernel.calendar import ClinicCalendar
 from app.kernel.clock import Clock, SystemClock
+from app.kernel.database import on_rollback, transaction as database_transaction
+from app.kernel.tasks import MemoryTaskStore, PostgresTaskStore, RuleBook, TaskEngine, TaskStore
+from app.kernel.recall import RecallItem
 from app.kernel.web import UserError
 
 from .excel_io import (
-    Issue, LedgerAppConfig, LedgerReader, ParsedWorkbook, RowDraft, WorkbookError, build_followup_workbook,
-    build_workbook,
+    EXPORT_COLUMNS, PAPER_FORMS, Issue, LedgerAppConfig, LedgerReader, ParsedWorkbook, RowDraft, WorkbookError,
+    build_followup_workbook, build_paper_workbook, build_workbook, format_sex_age,
 )
 from .ledger import save_new_workbook
 from .ledger_db import ConcurrentUpdate, LedgerStore, MemoryStore, replace_entry
@@ -35,6 +40,7 @@ from .ledger_model import (
     KINDS, KST, PROCEDURE_LABELS, STAGE_ACTIONS, STAGE_LABELS, ExportRecord, Handoff, ImportBatch, LedgerEntry,
 )
 from .result_notation import NotationError, ResultCodeBook
+from .rules import ledger_candidates
 
 
 CONFIG_DIR = Path(__file__).resolve().parents[3] / "config"
@@ -49,6 +55,8 @@ PREVIEW_LIST_MAX = 200
 DUE_FILTERS = {"": "전체", "due": "재검 도래", "week": "이번 주", "month": "이번 달", "30d": "30일 이내",
                "range": "기간 지정"}
 DUE_RANGE_MAX_DAYS = 732
+# 종이 대장의 성별/나이 칸 표기(A15): M/65, F/56. 한쪽만 적어도 받는다.
+SEX_AGE = re.compile(r"^\s*([MFmf남여])?\s*/?\s*(\d{1,3})?\s*$")
 
 
 
@@ -62,13 +70,15 @@ class DashboardPolicy:
     followup_window_days: int
     handoff_defaults: dict[str, str]
     staff_name_max_length: int
+    rut_result_delay_business_days: int = 1
 
     @classmethod
     def load(cls, path: Path | None = None) -> DashboardPolicy:
         with open(path or CONFIG_DIR / "manual_dashboard.yaml", encoding="utf-8") as source:
             raw = yaml.safe_load(source)
         return cls(int(raw["result_delay_business_days"]), int(raw["followup_window_days"]),
-                   dict(raw["handoff_defaults"]), int(raw["staff_name_max_length"]))
+                   dict(raw["handoff_defaults"]), int(raw["staff_name_max_length"]),
+                   int(raw["rut_result_delay_business_days"]))
 
 
 @dataclass(frozen=True)
@@ -117,7 +127,8 @@ class ManualDashboardService:
     def __init__(self, clock: Clock | None = None, calendar: ClinicCalendar | None = None,
                  policy: DashboardPolicy | None = None, codebook: ResultCodeBook | None = None,
                  store: LedgerStore | None = None, config: LedgerAppConfig | None = None,
-                 security: SecurityPolicy | None = None, export_dir: str | Path | None = None):
+                 security: SecurityPolicy | None = None, export_dir: str | Path | None = None,
+                 task_store: TaskStore | None = None, rulebook: RuleBook | None = None):
         self._clock = clock or SystemClock()
         self._calendar = calendar or ClinicCalendar.load()
         self._policy = policy or DashboardPolicy.load()
@@ -128,9 +139,15 @@ class ManualDashboardService:
         self._export_dir = export_dir if export_dir is not None else os.environ.get(
             self._config.export["directory_env"], "")
         self._handoff_kinds = self._config.handoff_kinds
+        self._review_kinds = self._config.review_kinds
         self._lock = RLock()
         self._preview: _Preview | None = None
         self._store = store if store is not None else MemoryStore()
+        # 규칙·할 일(Stage B). 저장은 커널 실행기가, 후보 계산은 이 모듈의 rules.py가 맡는다.
+        if task_store is None:
+            task_store = PostgresTaskStore(self.engine) if self.persistent else MemoryTaskStore()
+        self._tasks = TaskEngine(task_store, rulebook or RuleBook.load(),
+                                 self._task_candidates, self._clock)
         if store is None:
             self.reset()
 
@@ -139,13 +156,42 @@ class ManualDashboardService:
         return getattr(self._store, "persistent", False)
 
     @property
+    def clock(self) -> Clock:
+        return self._clock
+
+    @property
     def max_upload_bytes(self) -> int:
         return self._security.max_upload_bytes
+
+    @property
+    def tasks(self) -> TaskEngine:
+        return self._tasks
+
+    def _task_candidates(self, now: datetime) -> list:
+        entries = self._store.entries()
+        stages = {e.id: self._stage(e) for e in entries}
+        return ledger_candidates(entries, stages, now, self._tasks.book.specs, self._calendar, self._handoff_kinds)
 
     @property
     def engine(self):
         """DB 저장소의 연결. 로그인·접속기록이 같은 DB를 쓴다."""
         return self._store._engine
+
+    @contextmanager
+    def transaction(self):
+        """장부 변경·할 일·접속기록을 같은 업무로 저장한다. HTTP 핸들러 안에서 사용한다."""
+        with self._lock:
+            if not self.persistent:
+                yield
+                return
+            previous_preview = self._preview
+            try:
+                with database_transaction(self.engine):
+                    yield
+            except BaseException:
+                self._preview = previous_preview
+                self._tasks.invalidate_sync()
+                raise
 
     # ---------- 접속기록용 정보주체(차트번호) 조회
 
@@ -155,6 +201,32 @@ class ManualDashboardService:
     def subjects_of(self, entry_ids: list[UUID]) -> list[str]:
         wanted = set(entry_ids)
         return [e.chart_no for e in self._store.entries() if e.id in wanted]
+
+    def ledger_path_of(self, entry_id: UUID) -> str:
+        """그 검사가 속한 장부 화면 주소(조직검체 /dashboard, CLO /clo, 분변잠혈 /fobt)."""
+        return self._config.ledger_path(self._get(entry_id).kind)
+
+    def task_source(self, task) -> str | None:
+        if task.subject_type != "exam":
+            return None
+        try:
+            return f"{self.ledger_path_of(task.subject_id)}?selected_id={task.subject_id}"
+        except UserError:
+            return None
+
+    def recall_items(self) -> list[RecallItem]:
+        return [RecallItem("ENDOSCOPY", entry.id, entry.followup_due, entry.followup_done_on,
+                           entry.followup_done_by, f"/dashboard?selected_id={entry.id}")
+                for entry in self._store.entries() if entry.kind == "BIOPSY" and entry.followup_due]
+
+    def ledger_path(self, ledger: str) -> str:
+        """폼이 보낸 장부 이름을 알려진 주소로만 바꾼다. 모르는 값이면 조직검체 장부."""
+        return self._config.ledgers.get(ledger, self._config.ledgers["tissue"])["path"]
+
+    def _ledger_kinds(self, ledger: str) -> tuple[str, ...]:
+        if ledger not in self._config.ledgers:
+            raise DashboardError("알 수 없는 장부입니다.", 422)
+        return self._config.ledger_kinds(ledger)
 
     def pending_handoff_subjects(self) -> list[str]:
         return [e.chart_no for e in self._store.entries() if self._stage(e) == "HANDOFF_PENDING"]
@@ -169,7 +241,17 @@ class ManualDashboardService:
         return self._clock.now().astimezone(KST).date()
 
     def _stage(self, entry: LedgerEntry) -> str:
-        return entry.stage_for(self._handoff_kinds)
+        return entry.stage_for(self._handoff_kinds, self._review_kinds)
+
+    def _closed_on(self, entry: LedgerEntry) -> date | None:
+        """종결일. 원장 지시 단계가 없는 종류(CLO)는 결과 기록일이다(A27)."""
+        if self._stage(entry) != "CLOSED":
+            return None
+        if entry.closed_on:
+            return entry.closed_on
+        if entry.kind not in self._review_kinds and entry.decided_at is None:
+            return entry.reported_on
+        return None
 
     def _get(self, entry_id: UUID) -> LedgerEntry:
         for entry in self._store.entries():
@@ -182,6 +264,10 @@ class ManualDashboardService:
             self._store.write(**changes)
         except ConcurrentUpdate:
             raise DashboardError("다른 화면에서 먼저 바뀌었거나 이미 있는 번호입니다. 새로 고친 뒤 다시 입력해 주세요.", 409) from None
+        # 바뀐 검사의 할 일만 바로 열고 닫는다. 출력 기록처럼 검사가 바뀌지 않으면 돌리지 않는다.
+        subjects = {e.id for e in (*changes.get("inserted", ()), *changes.get("updated", ()))}
+        if subjects:
+            self._tasks.run(subjects)
 
     @staticmethod
     def _text(value: str, label: str, maximum: int, required: bool = True) -> str:
@@ -204,10 +290,19 @@ class ManualDashboardService:
             return Alert(pickup["text"], pickup["level"])
         if stage == "RESULT_PENDING":
             days = self._calendar.business_days_between(entry.waiting_since, today)
-            delayed = days > self._policy.result_delay_business_days
+            limit = (self._policy.rut_result_delay_business_days if entry.kind == "CLO"
+                     else self._policy.result_delay_business_days)
+            delayed = days > limit
+            if "RESULT_UNPARSED" in entry.review_codes:
+                return Alert("결과 표기 확인 · 다시 입력" + (" · 지연" if delayed else ""),
+                             "danger" if delayed else "warn")
             label = "위탁 후" if entry.entrusted_on else "검사 후"
             return Alert(f"{label} {days}진료일" + (" · 지연" if delayed else ""), "danger" if delayed else "normal")
+        positive = self._config.is_positive(entry.kind, entry.result_code)
+        label = self._config.kind_ledger(entry.kind).get("positive_label", "")
         if stage == "DOCTOR_PENDING":
+            if positive:
+                return Alert(f"양성 · {label}", "warn")
             if entry.needs_review:
                 return Alert(" · ".join(entry.review_labels), "warn")
             return Alert("과거 장부에서 가져옴" if entry.source == "IMPORT" else "결과 입력됨", "normal")
@@ -218,12 +313,24 @@ class ManualDashboardService:
             if left == 0:
                 return Alert("재검일 오늘", "danger")
             return Alert(f"재검 D-{left}", "warn" if left <= self._policy.followup_window_days else "normal")
+        if entry.decided_at is None and entry.kind not in self._review_kinds:
+            return Alert("결과 기록 · 종결", "normal")
+        if not self._config.has_followup(entry.kind):
+            return Alert(label, "warn") if positive else Alert("원장 확인", "normal")
         return Alert("재검 완료" if entry.followup_done_on else "재검 불필요", "normal")
 
-    def _pickup(self, today: date, now: datetime, pending: list[LedgerEntry]) -> dict:
+    def _pickup(self, today: date, now: datetime, pending: list[LedgerEntry], entries: list[LedgerEntry]) -> dict:
         """오늘 수탁기관 수령 시각과 인계 상태. 시각은 config/clinic.yaml이 원천이다."""
         pickup = self._calendar.pickup_time(today)
-        handed_today = [h for h in self._store.handoffs() if h.handed_at.astimezone(KST).date() == today]
+        handed_today = []
+        for handoff in self._store.handoffs():
+            if handoff.handed_at.astimezone(KST).date() != today:
+                continue
+            participants = [e for e in entries if e.handoff_id == handoff.id and e.kind in self._handoff_kinds]
+            if participants:
+                # 과거 합동 인계 기록은 보존하고, 화면의 건수·병 수만 현재 장부 기준으로 보여준다(A31).
+                handed_today.append(replace(handoff, case_count=len(participants),
+                                            specimen_count=sum(e.specimen_count or 1 for e in participants)))
         info = {"time": pickup, "pending_cases": len(pending),
                 "pending_specimens": sum(e.specimen_count or 1 for e in pending), "handed_today": handed_today}
         if not pending:
@@ -256,14 +363,15 @@ class ManualDashboardService:
         elif stage == "DOCTOR_PENDING":
             within = 0 if entry.needs_review else 1
         elif stage == "CLOSED":
-            within = -(entry.closed_on or entry.exam_date).toordinal()
+            within = -(self._closed_on(entry) or entry.exam_date).toordinal()
         else:
             within = 0
         return (STAGE_ORDER[stage], within, entry.exam_date, entry.chart_no)
 
     def _retention(self, entries: list[LedgerEntry], today: date) -> dict:
         years = self._security.retention_years
-        expired = [e for e in entries if e.closed_on and _years_after(e.closed_on, years) < today]
+        closed = [self._closed_on(e) for e in entries]
+        expired = [day for day in closed if day and _years_after(day, years) < today]
         return {"years": years, "status": self._security.retention_status, "expired": len(expired)}
 
     @staticmethod
@@ -291,23 +399,36 @@ class ManualDashboardService:
             return due_from, due_to
         return None, None
 
-    def _followups(self, stored: list[LedgerEntry], kind: str, query: str, window) -> list[LedgerEntry]:
-        """조건에 맞는 재검 예정 행을 재검일·차트번호 순서로."""
+    def _followups(self, stored: list[LedgerEntry], kind: str, query: str, window,
+                   kinds: tuple[str, ...] = KINDS) -> list[LedgerEntry]:
+        """조건에 맞는 재검 예정 행을 재검일·차트번호 순서로. kinds는 장부에 속한 종류."""
         start, end = window
-        rows = [e for e in stored if self._stage(e) == "FOLLOWUP" and (kind == "ALL" or e.kind == kind)
+        rows = [e for e in stored if self._stage(e) == "FOLLOWUP" and e.kind in kinds and (kind == "ALL" or e.kind == kind)
                 and (start is None or e.followup_due >= start) and (end is None or e.followup_due <= end)
                 and self._matches(e, query)]
         return sorted(rows, key=lambda e: (e.followup_due, e.chart_no))
 
     def snapshot(self, stage: str = "ALL", selected_id: UUID | None = None, query: str = "",
                  kind: str = "ALL", page: int = 1, due: str = "", due_from: date | None = None,
-                 due_to: date | None = None) -> dict:
+                 due_to: date | None = None, ledger: str = "tissue", positive: bool = False) -> dict:
         with self._lock:
+            self._tasks.run_if_stale()
+            kinds = self._ledger_kinds(ledger)
+            meta = self._config.ledgers[ledger]
+            followup = meta.get("followup", True)
+            # 재검 날짜가 없는 장부(분변잠혈)는 재검 예정 카드·기간 필터를 쓰지 않는다(A23).
+            # 이름표는 모든 단계를 남겨 둔다: 예전에 재검 날짜를 적은 Stool 행도 목록에서 읽을 수 있어야 한다.
+            stage_labels = dict(STAGE_LABELS) if followup else {**STAGE_LABELS, "DOCTOR_PENDING": "원장 확인 대기"}
+            stage_actions = dict(STAGE_ACTIONS) if followup else {**STAGE_ACTIONS, "DOCTOR_PENDING": "원장 확인 기록"}
+            if due and not followup:
+                raise DashboardError("이 장부는 재검 기간을 쓰지 않습니다.", 422)
+            if positive and meta.get("positive_re") is None:
+                raise DashboardError("이 장부는 양성 대상자 목록이 없습니다.", 422)
             if due:
                 stage = "FOLLOWUP"  # 기간 필터는 재검 대상에만 적용한다
             if stage != "ALL" and stage not in STAGE_LABELS:
                 raise DashboardError("알 수 없는 업무 분류입니다.", 422)
-            if kind != "ALL" and kind not in KINDS:
+            if kind != "ALL" and kind not in kinds:
                 raise DashboardError("알 수 없는 검사 종류입니다.", 422)
             query = query.strip()
             if len(query) > SEARCH_MAX:
@@ -317,11 +438,20 @@ class ManualDashboardService:
             stored = self._store.entries()
             stages = {e.id: self._stage(e) for e in stored}
             ordered = sorted(stored, key=lambda e: self._sort_key(e, stages[e.id], today))
-            pending = [e for e in ordered if stages[e.id] == "HANDOFF_PENDING"]
-            pickup = self._pickup(today, now, pending)
+            in_ledger = [e for e in ordered if e.kind in kinds]
+            pending = [e for e in in_ledger if stages[e.id] == "HANDOFF_PENDING"]
+            pickup = self._pickup(today, now, pending, in_ledger)
             alerts = {e.id: self._alert(e, stages[e.id], today, pickup) for e in ordered}
-            scoped = [e for e in ordered if kind == "ALL" or e.kind == kind]
+            scoped = [e for e in in_ledger if kind == "ALL" or e.kind == kind]
             counts = {key: sum(stages[e.id] == key for e in scoped) for key in STAGE_LABELS}
+            # 장부에 없는 단계 카드는 숨긴다: CLO 대장은 인계·원장 지시가 없다(A27). 남은 건이 있으면 보인다.
+            has_handoff = any(k in self._handoff_kinds for k in kinds)
+            has_review = any(k in self._review_kinds for k in kinds)
+            stage_cards = [key for key in STAGE_LABELS
+                           if (followup or key != "FOLLOWUP") and (counts[key] or not (
+                               (key == "HANDOFF_PENDING" and not has_handoff)
+                               or (key == "DOCTOR_PENDING" and not has_review)))]
+            columns = meta.get("export_headers")
 
             def count(stage_key: str, test) -> int:
                 return sum(stages[e.id] == stage_key and test(e) for e in scoped)
@@ -334,9 +464,14 @@ class ManualDashboardService:
                 "followup_overdue": count("FOLLOWUP", lambda e: e.followup_due < today),
                 "followup_soon": count("FOLLOWUP", lambda e: alerts[e.id].level == "warn"),
             }
+            # 양성 표기 결과의 수진자 수(차트번호 기준). CFS 시행 여부는 원장이 정한다.
+            positives = [e for e in scoped if self._config.is_positive(e.kind, e.result_code)]
+            flags["positive_subjects"] = len({e.chart_no for e in positives})
             window = self.due_window(due, today, due_from, due_to)
             if due:
-                matched = self._followups(stored, kind, query, window)
+                matched = self._followups(stored, kind, query, window, kinds)
+            elif positive:
+                matched = [e for e in positives if self._matches(e, query)]
             else:
                 matched = [e for e in scoped if (stage == "ALL" or stages[e.id] == stage) and self._matches(e, query)]
             pages = max(1, -(-len(matched) // PAGE_SIZE))
@@ -344,7 +479,7 @@ class ManualDashboardService:
             cases = matched[(page - 1) * PAGE_SIZE: page * PAGE_SIZE]
             selected = None
             if selected_id:
-                selected = next((e for e in stored if e.id == selected_id), None)
+                selected = next((e for e in in_ledger if e.id == selected_id), None)
                 if selected is None:
                     raise DashboardError("장부 항목을 찾을 수 없습니다.", 404)
             elif cases:
@@ -353,63 +488,109 @@ class ManualDashboardService:
                 "cases": cases, "matched": len(matched), "page": page, "pages": pages,
                 "counts": counts, "flags": flags, "alerts": alerts, "stages": stages,
                 "selected": selected, "today": today, "stage": stage, "query": query, "kind": kind,
-                "stage_labels": STAGE_LABELS, "stage_actions": STAGE_ACTIONS,
-                "kind_labels": {k: self._config.kinds[k]["label"] for k in KINDS},
+                "stage_labels": stage_labels, "stage_actions": stage_actions, "has_followup": followup, "stage_cards": stage_cards,
+                "positive_label": meta.get("positive_label", ""), "positive": positive,
+                "kind_labels": {k: self._config.kinds[k]["label"] for k in kinds},
                 "procedure_labels": PROCEDURE_LABELS, "handoff_kinds": self._handoff_kinds,
-                "total": len(stored), "pickup": pickup, "handoff_defaults": self._policy.handoff_defaults,
+                "ledger": ledger, "ledger_label": self._config.ledgers[ledger]["label"],
+                "has_handoff": has_handoff, "review_kinds": self._review_kinds,
+                # 수기 엑셀과 같은 열로 보는 장부(CLO 5열). 이름은 목록이라 가린다.
+                "columns": columns, "cells": {e.id: self._cells(e, columns) for e in cases} if columns else {},
+                "can_export_ledger": self._export_prefix(ledger) is not None,
+                "total": len(in_ledger), "pickup": pickup, "handoff_defaults": self._policy.handoff_defaults,
                 "sydney_text": self._codebook.format_sydney(dict(selected.sydney)) if selected else "",
-                "delay_days": self._policy.result_delay_business_days,
+                "delay_days": (self._policy.rut_result_delay_business_days if kinds == ("CLO",)
+                               else self._policy.result_delay_business_days),
                 "window_days": self._policy.followup_window_days,
                 "retention": self._retention(stored, today), "persistent": self.persistent,
                 "export_ready": bool(self._export_dir), "exports": self._store.exports()[-3:][::-1],
                 "due": due, "due_from": due_from, "due_to": due_to, "due_window": window, "due_labels": DUE_FILTERS,
                 # 화면 링크가 현재 조건을 이어받는 데 쓴다(템플릿 매크로 기본값은 화면 변수를 못 읽는다).
-                "current": {"stage": stage, "kind": kind, "query": query, "due": due,
+                "current": {"path": self._config.ledgers[ledger]["path"], "ledger": ledger,
+                            "stage": stage, "kind": kind, "query": query, "due": due, "positive": positive,
                             "due_from": due_from.isoformat() if due_from else "",
                             "due_to": due_to.isoformat() if due_to else ""},
             }
 
+    @staticmethod
+    def _cells(entry: LedgerEntry, columns: list[str]) -> list[str]:
+        values = []
+        for name in columns:
+            value = entry.display_name if name == "수진자명" else EXPORT_COLUMNS[name](entry)
+            values.append(value.strftime("%Y.%m.%d") if isinstance(value, date) else str(value or ""))
+        return values
+
     # ---------- 접수·인계·결과·지시
+
+    def _new_entry(self, kind: str, chart_no: str, patient_name: str, exam_date: date | None, sex: str,
+                   age: str, procedure_type: str, specimen_count: str, site: str, now: datetime,
+                   stored: list[LedgerEntry]) -> LedgerEntry:
+        """접수 1건의 입력을 검사해 장부 한 줄을 만든다. 저장은 호출한 쪽이 한 번에 한다."""
+        kind = self._check_kind(kind)
+        chart_no = chart_no.strip()
+        if not CHART_NO.match(chart_no):
+            raise DashboardError("차트번호는 영문·숫자 1~20자로 입력해 주세요.", 422)
+        name = self._text(patient_name, "성명", 30)
+        if exam_date is None or exam_date > self._today():
+            raise DashboardError("시행날짜(오늘 이전)를 입력해 주세요.", 422)
+        if sex not in ("", "M", "F"):
+            raise DashboardError("성별을 선택해 주세요.", 422)
+        if age and not (age.isdigit() and int(age) <= 130):
+            raise DashboardError("나이는 0~130 숫자로 입력해 주세요.", 422)
+        if kind == "CLO":
+            procedure_type = "stomach"
+        if kind == "STOOL":
+            specimen_count = ""  # 새 분변잠혈 접수에는 병 수를 받지 않는다. 과거 저장값은 유지한다(A31).
+        if procedure_type not in ("", *PROCEDURE_LABELS):
+            raise DashboardError("검사명(stomach·colon)을 선택해 주세요.", 422)
+        if kind == "BIOPSY" and not procedure_type:
+            raise DashboardError("조직검사는 검사명(stomach·colon)을 선택해 주세요.", 422)
+        if specimen_count and not (specimen_count.isdigit() and 1 <= int(specimen_count) <= 99):
+            raise DashboardError("개수(병)는 1~99로 입력해 주세요.", 422)
+        if kind == "BIOPSY" and not specimen_count:
+            raise DashboardError("조직검사는 개수(병)를 입력해 주세요.", 422)
+        if any(e.chart_no == chart_no and e.patient_name != name for e in stored):
+            raise DashboardError("같은 차트번호에 다른 이름이 등록돼 있습니다. 차트번호를 확인해 주세요.", 422)
+        return LedgerEntry(
+            id=uuid4(), kind=kind, chart_no=chart_no, patient_name=name, exam_date=exam_date,
+            created_at=now, updated_at=now, sex=sex or None, age=int(age) if age else None,
+            procedure_type=procedure_type or None, specimen_count=int(specimen_count) if specimen_count else None,
+            site=self._text(site, "부위", 80, required=False),
+        )
 
     def register(self, kind: str, chart_no: str, patient_name: str, exam_date: date | None, sex: str = "",
                  age: str = "", procedure_type: str = "", specimen_count: str = "", site: str = "") -> UUID:
         """새 검사 1건 접수. 같은 차트번호에 다른 이름이면 덮어쓰지 않고 거부한다."""
         with self._lock:
-            kind = self._check_kind(kind)
-            chart_no = chart_no.strip()
-            if not CHART_NO.match(chart_no):
-                raise DashboardError("차트번호는 영문·숫자 1~20자로 입력해 주세요.", 422)
-            name = self._text(patient_name, "수진자명", 30)
-            if exam_date is None or exam_date > self._today():
-                raise DashboardError("검사일(오늘 이전)을 입력해 주세요.", 422)
-            if sex not in ("", "M", "F"):
-                raise DashboardError("성별을 선택해 주세요.", 422)
-            if age and not (age.isdigit() and int(age) <= 130):
-                raise DashboardError("나이는 0~130 숫자로 입력해 주세요.", 422)
-            if kind == "CLO":
-                procedure_type = "stomach"
-            if procedure_type not in ("", *PROCEDURE_LABELS):
-                raise DashboardError("검사종류를 선택해 주세요.", 422)
-            if kind == "BIOPSY" and not procedure_type:
-                raise DashboardError("조직검사는 위·대장 검사종류를 선택해 주세요.", 422)
-            if specimen_count and not (specimen_count.isdigit() and 1 <= int(specimen_count) <= 99):
-                raise DashboardError("검체수량은 1~99로 입력해 주세요.", 422)
-            if kind == "BIOPSY" and not specimen_count:
-                raise DashboardError("조직검사는 검체수량을 입력해 주세요.", 422)
-            stored = self._store.entries()
-            if any(e.chart_no == chart_no and e.patient_name != name for e in stored):
-                raise DashboardError("같은 차트번호에 다른 이름이 등록돼 있습니다. 차트번호를 확인해 주세요.", 422)
-            now = self._clock.now()
-            entry = LedgerEntry(
-                id=uuid4(), kind=kind, chart_no=chart_no, patient_name=name, exam_date=exam_date,
-                created_at=now, updated_at=now, sex=sex or None, age=int(age) if age else None,
-                procedure_type=procedure_type or None, specimen_count=int(specimen_count) if specimen_count else None,
-                site=self._text(site, "검사위치", 80, required=False),
-            )
+            entry = self._new_entry(kind, chart_no, patient_name, exam_date, sex, age, procedure_type,
+                                    specimen_count, site, self._clock.now(), self._store.entries())
             self._write(inserted=[entry])
             return entry.id
 
-    def handoff(self, registered_by: str, handed_by: str, receiver_name: str, confirmed_count: int) -> None:
+    def register_endoscopy(self, chart_no: str, patient_name: str, exam_date: date | None, sex_age: str,
+                           procedure_type: str, biopsy: bool, site: str, specimen_count: str,
+                           rut: bool) -> list[UUID]:
+        """종이 검체 관리 장부(①) 한 줄 = 내시경 1회. 조직검사·RUT(CLO) 건을 함께 만들고 한 번에 저장한다."""
+        with self._lock:
+            sex, age = parse_sex_age(sex_age)
+            if procedure_type not in PROCEDURE_LABELS:
+                raise DashboardError("검사명(stomach·colon)을 선택해 주세요.", 422)
+            if not biopsy and not rut:
+                raise DashboardError("조직검사나 RUT 중 하나 이상을 선택해 주세요. 둘 다 없으면 장부에 올리지 않습니다.", 422)
+            if rut and procedure_type != "stomach":
+                raise DashboardError("RUT는 stomach 검사에서만 기록합니다.", 422)
+            now, stored = self._clock.now(), self._store.entries()
+            entries = []
+            if biopsy:
+                entries.append(self._new_entry("BIOPSY", chart_no, patient_name, exam_date, sex, age,
+                                               procedure_type, specimen_count, site, now, stored))
+            if rut:
+                entries.append(self._new_entry("CLO", chart_no, patient_name, exam_date, sex, age,
+                                               procedure_type, "", "", now, stored))
+            self._write(inserted=entries)
+            return [e.id for e in entries]
+
+    def handoff(self, registered_by: str, handed_by: str, receiver_name: str, confirmed_count: int) -> list[str]:
         """인계 대기 검체 전체를 한 번에 넘긴다. 확인 병 수가 장부와 다르면 기록하지 않는다."""
         with self._lock:
             pending = [e for e in self._store.entries() if self._stage(e) == "HANDOFF_PENDING"]
@@ -417,7 +598,7 @@ class ManualDashboardService:
                 raise DashboardError("인계할 검체가 없습니다.")
             limit = self._policy.staff_name_max_length
             names = (self._text(registered_by, "접수인", limit), self._text(handed_by, "인계인", limit),
-                     self._text(receiver_name, "인수인", limit))
+                     self._text(receiver_name, "수령인", limit))
             expected = sum(e.specimen_count or 1 for e in pending)
             if confirmed_count != expected:
                 raise DashboardError(
@@ -428,6 +609,7 @@ class ManualDashboardService:
             self._write(handoff=record, updated=[
                 replace_entry(e, now, handoff_id=record.id, entrusted_on=today, registered_by=names[0],
                               handed_by=names[1], received_by=names[2]) for e in pending])
+            return [e.chart_no for e in pending]
 
     def receive(self, entry_id: UUID, report_ref: str, result_notation: str, site_summary: str,
                 sydney_notation: str = "") -> None:
@@ -454,15 +636,22 @@ class ManualDashboardService:
                 raise DashboardError(str(error), 422) from None
             if sydney and entry.procedure_type != "stomach":
                 raise DashboardError("Sydney 등급은 위 검체에만 입력합니다.", 422)
-            site = self._text(site_summary, "검사위치", 80, required=entry.kind == "BIOPSY")
+            site = self._text(site_summary, "부위", 80, required=entry.kind == "BIOPSY")
             now = self._clock.now()
             self._write(updated=[replace_entry(
                 entry, now, report_ref=ref, reported_on=now.astimezone(KST).date(), findings=findings,
                 result_code=result_code, sydney=tuple(sydney.items()), site=site or entry.site, review_codes=())])
 
-    def _decision(self, entry: LedgerEntry, mode: str, due_date: date | None, reason: str, now: datetime):
+    def _decision(self, entry: LedgerEntry, mode: str, due_date: date | None, reason: str, now: datetime,
+                  actor: str | None):
         if self._stage(entry) != "DOCTOR_PENDING":
             raise DashboardError("결과 입력 후 원장 지시를 기록해 주세요.")
+        if not self._config.has_followup(entry.kind):
+            # 분변잠혈은 재검 날짜 없이 원장 확인만 남긴다. 메모는 선택(A23).
+            if mode != "confirmed":
+                raise DashboardError("분변잠혈 대장은 재검 날짜 없이 원장 확인만 기록합니다.", 422)
+            return replace_entry(entry, now, decided_at=now, decided_by=actor, followup_due=None,
+                                 no_followup_reason=self._text(reason, "확인 메모", 120, required=False))
         if mode == "required":
             if due_date is None:
                 raise DashboardError("원장이 정한 재검 날짜를 입력해 주세요.", 422)
@@ -473,14 +662,19 @@ class ManualDashboardService:
         else:
             raise DashboardError("재검 여부를 선택해 주세요.", 422)
         # 재검 간격을 추천하거나 계산하지 않고 입력 날짜만 보관한다.
-        return replace_entry(entry, now, decided_at=now, followup_due=due_date, no_followup_reason=clean_reason)
+        return replace_entry(entry, now, decided_at=now, decided_by=actor, followup_due=due_date,
+                             no_followup_reason=clean_reason)
 
-    def decide(self, entry_id: UUID, mode: str, due_date: date | None = None, reason: str = "") -> None:
+    def decide(self, entry_id: UUID, mode: str, due_date: date | None = None, reason: str = "",
+               actor: str | None = None) -> None:
+        """actor는 기록한 계정 이름이다(원장 본인 또는 대리 입력자)."""
         with self._lock:
-            self._write(updated=[self._decision(self._get(entry_id), mode, due_date, reason, self._clock.now())])
+            self._write(updated=[self._decision(self._get(entry_id), mode, due_date, reason, self._clock.now(),
+                                                actor)])
 
-    def bulk_not_required(self, entry_ids: list[UUID], reason: str) -> int:
-        """원장이 고른 여러 건에 같은 '재검 불필요' 지시를 한 번에 기록한다. 하나라도 안 되면 전부 취소."""
+    def bulk_not_required(self, entry_ids: list[UUID], reason: str, actor: str | None = None) -> int:
+        """원장이 고른 여러 건에 같은 '재검 불필요'(분변잠혈은 '확인') 지시를 한 번에 기록한다.
+        하나라도 안 되면 전부 취소."""
         with self._lock:
             unique = list(dict.fromkeys(entry_ids))
             if not unique or len(unique) > BULK_MAX:
@@ -489,18 +683,20 @@ class ManualDashboardService:
             if any(i not in stored for i in unique):
                 raise DashboardError("장부 항목을 찾을 수 없습니다.", 404)
             now = self._clock.now()
-            changes = [self._decision(stored[i], "not_required", None, reason, now) for i in unique]
+            changes = [self._decision(stored[i], "not_required" if self._config.has_followup(stored[i].kind)
+                                      else "confirmed", None, reason, now, actor) for i in unique]
             self._write(updated=changes)
             return len(changes)
 
-    def complete_followup(self, entry_id: UUID, done_on: date | None) -> None:
+    def complete_followup(self, entry_id: UUID, done_on: date | None, actor: str | None = None) -> None:
         with self._lock:
             entry = self._get(entry_id)
             if self._stage(entry) != "FOLLOWUP":
                 raise DashboardError("재검 예정 항목에서 기록해 주세요.")
             if done_on is None or done_on > self._today():
                 raise DashboardError("재검을 시행한 날짜(오늘 이전)를 입력해 주세요.", 422)
-            self._write(updated=[replace_entry(entry, self._clock.now(), followup_done_on=done_on)])
+            self._write(updated=[replace_entry(entry, self._clock.now(), followup_done_on=done_on,
+                                               followup_done_by=actor)])
 
     # ---------- 엑셀 가져오기·대조
 
@@ -534,6 +730,12 @@ class ManualDashboardService:
                     counts["invalid"] += 1
                     continue
                 match = by_ref.get((draft.kind, draft.report_ref)) if draft.report_ref else None
+                if match is not None and (match.chart_no != draft.chart_no or match.exam_date != draft.exam_date
+                                          or (match.procedure_type and draft.procedure_type
+                                              and match.procedure_type != draft.procedure_type)):
+                    issues.append(Issue(sheet.sheet, draft.row, "IDENTITY_MISMATCH", "접수번호"))
+                    counts["invalid"] += 1
+                    continue
                 if match is None:
                     match = next((e for e in by_natural[(draft.kind, draft.chart_no, draft.exam_date)]
                                   if e.id not in matched and (not draft.procedure_type or not e.procedure_type
@@ -569,15 +771,22 @@ class ManualDashboardService:
         }
         return summary, new_rows
 
-    def preview_import(self, data: bytes) -> str:
-        """업로드 엑셀을 메모리에서 읽어 DB와 대조한다. 아무것도 저장하지 않는다."""
+    def preview_import(self, data: bytes, ledger: str = "") -> str:
+        """업로드 엑셀을 메모리에서 읽어 DB와 대조한다. 아무것도 저장하지 않는다.
+        ledger를 고르면 시트 이름과 관계없이 그 장부 파일로 읽는다(A27)."""
         with self._lock:
+            kind = None
+            if ledger:
+                kinds = self._ledger_kinds(ledger)
+                if len(kinds) != 1:
+                    raise DashboardError("시트 이름으로 구분해 올려 주세요.", 422)
+                kind = kinds[0]
             if not data:
                 raise DashboardError("엑셀 파일을 선택해 주세요.", 422)
             if len(data) > self._security.max_upload_bytes:
                 raise DashboardError("파일이 너무 큽니다. 5MB 이하로 올려 주세요.", 413)
             try:
-                parsed = self._reader.read(data, self._today())
+                parsed = self._reader.read(data, self._today(), kind)
             except WorkbookError as error:
                 raise DashboardError(str(error), 422) from None
             summary, new_rows = self._classify(parsed, self._store.entries())
@@ -643,35 +852,54 @@ class ManualDashboardService:
             raise DashboardError("클라우드 동기화 폴더에는 저장하지 않습니다.", 409)
         return resolved
 
-    def export(self) -> ExportRecord:
-        with self._lock:
+    def _export_prefix(self, ledger: str) -> str | None:
+        """장부 사본 파일 이름. 분변잠혈은 종이 대장 ③ 양식으로 따로 출력하므로 없다(A22)."""
+        if ledger == "tissue":
+            return self._config.export["file_prefix"]
+        return self._config.ledgers[ledger].get("file_prefix")
+
+    def ledger_choices(self) -> dict[str, dict[str, str]]:
+        """엑셀 화면의 장부 선택지. 가져오기는 종류가 하나인 장부, 출력은 사본 양식이 있는 장부."""
+        ledgers = self._config.ledgers
+        return {"import": {n: m["label"] for n, m in ledgers.items() if len(self._config.ledger_kinds(n)) == 1},
+                "export": {n: m["label"] for n, m in ledgers.items() if self._export_prefix(n)}}
+
+    def export(self, ledger: str = "tissue") -> ExportRecord:
+        """장부 하나의 사본을 지정 폴더에 새 파일로 저장한다(조직검체, CLO 대장 A27)."""
+        with self.transaction():
+            kinds = self._ledger_kinds(ledger)
+            prefix = self._export_prefix(ledger)
+            if prefix is None:
+                raise DashboardError("이 장부는 종이 대장 대조 화면에서 출력합니다.", 422)
             folder = self._export_folder()
-            stored = self._store.entries()
+            stored = [e for e in self._store.entries() if e.kind in kinds]
             if not stored:
                 raise DashboardError("출력할 장부가 없습니다.", 422)
-            workbook = build_workbook([(e, self._stage(e)) for e in stored], self._config, self._codebook)
+            workbook = build_workbook([(e, self._stage(e)) for e in stored], self._config, self._codebook, kinds)
             now = self._clock.now()
-            name = f"{self._config.export['file_prefix']}_{now.astimezone(KST):%Y%m%d_%H%M%S}.xlsx"
+            name = f"{prefix}_{now.astimezone(KST):%Y%m%d_%H%M%S}.xlsx"
             try:
                 save_new_workbook(workbook, folder / name)  # 같은 이름이 있으면 덮어쓰지 않고 실패
             except FileExistsError:
                 raise DashboardError("같은 이름의 파일이 있습니다. 잠시 뒤 다시 출력해 주세요.", 409) from None
+            on_rollback(lambda: (folder / name).unlink(missing_ok=True))
             record = ExportRecord(uuid4(), now, name, len(stored))
             self._write(export=record)
             return record
 
     def export_followups(self, kind: str = "ALL", query: str = "", due: str = "", due_from: date | None = None,
-                         due_to: date | None = None) -> tuple[ExportRecord, list[str]]:
+                         due_to: date | None = None, ledger: str = "tissue") -> tuple[ExportRecord, list[str]]:
         """화면의 재검 대상 조건 그대로 대상자 목록만 지정 폴더에 저장한다. (기록, 차트번호들)"""
-        with self._lock:
-            if kind != "ALL" and kind not in KINDS:
+        with self.transaction():
+            kinds = self._ledger_kinds(ledger)
+            if kind != "ALL" and kind not in kinds:
                 raise DashboardError("알 수 없는 검사 종류입니다.", 422)
             query = query.strip()[:SEARCH_MAX]
             folder = self._export_folder()
             now = self._clock.now()
             today = now.astimezone(KST).date()
             window = self.due_window(due, today, due_from, due_to)
-            rows = self._followups(self._store.entries(), kind, query, window)
+            rows = self._followups(self._store.entries(), kind, query, window, kinds)
             if not rows:
                 raise DashboardError("조건에 맞는 재검 대상자가 없습니다.", 422)
             pickup = {"text": "", "level": "normal"}
@@ -679,7 +907,7 @@ class ManualDashboardService:
             start, end = window
             period = "전체 기간" if start is None and end is None else \
                 f"{start.isoformat() if start else '처음'} ~ {end.isoformat() if end else '끝'}"
-            title = (f"재검 대상자 · {DUE_FILTERS[due]} · {period} · {labels.get(kind, '전체 장부')}"
+            title = (f"재검 대상자 · {DUE_FILTERS[due]} · {period} · {labels.get(kind, self._config.ledgers[ledger]['label'])}"
                      f" · {len(rows)}명 · 출력 {now.astimezone(KST):%Y-%m-%d %H:%M}")
             workbook = build_followup_workbook(
                 [(e, self._alert(e, "FOLLOWUP", today, pickup).text) for e in rows], title, labels)
@@ -688,9 +916,94 @@ class ManualDashboardService:
                 save_new_workbook(workbook, folder / name)
             except FileExistsError:
                 raise DashboardError("같은 이름의 파일이 있습니다. 잠시 뒤 다시 출력해 주세요.", 409) from None
+            on_rollback(lambda: (folder / name).unlink(missing_ok=True))
             record = ExportRecord(uuid4(), now, name, len(rows))
             self._write(export=record)
             return record, [e.chart_no for e in rows]
+
+    # ---------- 종이 대장 대조 (A15)
+
+    def _paper_window(self, start: date | None, end: date | None) -> tuple[date, date]:
+        today = self._today()
+        start, end = start or today, end or start or today
+        if end < start:
+            raise DashboardError("기간의 끝 날짜가 시작 날짜보다 앞입니다.", 422)
+        if (end - start).days > DUE_RANGE_MAX_DAYS:
+            raise DashboardError("기간은 2년 이내로 지정해 주세요.", 422)
+        return start, end
+
+    def paper_rows(self, form: str, start: date | None = None, end: date | None = None) -> dict:
+        """종이 대장과 같은 열 순서의 행. ①은 내시경 1회(조직검사+RUT)를 한 줄로 묶는다. ③은 분변잠혈만.
+        날짜는 시행(접수)날짜 기준."""
+        if form not in PAPER_FORMS:
+            raise DashboardError("알 수 없는 대장입니다.", 422)
+        start, end = self._paper_window(start, end)
+        summary = ""
+        entries = sorted((e for e in self._store.entries() if start <= e.exam_date <= end),
+                         key=lambda e: (e.exam_date, e.created_at, e.chart_no))
+        if form == "specimen":
+            grouped: dict[tuple, dict] = {}
+            for e in entries:
+                if e.kind not in ("BIOPSY", "CLO"):
+                    continue
+                row = grouped.setdefault((e.exam_date, e.chart_no, e.procedure_type or "stomach"), {
+                    "exam_date": e.exam_date, "chart_no": e.chart_no, "name": e.patient_name,
+                    "display_name": e.display_name, "procedure": e.procedure_type or "stomach",
+                    "biopsy": None, "rut": None})
+                row["biopsy" if e.kind == "BIOPSY" else "rut"] = e
+            rows = []
+            for row in grouped.values():
+                b, r = row["biopsy"], row["rut"]
+                row["biopsy_text"] = "N" if b is None else " · ".join(
+                    part for part in ("Y", b.site, f"{b.specimen_count}병" if b.specimen_count else "") if part)
+                row["rut_done"] = "Y" if r else "N"
+                row["rut_result"] = (r.result_code or "판정 전") if r else ""
+                rows.append(row)
+        elif form == "fobt":
+            rows = [{"exam_date": e.exam_date, "chart_no": e.chart_no, "name": e.patient_name,
+                     "display_name": e.display_name, "sex": e.sex, "age": e.age, "reported_on": e.reported_on,
+                     "result": e.result_code or ""}
+                    for e in entries if self._config.kinds[e.kind]["ledger"] == "fobt"]
+            meta = self._config.ledgers["fobt"]
+            positive_subjects = len({e.chart_no for e in entries if self._config.kinds[e.kind]["ledger"] == "fobt"
+                                     and self._config.is_positive(e.kind, e.result_code)})
+            summary = f"{meta['positive_label']}자 {positive_subjects}명" if positive_subjects else ""
+        else:
+            rows = []
+            for e in entries:
+                if e.kind != "BIOPSY":
+                    continue
+                sydney = self._codebook.format_sydney(dict(e.sydney)) if e.sydney else ""
+                rows.append({
+                    "exam_date": e.exam_date, "report_ref": e.report_ref, "chart_no": e.chart_no,
+                    "name": e.patient_name, "display_name": e.display_name,
+                    "sex_age": format_sex_age(e.sex, e.age), "site": e.site, "registered_by": e.registered_by,
+                    "entrusted_on": e.entrusted_on, "handed_by": e.handed_by, "received_by": e.received_by,
+                    "reported_on": e.reported_on,
+                    "result": " ".join(part for part in (e.result_notation, sydney) if part)})
+        return {"form": form, "title": PAPER_FORMS[form]["title"], "headers": PAPER_FORMS[form]["headers"],
+                "rows": rows, "start": start, "end": end, "summary": summary}
+
+    def export_paper(self, form: str, start: date | None = None, end: date | None = None) -> tuple[ExportRecord, list[str]]:
+        """종이 대장과 같은 양식으로 지정 폴더에 저장한다. (기록, 차트번호들)"""
+        with self.transaction():
+            folder = self._export_folder()
+            data = self.paper_rows(form, start, end)
+            if not data["rows"]:
+                raise DashboardError("이 기간에 대조할 기록이 없습니다.", 422)
+            now = self._clock.now()
+            workbook = build_paper_workbook(form, data["rows"], data["start"], data["end"], now.astimezone(KST),
+                                            data["summary"])
+            name = (f"{PAPER_FORMS[form]['file_prefix']}_{data['start']:%Y%m%d}-{data['end']:%Y%m%d}"
+                    f"_{now.astimezone(KST):%H%M%S}.xlsx")
+            try:
+                save_new_workbook(workbook, folder / name)
+            except FileExistsError:
+                raise DashboardError("같은 이름의 파일이 있습니다. 잠시 뒤 다시 출력해 주세요.", 409) from None
+            on_rollback(lambda: (folder / name).unlink(missing_ok=True))
+            record = ExportRecord(uuid4(), now, name, len(data["rows"]))
+            self._write(export=record)
+            return record, [row["chart_no"] for row in data["rows"]]
 
     # ---------- 시연 초기화
 
@@ -746,6 +1059,18 @@ class ManualDashboardService:
                 seed.append(entry)
             self._store.replace_all(seed)
             self._preview = None
+            if isinstance(self._tasks.store, MemoryTaskStore):
+                self._tasks.store.clear()
+            self._tasks.run()
+
+
+def parse_sex_age(value: str) -> tuple[str, str]:
+    """'M/65' → ('M', '65'). 빈 값은 ('', ''). 형식이 다르면 추측하지 않고 거부한다."""
+    match = SEX_AGE.match(value or "")
+    if not match:
+        raise DashboardError("성별/나이는 M/65, F/56처럼 입력해 주세요.", 422)
+    sex = {"m": "M", "f": "F", "남": "M", "여": "F"}.get((match.group(1) or "").lower(), "")
+    return sex, match.group(2) or ""
 
 
 def form_date(value: str) -> date | None:

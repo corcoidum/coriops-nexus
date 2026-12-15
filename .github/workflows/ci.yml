@@ -30,6 +30,8 @@ jobs:
           --health-cmd "pg_isready -U coriops_test -d coriops_test"
           --health-interval 2s --health-timeout 3s --health-retries 30
     env:
+      CORIOPS_TEST_DATABASE_URL: postgresql+psycopg://coriops_test@127.0.0.1:5432/coriops_test
+      CORIOPS_TEST_ALLOW_RESET: '1'
       PGHOST: 127.0.0.1
       PGPORT: '5432'
       PGDATABASE: coriops_test
@@ -56,6 +58,10 @@ jobs:
             docker compose -f docker-compose.ledger.yml config --quiet
       - name: 시험 (pytest)
         run: python -m pytest -q
+      - name: 합성 DB 암호화 백업·복원 리허설
+        run: |
+          docker build -f Dockerfile.prototype -t coriops-nexus-prototype:local .
+          python scripts/verify_backup.py
 
   # 장부 컨테이너를 실제로 띄워 밖에서 두드려 본다. `config --quiet`로는 잡히지 않던 두 회귀를 막는다:
   # ① 발신 차단이 psycopg 이름 조회를 막아 로그인 불가 ② 읽기 전용 컨테이너에 /tmp가 없어 엑셀 출력 500.
@@ -104,3 +110,19 @@ jobs:
       - name: 정리 (CI 전용 일회용 볼륨 삭제)
         if: always()
         run: docker compose down -v --remove-orphans
+
+  # 원내 서버는 Windows다. DB 없이 도는 PDF 추출 시험만 Windows에서 돌린다(PostgreSQL 서비스 컨테이너 미지원).
+  pdf-windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: 의존성 설치
+        run: python -m pip install '.[test]'
+      - name: PDF 추출 시험 (pytest, DB 없음)
+        run: python -m pytest -q tests/pdf_worker

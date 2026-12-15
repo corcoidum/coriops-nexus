@@ -15,9 +15,8 @@ conventions:
   enum_storage: PostgreSQL TEXT(+ CHECK)
   status: implemented는 실제 테이블과 시험으로 일치를 검사, planned는 해당 단계에서 구현
   generated_docs: docs/ontology.md·erd.md·state-machine.md·fhir-mapping.md는 scripts/gen_docs.py가 만든다
-# 실제 테이블이 있지만 아직 클래스로 나누지 않은 전환기 테이블. Stage A-2에서 정식 테이블로 옮긴다.
-transitional_tables:
-  ledger_entries: Stage A-2에서 Patient·Exam·Specimen·ExamResult·DoctorReview·FollowUp으로 이전
+# 코드에는 없지만 DB에 남아 있는 전환기 테이블. 읽거나 쓰지 않는다. 0004에서 legacy 사본을 지워 지금은 없다.
+transitional_tables: {}
 enums:
   StaffRoleCode: [DOCTOR, ADMIN, NURSE, PRIVACY_OFFICER]
   Sex: [M, F]
@@ -30,7 +29,9 @@ enums:
   ResultCodeScope: [UPPER_GI, LOWER_GI, ANY]
   ResultSeverityTier: [ROUTINE, ATTENTION, CRITICAL]
   SydneyGrade: [NEG, POS1, POS2, POS3]
-  RuleRunStatus: [RUNNING, SUCCEEDED, FAILED]
+  RuleRunStatus: [SUCCEEDED, FAILED]
+  RuleRunScope: [ALL, SUBJECTS]
+  TaskPriority: [NORMAL, HIGH, URGENT]
   TaskStatus: [OPEN, DONE, DISMISSED, AUTO_RESOLVED]
 registries:
   result_codes: {source: config/result_codes.yaml, key: codes, owner: endoscopy_pathology}
@@ -133,8 +134,7 @@ classes:
       note: {type: string}
   # ---------- kernel: 환자 (Stage A-2)
   Patient:
-    status: planned
-    planned_stage: A-2
+    status: implemented
     table: patients
     layer: kernel
     fhir: Patient
@@ -142,12 +142,11 @@ classes:
     fields:
       chart_no: {type: string, unique: true}
       name: {type: string}
-      sex: {type: enum, enum: Sex, nullable: true}
-    constraints: [같은 차트번호에 다른 이름이 들어오면 덮어쓰지 않고 거부, 주민번호·연락처·주소는 저장하지 않음]
+    constraints: [같은 차트번호에 다른 이름이 들어오면 덮어쓰지 않고 거부, 주민번호·연락처·주소는 저장하지 않음,
+                  성별·나이는 장부 행마다 적힌 값이라 Exam에 둔다]
   # ---------- endoscopy_pathology: 조직검체·CLO·Stool 장부
   Exam:
-    status: planned
-    planned_stage: A-2
+    status: implemented
     table: exams
     layer: endoscopy_pathology
     fhir: ServiceRequest / Procedure
@@ -158,15 +157,15 @@ classes:
       exam_date: {type: date}
       procedure_type: {type: enum, enum: ProcedureType, nullable: true}
       age: {type: integer, nullable: true}
+      sex: {type: enum, enum: Sex, nullable: true}
       report_ref: {type: string, nullable: true}
       source: {type: enum, enum: EntrySource}
       import_batch_id: {type: uuid, references: ImportBatch, relation: importedIn, nullable: true}
       version: {type: integer}
     unique: [[kind, report_ref]]
-    constraints: [age는 검사 당시 나이, report_ref는 수탁기관 접수번호, version은 화면 동시 수정 확인용]
+    constraints: [age는 검사 당시 나이, sex는 장부 행에 적힌 값 그대로(다른 행으로 채우지 않음), report_ref는 수탁기관 접수번호, version은 화면 동시 수정 확인용]
   Specimen:
-    status: planned
-    planned_stage: A-2
+    status: implemented
     table: specimens
     layer: endoscopy_pathology
     fhir: Specimen
@@ -182,8 +181,7 @@ classes:
       entrusted_on: {type: date, nullable: true}
     constraints: [specimen_count는 1~99병, 인계 시 장부 병 수와 확인 병 수가 같아야 기록]
   ExamResult:
-    status: planned
-    planned_stage: A-2
+    status: implemented
     table: exam_results
     layer: endoscopy_pathology
     fhir: DiagnosticReport
@@ -198,8 +196,7 @@ classes:
     constraints: [판독문 원문·자유서술 저장 금지, 조직검사는 findings·CLO·Stool은 20자 이내 판정 result_code,
                   review_codes는 사람이 확인할 표기 문제(미등록 코드 등)]
   DoctorReview:
-    status: planned
-    planned_stage: A-2
+    status: implemented
     table: doctor_reviews
     layer: endoscopy_pathology
     fhir: null
@@ -212,8 +209,7 @@ classes:
     constraints: [재검 필요 여부와 날짜는 원장이 정하며 시스템이 추천·계산하지 않음,
                   decided_by가 null이면 Stage A 이전 자료(기록자 미보존)]
   FollowUp:
-    status: planned
-    planned_stage: A-2
+    status: implemented
     table: followups
     layer: endoscopy_pathology
     fhir: ServiceRequest
@@ -302,62 +298,96 @@ classes:
                   severity_tier는 화면 정렬·강조 전용이며 재검 필요 여부·기한 결정에 사용 금지]
   # ---------- kernel: 규칙·할 일 (Stage B)
   Rule:
-    status: planned
-    planned_stage: B
+    status: implemented
     table: rules
     layer: kernel
     fhir: PlanDefinition
-    description: 상태·기한·누락을 찾는 규칙 1개. 매개변수는 config/rules.yaml
+    description: 상태·기한·누락을 찾는 규칙 1개. 제목·담당·일수는 config/rules.yaml에서 맞춘다
     fields:
       rule_id: {type: string, unique: true}
       params: {type: jsonb}
       enabled: {type: boolean}
       config_hash: {type: string}
+    constraints: [설정에서 빠진 규칙은 지우지 않고 끈다(기존 할 일의 출처 보존)]
   RuleRun:
-    status: planned
-    planned_stage: B
+    status: implemented
     table: rule_runs
     layer: kernel
     fhir: null
-    description: 규칙 실행 1회
+    description: 규칙 실행 1회. 전체(ALL) 또는 방금 바뀐 검사(SUBJECTS)
     fields:
-      rule_id: {type: uuid, references: Rule, relation: evaluates}
       evaluated_at: {type: timestamptz}
-      finished_at: {type: timestamptz, nullable: true}
+      finished_at: {type: timestamptz}
+      scope: {type: enum, enum: RuleRunScope}
       status: {type: enum, enum: RuleRunStatus}
       config_hash: {type: string}
       candidate_count: {type: integer}
+      created_count: {type: integer}
+      resolved_count: {type: integer}
       error_code: {type: string, nullable: true}
+    constraints: [이름·차트번호를 기록하지 않음, 실패해도 업무 기록은 되돌리지 않고 실패만 남김]
+  LabReceipt:
+    layer: screening_lab
+    description: 공통 환자에 연결된 혈액 접수·결과·직원 처리 사실. 임상 판단은 하지 않는다
+    fhir: DiagnosticReport
+    status: implemented
+    table: lab_cases
+    fields:
+      patient_id: {type: uuid, references: Patient}
+      received_date: {type: date}
+      report_ref: {type: string}
+      sex: {type: string, nullable: true}
+      age: {type: string, nullable: true}
+      exam_kinds: {type: jsonb}
+      entrusted_date: {type: date, nullable: true}
+      report_date: {type: date, nullable: true}
+      items: {type: jsonb}
+      result_received: {type: boolean}
+      followup_note: {type: string, nullable: true}
+      critical_marked_at: {type: timestamptz, nullable: true}
+      critical_reported_at: {type: timestamptz, nullable: true}
+      result_entered_at: {type: timestamptz, nullable: true}
+      checked_at: {type: timestamptz, nullable: true}
+      critical_marked_by: {type: string}
+      critical_reported_by: {type: string}
+      result_entered_by: {type: string}
+      checked_by: {type: string}
+      registered_by: {type: string}
+      version: {type: integer}
+    constraints: [공통 환자 대조, 비어 있지 않은 접수번호 유일, version 낙관적 동시성 제어]
   Task:
-    status: planned
-    planned_stage: B
+    status: implemented
     table: tasks
     layer: kernel
     fhir: Task
-    description: 규칙이 만든 할 일 1건. 같은 대상·같은 회차는 한 번만
+    description: 규칙이 만든 할 일 1건. 같은 규칙·대상·기준날짜는 한 번만
     fields:
       rule_id: {type: uuid, references: Rule, relation: createdBy}
+      run_id: {type: uuid, references: RuleRun, relation: openedIn}
       subject_type: {type: string}
       subject_id: {type: uuid}
       dedupe_key: {type: string, unique: true}
       title: {type: string}
+      priority: {type: enum, enum: TaskPriority}
       assignee_role: {type: enum, enum: StaffRoleCode}
       opened_at: {type: timestamptz}
       due_at: {type: timestamptz}
       status: {type: enum, enum: TaskStatus}
       resolved_at: {type: timestamptz, nullable: true}
       resolved_by: {type: string, nullable: true}
-      condition_cleared_at: {type: timestamptz, nullable: true}
-    constraints: [제목은 고정 문구이며 이름·차트번호·결과 금지]
+      resolution_note: {type: string}
+    constraints: ['dedupe_key={rule_id}:{subject_type}:{subject_id}:{anchor}', 제목은 고정 문구이며 이름·차트번호·결과 금지,
+                  OPEN이면 resolved_at 없음, 사람이 닫은(DONE·DISMISSED) 키는 조건이 남아도 다시 만들지 않음,
+                  DISMISSED는 사유 필수]
 workflow:
   entity: Exam
   stored: false
   derivation:
     - {stage: HANDOFF_PENDING, when: 인계가 필요한 종류(config/ledger_app.yaml handoff=true)이고 위탁일이 없음}
-    - {stage: RESULT_PENDING, when: 결과보고일이 없음}
-    - {stage: DOCTOR_PENDING, when: 원장 지시가 없음}
+    - {stage: RESULT_PENDING, when: '결과보고일이 없음. 또는 원장 지시가 없는 CLO에서 판정 값이 없거나 RESULT_UNPARSED 검토 표시가 남아 있음'}
+    - {stage: DOCTOR_PENDING, when: '원장 지시 단계가 있는 장부(config/ledger_app.yaml ledgers.*.doctor_review, 기본 true)이고 원장 지시가 없음. CLO는 결과를 기록하면 종결(A27)'}
     - {stage: FOLLOWUP, when: 재검 계획이 있고 재검 완료일이 없음}
-    - {stage: CLOSED, when: 그 밖(재검 불필요 지시 또는 재검 완료)}
+    - {stage: CLOSED, when: '그 밖(재검 불필요 지시, 재검 완료, 또는 CLO 결과 기록)'}
   labels:
     HANDOFF_PENDING: 인계 대기
     RESULT_PENDING: 결과 대기
@@ -369,14 +399,16 @@ workflow:
     - {from: '[*]', to: RESULT_PENDING, action: register, permission: ledger.register, guard: handoff_not_required}
     - {from: HANDOFF_PENDING, to: RESULT_PENDING, action: handoff, permission: ledger.handoff, guard: bottle_count_matches}
     - {from: RESULT_PENDING, to: DOCTOR_PENDING, action: receive, permission: ledger.result, guard: registered_notation}
+    - {from: RESULT_PENDING, to: CLOSED, action: receive, permission: ledger.result, guard: no_doctor_review}
     - {from: DOCTOR_PENDING, to: FOLLOWUP, action: decide_required, permission: ledger.decide, guard: doctor_due_date}
     - {from: DOCTOR_PENDING, to: CLOSED, action: decide_not_required, permission: ledger.decide, guard: doctor_reason}
     - {from: FOLLOWUP, to: CLOSED, action: complete_followup, permission: ledger.followup, guard: done_date_not_future}
   guards:
-    handoff_required: 종류의 handoff=true
-    handoff_not_required: 종류의 handoff=false
+    handoff_required: 종류의 handoff=true(조직검사만, A31)
+    handoff_not_required: 종류의 handoff=false(CLO·분변잠혈은 접수 후 결과 대기로, A31)
     bottle_count_matches: 인계 대기 전체의 장부 병 수와 직원이 센 병 수가 같고 접수인·인계인·인수인이 모두 있음
     registered_notation: 조직검사는 등록 코드 표기, CLO·Stool은 20자 이내 판정. Sydney는 위 검체만
+    no_doctor_review: 원장 지시 단계가 없는 장부(CLO 대장, A27). 판정 값이 있고 RESULT_UNPARSED 표시가 없는 결과를 기록하면 종결하며 제균치료·재검 판단은 EMR에서 한다
     doctor_due_date: 원장이 정한 재검 날짜가 있음(시스템이 간격을 계산하지 않음)
     doctor_reason: 재검 불필요 사유가 있음. 여러 건 일괄 지시는 하나라도 실패하면 전부 취소
     done_date_not_future: 재검 시행일이 오늘 이전

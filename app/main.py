@@ -19,15 +19,23 @@ from starlette.formparsers import MultiPartParser
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.home import router as home_router
+from app.routes_tasks import router as task_router
+from app.task_dashboard import TaskDashboardService
+from app.kernel.recall import RecallRegistry
+from app.routes_recall import router as recall_router
 from app.kernel.access_log import AccessLogger
 from app.kernel.auth import AuthService
 from app.kernel.network import NetworkPolicy
 from app.kernel.routes_auth import router as auth_router
 from app.kernel.web import SESSION_COOKIE, UserError, demo_actor, same_origin
+from app.kernel.tasks import PostgresTaskStore
 from app.modules.endoscopy_pathology.ledger_db import PostgresStore
 from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
 from app.modules.endoscopy_pathology.routes_manual_dashboard import router
 from app.modules.screening_lab.dashboard import LabDashboardService
+from app.modules.screening_lab.store import PostgresLabStore
+from app.modules.screening_lab.pdf_assist import PdfAssist
+from app.modules.screening_lab.routes_pdf import router as pdf_router
 from app.modules.screening_lab.routes_dashboard import router as lab_router
 
 
@@ -37,7 +45,8 @@ PASSWORD_PATHS = ("/account/password", "/logout")
 
 def default_service() -> ManualDashboardService:
     if os.environ.get("CORIOPS_DATABASE_URL"):
-        return ManualDashboardService(store=PostgresStore())
+        store = PostgresStore()
+        return ManualDashboardService(store=store, task_store=PostgresTaskStore(store._engine))
     return ManualDashboardService()
 
 
@@ -47,6 +56,9 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
     app = FastAPI(title="CoriOps Nexus · 조직검체 장부", docs_url=None, redoc_url=None, openapi_url=None)
     service = service or default_service()
     app.state.dashboard_service = service
+    app.state.task_service = TaskDashboardService(service.tasks, service.task_source, service.transaction)
+    app.state.recalls = RecallRegistry(service.clock)
+    app.state.recalls.register("ENDOSCOPY", service.recall_items)
     if service.persistent:
         # DB에 저장하는 한 로그인·접속기록을 끌 수 없다.
         engine = service.engine
@@ -56,8 +68,10 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
         app.state.network = network or NetworkPolicy.load()
     else:
         app.state.auth, app.state.access_log, app.state.network = None, None, None
-    # 혈액검체 탭은 아직 저장소가 없는 합성 시연이므로 DB 모드에서는 조립하지 않는다.
-    app.state.lab_service = None if service.persistent else (lab_service or LabDashboardService())
+    # 환자·권한·접속기록과 같은 엔진을 써서 혈액 변경도 동일 트랜잭션에서 확정한다.
+    app.state.lab_service = (LabDashboardService(clock=service.clock, store=PostgresLabStore(service.engine))
+                             if service.persistent else (lab_service or LabDashboardService(clock=service.clock)))
+    app.state.pdf_assist = PdfAssist(app.state.lab_service)
     # 업로드 엑셀이 임시 디스크 파일로 넘어가지 않게, 허용 크기까지 메모리에 둔다.
     MultiPartParser.spool_max_size = max(MultiPartParser.spool_max_size, service.max_upload_bytes + 64 * 1024)
     app.state.csrf_token = csrf_token or secrets.token_urlsafe(32)
@@ -86,6 +100,14 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
         if request.method == "POST" and not same_origin(request):
             return error_page(request, "다른 사이트에서 보낸 요청은 받지 않습니다.", 403)
         path = request.url.path
+        if request.method == "POST" and path.startswith("/lab/pdf/"):
+            # multipart이 파일을 임시 디스크로 넘기기 전에 요청 크기를 제한한다.
+            length = request.headers.get("content-length", "")
+            if not length.isdigit() or request.headers.get("transfer-encoding"):
+                return error_page(request, "크기를 확인할 수 없는 PDF 요청입니다.", 411)
+            limits = app.state.pdf_assist.limits
+            if int(length) > limits["maximum_upload_bytes"] + limits["maximum_multipart_overhead_bytes"]:
+                return error_page(request, "PDF 허용 크기를 초과했습니다.", 413)
         if app.state.auth is None:
             request.state.actor = demo_actor(app.state.csrf_token)
             return await call_next(request)
@@ -114,6 +136,9 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
             "default-src 'none'; style-src 'self'; img-src 'self' data:; "
             "form-action 'self'; base-uri 'none'; frame-ancestors 'none'; connect-src 'none'"
         )
+        if request.url.path == "/lab":
+            # 혈액 입력란 추가·삭제용 로컬 스크립트만 허용한다. 외부 통신은 계속 막는다.
+            response.headers["Content-Security-Policy"] += "; script-src 'self'"
         return response
 
     @app.exception_handler(UserError)
@@ -128,9 +153,12 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
     app.mount("/static", StaticFiles(directory=web / "static"), name="static")
     app.include_router(auth_router)
     app.include_router(home_router)
+    app.include_router(task_router)
+    app.include_router(recall_router)
     app.include_router(router)
     if app.state.lab_service is not None:
         app.include_router(lab_router)
+        app.include_router(pdf_router)
     return app
 
 

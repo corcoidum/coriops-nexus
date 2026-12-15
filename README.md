@@ -1,12 +1,24 @@
 # CoriOps Nexus v0.1
 
+> **CoriOps Nexus = Clinic Operations Platform**
+>
+> CoriOps Nexus는 의원의 실제 업무 흐름과 규칙에 맞춘 **원내 맞춤형 Clinic Operations Platform**이다. 의원에 흩어진 데이터와 업무 규칙을 연결하고, 놓치면 안 되는 후속 업무를 찾아내고 추적한다.
+
+- **업무 범위:** Endoscopy Scheduling(내시경 예약), Pathology / Specimen(병리·검체), Lab, Screening(검진), BMD / Vaccine / Recall, Task Center, Audit.
+- **공통 기반·확장 범위:** PostgreSQL / Ontology, Rule Engine, Task Engine, 향후 AI Agent Tool Layer.
+- **명시적 비범위:** PACS, DICOM storage/viewer(영상 저장·뷰어), EMR replacement(EMR 대체), insurance billing(보험 청구), prescription(처방), automated diagnosis(자동 진단).
+
+이 범위는 플랫폼의 목표이며 각 기능의 구현 완료를 뜻하지 않는다. EMR은 진료 원본, 기존 PACS/DICOM 서버는 영상 원본을 맡고, Nexus는 원내 LAN에서 운영 업무를 관리한다. AI Agent Tool Layer는 권한·사람 승인·감사기록을 전제로 하는 향후 단계다.
+
 [![CI](https://github.com/corcoidum/coriops-nexus/actions/workflows/ci.yml/badge.svg)](https://github.com/corcoidum/coriops-nexus/actions/workflows/ci.yml)
 
 > 방향과 단계: [ROADMAP.md](ROADMAP.md) · AI 도우미·기여자 작업 규칙: [AGENTS.md](AGENTS.md)
 
-내시경 검체 채취 → 수탁 의뢰 → 결과 수신 → 원장 확인 → 환자 안내 → F/U 등록을 관리할 원내 LAN 전용 보조 업무대장이다. 진단·치료·F/U 주기는 원장이 결정한다. 조직검사 결과는 등록된 결과 코드(예: `TA#2(L)`)와 Sydney 등급만 구조화해 저장하고 판독문 원문은 저장하지 않는다(A11, 정식 앱 설계). 연락처, 주소, 주민등록번호, 보험정보는 저장하지 않는다.
+최근 구현·실행 범위: [2026-11-05 진행 기록](docs/checkpoint-2026-11-05.md). 이전 인계: [2026-10-27](docs/checkpoint-2026-10-27.md).
 
-**지금은 수동 입력으로 첫 화면을 확인한다.** 씨젠은 직접 확인하고 기존 Excel 장부는 평소대로 관리한다. 자동 로그인·약어 자동 변환은 뒤로 미룬다. 약어 사전 없이 합성 자료 12건으로 **오늘 씨젠 인계(3자·병 수 대조) → 결과 코드 입력 → 원장 지시 기록 → 재검 대상 관리** 흐름을 눌러볼 수 있다. 결과 설명은 EMR에서 관리한다(A12).
+현재 첫 구현은 내시경 검체 채취 → 수탁 의뢰 → 결과 수신 → 원장 확인 → F/U 등록을 관리하는 보조 업무대장이다. 진단·치료·F/U 주기는 원장이 결정한다. 조직검사 결과는 등록된 결과 코드(예: `TA#2(L)`)와 Sydney 등급만 구조화해 저장하고 판독문 원문은 저장하지 않는다(A11, 정식 앱 설계). 연락처, 주소, 주민등록번호, 보험정보는 저장하지 않는다.
+
+**합성 자료로 업무 흐름을 확인한다.** 씨젠 자동 로그인·약어 자동 해석은 하지 않는다. 조직검체·CLO·분변잠혈·혈액 접수, 담당별 Task, 원본 기반 Recall 조회를 제공한다. 혈액 PDF는 지원 배치를 로컬 추출·대조한 뒤 직원이 확정한다. 결과 설명은 EMR에서 관리한다(A12).
 
 ```sh
 docker compose -f docker-compose.prototype.yml --profile dashboard up -d --build dashboard
@@ -16,7 +28,7 @@ docker compose -f docker-compose.prototype.yml --profile dashboard up -d --build
 
 **DB 저장 장부(A13):** 입력은 앱에서 하고 PostgreSQL이 원본이다. 기존 엑셀(Biopsy·CLO·Stool)은 가져오기·대조에, 엑셀 출력은 지정 원내 폴더에만 쓴다. `.env` 설정 후 `docker compose -f docker-compose.ledger.yml up -d --build` → <http://127.0.0.1:8766/dashboard> · [장부 앱 사용법](docs/ledger-app.md). DB 모드에서는 개인 계정 로그인·접속기록이 항상 켜진다(첫 계정: `python -m app.manage create-staff`). 원장 결재 전에는 합성 자료로만 시험한다.
 
-**합성 시연 전용이며 재시작하면 입력이 초기화된다.** 실제 자료 입력·인증·영구 DB 저장·접속/감사기록·LAN 운영은 정식 앱에서 구현할 후속 범위다. 아래는 최초 Phase 0 설계 기록이며 오늘 시연을 위해 모든 문서를 먼저 검토할 필요는 없다. [17열 Excel 프로토타입](docs/excel-prototype.md)도 유지한다.
+**검증 자료는 합성만 사용한다.** 메모리 시연은 재시작하면 초기화되고, DB 모드는 혈액을 포함한 장부·계정·처리·접속기록을 PostgreSQL에 저장한다. 실제 환자자료·원내 운영 전환에는 권한·보관·운영 검증이 별도로 필요하다. 아래 최초 Phase 설계 기록과 현재 구현을 구분한다. [17열 Excel 프로토타입](docs/excel-prototype.md)도 유지한다.
 
 GitHub 저장소: [corcoidum/coriops-nexus](https://github.com/corcoidum/coriops-nexus). Phase 1은 확인 질문과 승인 후 시작한다.
 
@@ -24,7 +36,7 @@ GitHub 저장소: [corcoidum/coriops-nexus](https://github.com/corcoidum/coriops
 
 같은 날 제안한 씨젠 자동 조회·Excel 갱신 설계 [ADR-005](docs/decisions/ADR-005-seegene-excel-integration.md)는 보류한다. 환자별 다음 내시경 시점은 원장이 결정하며, 첫 화면에서는 사람이 그 날짜를 입력한다.
 
-2026-10-25: 검진 혈액검체 결과 대장을 조직검체 대장과 별도 모듈(`app/modules/screening_lab/`)로 진행한다. 사용자 제공 13열로 합성 Excel 프로토타입을 구현했다. [계획·확정 사항](docs/blood-ledger-plan.md)
+2026-10-25: 검진 혈액검체 결과 대장을 조직검체 대장과 별도 모듈(`app/modules/screening_lab/`)로 진행한다. 원내 실제 서식(제목 줄 + 12열, A19)으로 합성 Excel 프로토타입을 구현했다. [계획·확정 사항](docs/blood-ledger-plan.md)
 
 ## 먼저 검토할 문서
 
@@ -36,11 +48,11 @@ GitHub 저장소: [corcoidum/coriops-nexus](https://github.com/corcoidum/coriops
 6. [개인정보 대응표](docs/privacy/compliance-matrix.md), [보유·파기 초안](docs/privacy/retention-policy.md)
 7. [확장 계약·Phase Gate](docs/roadmap.md), [검증 계획](docs/verification-plan.md)
 
-`ontology/coriops.yaml`(v0.2)이 클래스·속성·enum·관계·FHIR 대응·단계의 단일 원천이다. `docs/ontology.md`, `erd.md`, `state-machine.md`, `fhir-mapping.md`는 `python scripts/gen_docs.py`로 만들며 직접 고치지 않는다. 시험(`tests/prototype/test_ontology.py`)이 YAML·코드 테이블·생성 문서의 일치를 검사한다. 이전 검토안(0.1-design.2)은 [docs/archive](docs/archive/ontology-0.1-design.2.yaml)에 있다. `config/`는 설계 데이터이며 실행 설정으로 사용하지 않는다.
+`ontology/coriops.yaml`이 클래스·속성·enum·관계·FHIR 대응·단계의 단일 원천이다. `docs/ontology.md`, `erd.md`, `state-machine.md`, `fhir-mapping.md`는 `python scripts/gen_docs.py`로 만들며 직접 고치지 않는다. 시험(`tests/prototype/test_ontology.py`)이 YAML·코드 테이블·생성 문서의 일치를 검사한다. 이전 검토안(0.1-design.2)은 [docs/archive](docs/archive/ontology-0.1-design.2.yaml)에 있다. `config/`의 진료일·업무·권한·입력 제한을 실행 시 읽으며, 가정·승인 상태는 운영 정책의 확정과 구분한다.
 
 ## 지정 기술 스택
 
-Python 3.12 / FastAPI / SQLAlchemy 2.0 / Alembic / Pydantic v2 / PostgreSQL 16 + psycopg 3 / Jinja2 + HTMX + Alpine.js / APScheduler / holidays / openpyxl / argon2-cffi / pytest / Docker Compose + Caddy. SQLite·Redis·외부 API·AI 기능을 추가하지 않는다.
+Python 3.12 / FastAPI / SQLAlchemy 2.0 / Alembic / Pydantic v2 / PostgreSQL 16 + psycopg 3 / Jinja2 + HTMX + Alpine.js / APScheduler / holidays / openpyxl / argon2-cffi / pytest / Docker Compose + Caddy. 현재 구현 단계에서는 SQLite·Redis·외부 API·AI 기능을 추가하지 않는다.
 
 Alembic은 DB 구조 변경을 순서가 있는 파일로 관리하는 도구다. Phase 1에서 `upgrade`로 적용하고 `downgrade`로 되돌리는 과정을 PostgreSQL에 검증한다.
 
@@ -58,7 +70,21 @@ Get-Content -Encoding UTF8 .\ontology\coriops.yaml
 docker version
 ```
 
-현재 실행은 `docker-compose.prototype.yml`을 사용한다. [첫 대시보드](docs/manual-dashboard.md) 또는 [Excel 프로토타입](docs/excel-prototype.md)을 시험·시연할 수 있으며, 정식 앱의 Alembic 마이그레이션은 아직 준비되지 않았다. 전체 검증 계획은 [검증 계획](docs/verification-plan.md)을 참고한다.
+합성 시연은 `docker-compose.prototype.yml`, DB 저장은 `docker-compose.ledger.yml`을 사용한다. DB 장부의 Alembic 0001~0005와 upgrade/downgrade 시험을 유지한다. 전체 검증 계획은 [검증 계획](docs/verification-plan.md)을 참고한다. 암호화 백업·복원은 [독립 합성 리허설](docs/backup-rehearsal.md)로 확인한다.
+
+## 테스트 DB 보호
+
+전체 pytest는 테이블을 초기화한다. 운영 DB 설정이 있는 터미널에서 실행하지 않는다. Compose의 `test` 서비스는 전용 URL과 초기화 허용을 내부에서 설정하며 운영 볼륨을 쓰지 않는다.
+
+로컬 PostgreSQL 16을 직접 쓰는 경우, 시험 전용 `coriops_test` 사용자·DB를 준비한 뒤 PowerShell에서 실행한다. 비밀번호는 시험 DB의 `PGPASSWORD` 환경변수로 전달한다.
+
+```powershell
+$env:CORIOPS_TEST_DATABASE_URL = 'postgresql+psycopg://coriops_test@127.0.0.1:5432/coriops_test'
+$env:CORIOPS_TEST_ALLOW_RESET = '1'
+python -m pytest -q
+```
+
+`CORIOPS_DATABASE_URL`이 위 시험 URL과 다르거나, 초기화 허용이 없거나, 사용자·DB 이름이 `coriops_test`가 아니면 수집 전에 중단한다. URL 쿼리와 외부 DB 주소도 허용하지 않는다. 앱 실행용 환경과 시험용 환경을 별도 터미널에서 관리한다.
 
 ## 배포 전에 확인할 운영 절차 — 아직 실행하지 않음
 

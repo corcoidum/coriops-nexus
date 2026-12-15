@@ -16,8 +16,10 @@ import zipfile
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
-from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.page import PageMargins
+from openpyxl.worksheet.pagebreak import Break
 import yaml
 
 from .ledger_model import KINDS, KST, LedgerEntry
@@ -39,6 +41,7 @@ ISSUE_LABELS = {
     "INVALID_VALUE": "형식 오류(빈 값으로 가져옴)",
     "INVALID_REQUIRED": "필수 값 형식 오류(가져오지 않음)",
     "NAME_MISMATCH": "같은 차트번호에 다른 이름(가져오지 않음)",
+    "IDENTITY_MISMATCH": "접수번호는 같지만 환자·검사 정보가 다름(가져오지 않음)",
     "MISSING_HEADER": "필수 열 없음(시트 전체 건너뜀)",
     "TOO_MANY_ROWS": "행 수 초과(시트 전체 건너뜀)",
     "DUPLICATE_IN_FILE": "파일 안 중복 행(첫 행만 사용)",
@@ -60,24 +63,55 @@ class LedgerAppConfig:
     short_result_pattern: re.Pattern
     max_rows_per_sheet: int
     export: dict
+    ledgers: dict[str, dict]
 
     @classmethod
     def load(cls, path: Path | None = None) -> LedgerAppConfig:
         with open(path or DEFAULT_CONFIG, encoding="utf-8") as source:
             raw = yaml.safe_load(source)
-        if set(raw["kinds"]) != set(KINDS):
+        if set(raw["kinds"]) != set(KINDS) or any(meta["ledger"] not in raw["ledgers"] for meta in raw["kinds"].values()):
             raise ValueError("INVALID_LEDGER_APP_CONFIG")
+        for name, meta in raw["ledgers"].items():
+            if set(meta.get("export_headers") or ()) - set(EXPORT_COLUMNS):
+                raise ValueError(f"INVALID_EXPORT_HEADERS:{name}")
         return cls(
             kinds=raw["kinds"], fields={k: tuple(v) for k, v in raw["fields"].items()},
             required_fields=tuple(raw["required_fields"]), ignored_headers=frozenset(raw["ignored_headers"]),
             procedure_types=raw["procedure_types"], sexes=raw["sexes"],
             short_result_pattern=re.compile(raw["short_result_pattern"]),
             max_rows_per_sheet=int(raw["max_rows_per_sheet"]), export=raw["export"],
+            ledgers={name: {**meta, "positive_re": re.compile(meta["positive_pattern"], re.IGNORECASE)
+                            if meta.get("positive_pattern") else None}
+                     for name, meta in raw["ledgers"].items()},
         )
+
+    def ledger_kinds(self, ledger: str) -> tuple[str, ...]:
+        """그 장부 화면에 보이는 검사 종류(KINDS 순서)."""
+        return tuple(kind for kind in KINDS if self.kinds[kind]["ledger"] == ledger)
+
+    def ledger_path(self, kind: str) -> str:
+        return self.ledgers[self.kinds[kind]["ledger"]]["path"]
+
+    def kind_ledger(self, kind: str) -> dict:
+        return self.ledgers[self.kinds[kind]["ledger"]]
+
+    def has_followup(self, kind: str) -> bool:
+        """그 종류의 원장 지시에 재검 날짜가 있는지. 분변잠혈은 없다(A23)."""
+        return self.kind_ledger(kind).get("followup", True)
+
+    def is_positive(self, kind: str, result_code: str) -> bool:
+        """직원이 적은 결과가 결과지의 양성 표기인지. 표기만 보고, 수치·임상 의미는 판단하지 않는다."""
+        pattern = self.kind_ledger(kind)["positive_re"]
+        return bool(pattern and result_code and pattern.search(result_code))
 
     @property
     def handoff_kinds(self) -> frozenset[str]:
         return frozenset(kind for kind, meta in self.kinds.items() if meta["handoff"])
+
+    @property
+    def review_kinds(self) -> frozenset[str]:
+        """결과 뒤 원장 지시(확인) 단계가 있는 종류. CLO는 없다(A27)."""
+        return frozenset(kind for kind in KINDS if self.kind_ledger(kind).get("doctor_review", True))
 
     def header_to_field(self) -> dict[str, str]:
         return {alias: name for name, aliases in self.fields.items() for alias in aliases}
@@ -190,7 +224,9 @@ class LedgerReader:
         self.config = config
         self.codebook = codebook
 
-    def read(self, data: bytes, today: date) -> ParsedWorkbook:
+    def read(self, data: bytes, today: date, kind: str | None = None) -> ParsedWorkbook:
+        """kind를 주면 시트 이름과 관계없이 모든 시트를 그 종류로 읽는다(장부별 파일, A27).
+        그때 필수 열이 없는 시트(요약표 등)는 읽지 않은 시트로만 보고한다."""
         try:
             workbook = load_workbook(BytesIO(data), read_only=True, data_only=True)
         except (zipfile.BadZipFile, KeyError, OSError, ValueError, TypeError):
@@ -199,19 +235,24 @@ class LedgerReader:
         result = ParsedWorkbook(sheets=[], issues=[], other_sheets=[])
         try:
             for worksheet in workbook.worksheets:
-                kind = sheet_kinds.get(worksheet.title.strip().casefold())
-                if kind is None:
+                sheet_kind = kind or sheet_kinds.get(worksheet.title.strip().casefold())
+                sheet = None if sheet_kind is None else self._read_sheet(
+                    worksheet, sheet_kind, today, result.issues, optional=kind is not None)
+                if sheet is None:
                     result.other_sheets.append(worksheet.title)
                     continue
-                result.sheets.append(self._read_sheet(worksheet, kind, today, result.issues))
+                result.sheets.append(sheet)
         finally:
             workbook.close()
         if not result.sheets:
-            raise WorkbookError("Biopsy·CLO·Stool 시트를 찾지 못했습니다. 시트 이름을 확인해 주세요.")
+            if kind:
+                raise WorkbookError("필수 열(검사일·차트번호·수진자명)이 있는 시트를 찾지 못했습니다. 첫 줄의 열 이름을 확인해 주세요.")
+            raise WorkbookError("Biopsy·CLO·Stool 시트를 찾지 못했습니다. 시트 이름을 확인하거나 장부 종류를 골라 주세요.")
         self._check_names_in_file(result)
         return result
 
-    def _read_sheet(self, worksheet, kind: str, today: date, issues: list[Issue]) -> SheetResult:
+    def _read_sheet(self, worksheet, kind: str, today: date, issues: list[Issue],
+                    optional: bool = False) -> SheetResult | None:
         sheet = SheetResult(kind=kind, sheet=worksheet.title)
         rows = worksheet.iter_rows(values_only=True)
         header = next(rows, ())
@@ -230,6 +271,8 @@ class LedgerReader:
         present = set(columns.values())
         missing = [FIELD_LABELS[f] for f in self.config.required_fields if f not in present]
         if missing:
+            if optional:
+                return None
             issues.extend(Issue(sheet.sheet, 0, "MISSING_HEADER", label) for label in missing)
             sheet.skipped = True
             return sheet
@@ -338,6 +381,10 @@ class LedgerReader:
             except NotationError:
                 draft.review_codes.append("SYDNEY_UNPARSED")
 
+        # 회신날짜 열이 없는 장부(CLO 대장)는 결과가 적힌 행의 결과 날짜를 검사일로 본다(A27).
+        if (draft.reported_on is None and (draft.result_code or draft.findings)
+                and self.config.kind_ledger(kind).get("result_date_default") == "exam_date"):
+            draft.reported_on = draft.exam_date
         # 과거 행은 이미 인계된 것으로 본다. 오늘 행은 위탁일이 없으면 인계 대기로 남긴다.
         if (self.config.kinds[kind]["handoff"] and draft.entrusted_on is None
                 and (draft.reported_on or draft.exam_date < today)):
@@ -393,13 +440,32 @@ def _append(sheet, values) -> None:
             cell.number_format = "yyyy.mm.dd"
 
 
-def build_workbook(rows: list[tuple[LedgerEntry, str]], config: LedgerAppConfig, codebook: ResultCodeBook) -> Workbook:
-    """DB 사본 엑셀. 종류별 시트, 기존 17열 + 재검 2열. 이 파일을 고쳐 DB로 되돌리지 않는다."""
+# 장부별 고정 열(config ledgers.*.export_headers)에 쓸 수 있는 열 이름과 값.
+EXPORT_COLUMNS = {
+    "검사일": lambda e: e.exam_date, "접수번호": lambda e: e.report_ref, "차트번호": lambda e: e.chart_no,
+    "수진자명": lambda e: e.patient_name, "나이": lambda e: e.age, "성별": lambda e: e.sex,
+    "CLO결과": lambda e: e.result_notation, "검사결과": lambda e: e.result_notation,
+    "결과보고일": lambda e: e.reported_on, "위탁일": lambda e: e.entrusted_on,
+}
+
+
+def build_workbook(rows: list[tuple[LedgerEntry, str]], config: LedgerAppConfig, codebook: ResultCodeBook,
+                   kinds: tuple[str, ...] = KINDS) -> Workbook:
+    """DB 사본 엑셀. 종류별 시트, 기존 17열 + 재검 2열. 수기 엑셀 열이 정해진 장부(CLO 5열, A27)는
+    그 열만 쓴다. 이 파일을 고쳐 DB로 되돌리지 않는다."""
     workbook = Workbook()
     workbook.remove(workbook.active)
     followup_headers = tuple(config.export["followup_headers"])
-    for kind in KINDS:
+    for kind in kinds:
         sheet = workbook.create_sheet(config.kinds[kind]["sheet_names"][0])
+        fixed = config.kind_ledger(kind).get("export_headers")
+        if fixed:
+            _header(sheet, tuple(fixed))
+            sheet.freeze_panes = "A2"
+            for entry, _ in sorted((r for r in rows if r[0].kind == kind), key=lambda r: (r[0].exam_date, r[0].chart_no)):
+                _append(sheet, [EXPORT_COLUMNS[name](entry) for name in fixed])
+            sheet.auto_filter.ref = f"A1:{get_column_letter(len(fixed))}{max(sheet.max_row, 1)}"
+            continue
         headers = (LEDGER_HEADERS if kind == "BIOPSY" else SHORT_HEADERS) + followup_headers
         _header(sheet, headers)
         sheet.freeze_panes = "E2"
@@ -442,4 +508,120 @@ def build_followup_workbook(rows: list[tuple[LedgerEntry, str]], title: str, kin
                         entry.chart_no, entry.patient_name, entry.age, entry.sex, entry.result_notation,
                         entry.decided_at.astimezone(KST).date() if entry.decided_at else None])
     sheet.auto_filter.ref = f"A3:{get_column_letter(len(FOLLOWUP_HEADERS))}{max(sheet.max_row, 3)}"
+    return workbook
+
+
+# ---------- 종이 대장 양식 (A15). 열 이름·순서는 원내 종이 대장과 같다.
+PAPER_FORMS = {
+    "specimen": {
+        "title": "검체 관리 장부", "short": "① 검체 관리 장부", "file_prefix": "검체관리장부",
+        "headers": ("시행날짜", "차트번호", "성명", "검사명\n(위/대장내시경)", "조직검사 유무, 위치 및 개수",
+                    "RUT\n유무", "RUT\n결과"),
+        "keys": ("exam_date", "chart_no", "name", "procedure", "biopsy_text", "rut_done", "rut_result"),
+        "widths": (12, 12, 12, 16, 44, 8, 10),
+    },
+    "pathology": {
+        "title": "조직병리검체 접수, 인계, 인수 및 회신결과 대장 (위/대장)", "short": "② 조직병리검체 대장",
+        "file_prefix": "조직병리검체대장",
+        "headers": ("날짜", "접수번호", "차트번호", "성명", "성별/나이", "부위", "접수인(서명)", "위탁날짜",
+                    "인계인(서명)", "수령인(서명)", "회신날짜", "결과"),
+        "keys": ("exam_date", "report_ref", "chart_no", "name", "sex_age", "site", "registered_by", "entrusted_on",
+                 "handed_by", "received_by", "reported_on", "result"),
+        "widths": (11, 11, 10, 12, 9, 14, 11, 11, 11, 11, 11, 28),
+    },
+    # 원내 분변잠혈 대장(A22): 한 쪽을 좌우 두 칸 묶음으로 나눠 쓴다. 왼쪽을 다 채운 뒤 오른쪽을 채운다.
+    "fobt": {
+        "title": "분변잠혈검사 결과기록대장", "short": "③ 분변잠혈 대장", "file_prefix": "분변잠혈대장",
+        "subtitle": "[검진] Stool occult blood 정량",
+        "headers": ("접수\n일자", "차트\n번호", "수진자", "성별", "나이", "결과\n보고일", "결과\n(참고치\n<100ng/mL)"),
+        "keys": ("exam_date", "chart_no", "name", "sex", "age", "reported_on", "result"),
+        "widths": (11, 9, 12, 5, 5, 11, 14),
+        "two_up": True, "rows_per_page": 20,
+    },
+}
+
+
+def format_sex_age(sex: str | None, age: int | None) -> str:
+    """종이 대장 표기 M/65. 빈 쪽은 비워 둔다."""
+    if not sex and age is None:
+        return ""
+    return f"{sex or ''}/{age if age is not None else ''}"
+
+
+def build_paper_workbook(form: str, rows: list[dict], start: date, end: date, printed: datetime,
+                         summary: str = "") -> Workbook:
+    """종이 대장과 같은 열 순서·제목으로 출력한다. A4 가로, 열 이름 줄은 쪽마다 반복."""
+    spec = PAPER_FORMS[form]
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = spec["file_prefix"]
+    blocks = 2 if spec.get("two_up") else 1
+    width = len(spec["headers"])
+    columns = width * blocks
+    thin = Side(style="thin", color="000000")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    sheet.merge_cells(start_row=1, start_column=1, end_row=1, end_column=columns)
+    sheet["A1"] = spec["title"]
+    sheet["A1"].font = Font(bold=True, size=16, underline="single")
+    sheet["A1"].alignment = Alignment(horizontal="center", vertical="center")
+    sheet.row_dimensions[1].height = 30
+    sheet.merge_cells(start_row=2, start_column=1, end_row=2, end_column=columns)
+    sheet["A2"] = ((f"{spec['subtitle']} · " if spec.get("subtitle") else "")
+                   + f"기간 {start:%Y.%m.%d} ~ {end:%Y.%m.%d} · {len(rows)}줄 · "
+                   + (f"{summary} · " if summary else "") + f"출력 {printed:%Y.%m.%d %H:%M}"
+                   " · CoriOps DB 사본(종이 대장 대조용)")
+    sheet["A2"].font = Font(size=9, color="555555")
+    sheet["A2"].alignment = Alignment(horizontal="right")
+    for block in range(blocks):
+        for offset, (label, col_width) in enumerate(zip(spec["headers"], spec["widths"]), 1):
+            index = block * width + offset
+            cell = sheet.cell(3, index, label)
+            cell.fill = PatternFill("solid", fgColor="EEEAE0")
+            cell.font = Font(bold=True, size=10)
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            cell.border = border
+            sheet.column_dimensions[get_column_letter(index)].width = col_width
+    sheet.row_dimensions[3].height = 44 if blocks > 1 else 30
+    if blocks == 1:
+        for row in rows:
+            _append(sheet, [row[key] if row[key] is not None else "" for key in spec["keys"]])
+            sheet.row_dimensions[sheet.max_row].height = 22
+            for cell in sheet[sheet.max_row]:
+                cell.border = border
+                cell.alignment = Alignment(vertical="center", wrap_text=True)
+    else:
+        # 쪽마다 왼쪽 칸을 rows_per_page줄 채운 뒤 오른쪽 칸을 채운다. 빈 줄도 테두리를 그려 손으로 적을 수 있게 한다.
+        per_page = spec["rows_per_page"]
+        pages = max(1, -(-len(rows) // (per_page * blocks)))
+        for page in range(pages):
+            for line in range(per_page):
+                sheet_row = 4 + page * per_page + line
+                # 머리글을 포함해 A4 가로 한 장에 20줄이 들어가는 높이다(LibreOffice PDF로 확인).
+                sheet.row_dimensions[sheet_row].height = 20
+                for block in range(blocks):
+                    position = page * per_page * blocks + block * per_page + line
+                    row = rows[position] if position < len(rows) else None
+                    for offset, key in enumerate(spec["keys"], 1):
+                        value = row[key] if row is not None and row[key] is not None else ""
+                        cell = sheet.cell(sheet_row, block * width + offset, value)
+                        if isinstance(value, str):
+                            cell.data_type, cell.number_format = "s", "@"
+                        elif isinstance(value, date):
+                            cell.number_format = "yyyy-mm-dd"
+                        cell.border = border
+                        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+                # 두 칸 묶음 사이를 굵은 선으로 나눈다.
+                divider = sheet.cell(sheet_row, width)
+                divider.border = Border(left=thin, right=Side(style="medium", color="000000"), top=thin, bottom=thin)
+            if page < pages - 1:
+                sheet.row_breaks.append(Break(id=4 + (page + 1) * per_page - 1))
+    sheet.freeze_panes = "A4"
+    sheet.print_title_rows = "3:3"
+    sheet.page_setup.orientation = "landscape"
+    sheet.page_setup.paperSize = sheet.PAPERSIZE_A4
+    sheet.page_setup.fitToWidth = 1
+    if blocks > 1:
+        sheet.page_margins = PageMargins(left=0.4, right=0.4, top=0.5, bottom=0.5)
+    sheet.page_setup.fitToHeight = 0
+    sheet.sheet_properties.pageSetUpPr.fitToPage = True
     return workbook
