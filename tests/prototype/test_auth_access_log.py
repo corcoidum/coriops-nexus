@@ -9,7 +9,7 @@ from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
 import pytest
-from sqlalchemy import create_engine, inspect, select, text
+from sqlalchemy import create_engine, event, inspect, select, text
 from sqlalchemy.exc import DBAPIError
 
 from app.kernel.access_log import AccessLogger
@@ -126,6 +126,33 @@ def test_task_close_is_audited_atomic_and_role_checked(parts, clock, monkeypatch
         assert next(t for t in service.tasks.store.tasks() if t.id == task.id).resolved_by == "tasknurse"
         assert service.subject_of(entry_id) == "T-0910"
         assert client.post(path, data={"status": "DONE", "csrf_token": token}).status_code == 409
+
+
+def test_task_list_uses_single_exam_query_without_loading_patient_data(parts):
+    app, auth, _, service = parts
+    make_staff(auth, "taskbatch", ["NURSE"])
+    entries = [service.register("BIOPSY", f"T-09{i:02}", "테스트할일", date(2026, 11, 4),
+                               procedure_type="stomach", specimen_count="1") for i in range(3)]
+    service.tasks.run()
+    queries = []
+
+    def capture(connection, cursor, statement, parameters, context, executemany):
+        if "FROM exams" in statement:
+            queries.append(statement)
+
+    with client_for(app) as client:
+        assert login(client, "taskbatch").status_code == 303
+        event.listen(service.engine, "before_cursor_execute", capture)
+        try:
+            page = client.get("/tasks")
+        finally:
+            event.remove(service.engine, "before_cursor_execute", capture)
+        assert page.status_code == 200
+        for entry_id in entries:
+            assert f"/dashboard?selected_id={entry_id}" in page.text
+    assert len(queries) == 1
+    assert queries[0].startswith("SELECT exams.id, exams.kind")
+    assert "JOIN" not in queries[0]
 
 
 @pytest.mark.parametrize("operation,target", [
