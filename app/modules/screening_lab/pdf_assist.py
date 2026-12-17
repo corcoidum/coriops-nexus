@@ -60,7 +60,8 @@ def parse_text(content: str) -> ParsedResult:
             continue
         match = re.fullmatch(r"([A-Za-z][A-Za-z0-9_-]*)\s*:?\s+(.+)", line)
         if not match:
-            if re.search(r"\s[HL]$", line):
+            # 항목에서 분리된 H/L은 연결할 행을 확정할 수 없으므로 확정 저장을 막는다.
+            if re.search(r"(?:^|\s)[HL]$", line):
                 issues.append("배치를 해석할 수 없는 H/L 항목이 있습니다.")
             continue
         key, body = match.groups()
