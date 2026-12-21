@@ -64,6 +64,25 @@ def test_mismatches_and_unknown_items_block_commit(setup, content, message):
     assert lab.case(case_id).stage == "RESULT_PENDING"
 
 
+@pytest.mark.parametrize("flag", ["H", "L"])
+def test_detached_flag_blocks_http_confirmation_even_with_inline_flag(setup, flag):
+    clock, lab, _, _, case_id = setup
+    app = create_app(ManualDashboardService(clock=clock), lab_service=lab)
+    content = TEXT.replace("AST 52 U/L H", f"AST 52 U/L H\nCHOL 220 mg/dL\n{flag}")
+    data = {"csrf_token": app.state.csrf_token}
+    with TestClient(app) as client:
+        response = client.post(f"/lab/pdf/preview/{case_id}", data=data,
+            files={"file": ("synthetic.pdf", pdf_bytes(content), "application/pdf")}, follow_redirects=False)
+        assert response.status_code == 303
+        location = response.headers["location"]
+        page = client.get(location)
+        assert page.status_code == 200
+        assert "배치를 해석할 수 없는 H/L 항목이 있습니다." in page.text
+        token = location.rsplit("/", 1)[1]
+        assert client.post(f"/lab/pdf/commit/{token}", data={**data, "acknowledged": "1"}).status_code == 422
+        assert lab.case(case_id).stage == "RESULT_PENDING"
+
+
 def test_preview_is_session_bound_expires_and_checks_staff_confirmation(setup):
     clock, lab, assist, actor, case_id = setup
     token = assist.create(actor, case_id, pdf_bytes())
