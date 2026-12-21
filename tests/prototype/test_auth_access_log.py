@@ -664,9 +664,11 @@ def test_lab_migration_can_downgrade_and_upgrade_again(clean):
     assert "lab_cases" in inspect(clean).get_table_names()
 
 
-def test_pdf_confirmation_audit_failure_rolls_back_and_preserves_preview(parts, monkeypatch):
-    from pdf_helpers import pdf_bytes
-    app, auth, logger, _ = parts
+@pytest.mark.parametrize("flag", ["H", "L"])
+@pytest.mark.parametrize("column", ["Hb 13.8 g/dL", "D1890 28 U/L", "REPORT_REF:", "REPORT_REF: TEST-PDF-0001"])
+def test_pdf_mixed_flag_cannot_commit_or_create_success_log(parts, flag, column):
+    from pdf_helpers import TEXT, pdf_bytes
+    app, auth, _, service = parts
     make_staff(auth, "pdfadmin", ["ADMIN"])
     with client_for(app) as client:
         login(client, "pdfadmin")
@@ -674,8 +676,38 @@ def test_pdf_confirmation_audit_failure_rolls_back_and_preserves_preview(parts, 
         lab_intake(client, token, chart_no="T-PDF0001", patient_name="테스트PDF",
                    exam_kinds=["일반검진6종", "추가b형간염", "추가c형간염"])
         case = app.state.lab_service.snapshot()["cases"][0]
+        assert not case.record.report_ref
+        content = TEXT.replace("Hb 13.8 g/dL", "CHOL 220 mg/dL")
+        if column.startswith("REPORT_REF:"):
+            content = content.replace("REPORT_REF: TEST-PDF-0001", f"{column} {flag}")
+        else:
+            content = content.replace("CHOL 220 mg/dL", f"CHOL 220 mg/dL\n{flag}    {column}")
         response = client.post(f"/lab/pdf/preview/{case.id}", data={"csrf_token": token},
-                               files={"file": ("synthetic.pdf", pdf_bytes())}, follow_redirects=False)
+                               files={"file": ("synthetic.pdf", pdf_bytes(content))}, follow_redirects=False)
+        assert response.status_code == 303
+        location = response.headers["location"]
+        page = client.get(location)
+        assert page.status_code == 200 and "저장할 수 없습니다" in page.text
+        assert "수기 입력으로 돌아가기" in page.text and "/lab/pdf/commit/" not in page.text
+        path = "/lab/pdf/commit/" + location.rsplit("/", 1)[1]
+        assert client.post(path, data={"csrf_token": token, "acknowledged": "1"}).status_code == 422
+        assert app.state.lab_service.case(case.id) == case
+        assert not any(row.target_type == "lab_pdf_commit" and row.outcome == "OK" for row in logs(service.engine))
+
+
+def test_pdf_confirmation_audit_failure_rolls_back_and_preserves_preview(parts, monkeypatch):
+    from pdf_helpers import TEXT, pdf_bytes
+    app, auth, logger, service = parts
+    make_staff(auth, "pdfadmin", ["ADMIN"])
+    with client_for(app) as client:
+        login(client, "pdfadmin")
+        token = csrf(client)
+        lab_intake(client, token, chart_no="T-PDF0001", patient_name="테스트PDF",
+                   exam_kinds=["일반검진6종", "추가b형간염", "추가c형간염"])
+        case = app.state.lab_service.snapshot()["cases"][0]
+        content = TEXT + "CHOL 220 mg/dL L\nD1890 28 U/L H\n"
+        response = client.post(f"/lab/pdf/preview/{case.id}", data={"csrf_token": token},
+                               files={"file": ("synthetic.pdf", pdf_bytes(content))}, follow_redirects=False)
         assert response.status_code == 303
         preview_token = response.headers["location"].rsplit("/", 1)[1]
         path = f"/lab/pdf/commit/{preview_token}"
@@ -693,6 +725,10 @@ def test_pdf_confirmation_audit_failure_rolls_back_and_preserves_preview(parts, 
         assert client.post(path, data={"csrf_token": token, "acknowledged": "1"}).status_code == 200
         assert app.state.lab_service.case(case.id).result_entered_by == "pdfadmin"
         assert app.state.lab_service.case(case.id).version == 2
+        items = app.state.lab_service.case(case.id).record.items
+        assert [(i.name, i.value, i.flag) for i in items if i.flag] == [
+            ("AST", "52", "H"), ("CHOL", "220", "L"), ("GGT", "28", "H")]
+        assert sum(row.target_type == "lab_pdf_commit" and row.outcome == "OK" for row in logs(service.engine)) == 1
 
 
 # ---------- 접속 대역 제한 (고시 제6조①)

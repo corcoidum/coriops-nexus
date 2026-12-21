@@ -50,6 +50,12 @@ def parse_text(content: str) -> ParsedResult:
         line = " ".join(raw.split())
         if not line:
             continue
+        match = re.fullmatch(r"([A-Za-z][A-Za-z0-9_-]*)\s*:?\s+(.+)", line)
+        name = names.get(match[1].casefold()) if match else None
+        # 등록 항목 끝의 판정만 아래에서 검증한다. 다른 열·머리글에 섞인 독립 H/L은 추측하지 않는다.
+        tokens = line.replace(":", " ").split()
+        if {"H", "L"}.intersection(tokens[:-1] if name else tokens):
+            issues.append("배치를 해석할 수 없는 H/L 항목이 있습니다.")
         key, delimiter, value = line.partition(":")
         if delimiter and key.strip() in headers:
             field = headers[key.strip()]
@@ -58,16 +64,11 @@ def parse_text(content: str) -> ParsedResult:
                 issues.append("서로 다른 식별정보가 함께 있습니다.")
             identity[field] = value
             continue
-        match = re.fullmatch(r"([A-Za-z][A-Za-z0-9_-]*)\s*:?\s+(.+)", line)
         if not match:
-            # 항목에서 분리된 H/L은 연결할 행을 확정할 수 없으므로 확정 저장을 막는다.
-            if re.search(r"(?:^|\s)[HL]$", line):
-                issues.append("배치를 해석할 수 없는 H/L 항목이 있습니다.")
             continue
         key, body = match.groups()
-        name = names.get(key.casefold())
         if not name:
-            if re.match(r"(?:[<>≤≥]?[+-]?[0-9.]|Neg\b|Pos\b)", body) or re.search(r"\s[HL]$", line) or re.fullmatch(r"D\d+", key):
+            if re.match(r"(?:[<>≤≥]?[+-]?[0-9.]|Neg\b|Pos\b)", body) or re.fullmatch(r"D\d+", key):
                 issues.append("미등록 또는 해석 불가 항목이 있습니다.")
             continue
         if name in seen:
