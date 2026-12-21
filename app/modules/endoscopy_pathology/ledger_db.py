@@ -310,7 +310,9 @@ class PostgresStore:
             return {}
         # 화면의 검사 ID만 UUID 배열 한 개로 전달한다. 환자 테이블을 읽지 않는다.
         ids = cast(list(entry_ids), ARRAY(PgUUID(as_uuid=True)))
-        query = select(exams.c.id, exams.c.kind).where(exams.c.id == any_(ids))
+        # 장부 상세도 검체가 있는 검사만 보여 주므로 열 수 없는 링크는 만들지 않는다.
+        has_specimen = select(1).where(specimens.c.exam_id == exams.c.id).exists()
+        query = select(exams.c.id, exams.c.kind).where(exams.c.id == any_(ids), has_specimen)
         with database_connection(self._engine) as connection:
             return dict(connection.execute(query).tuples().all())
 

@@ -133,7 +133,12 @@ def test_task_list_uses_single_exam_query_without_loading_patient_data(parts):
     make_staff(auth, "taskbatch", ["NURSE"])
     entries = [service.register("BIOPSY", f"T-09{i:02}", "테스트할일", date(2026, 11, 4),
                                procedure_type="stomach", specimen_count="1") for i in range(3)]
+    missing = service.register("BIOPSY", "T-0999", "테스트검체누락", date(2026, 11, 4),
+                               procedure_type="stomach", specimen_count="1")
     service.tasks.run()
+    # 합성 검사에 Task만 남고 검체가 없으면 원본 장부에서도 조회되지 않는다.
+    with service.engine.begin() as connection:
+        connection.execute(text("DELETE FROM specimens WHERE exam_id = :id"), {"id": missing})
     queries = []
 
     def capture(connection, cursor, statement, parameters, context, executemany):
@@ -150,9 +155,13 @@ def test_task_list_uses_single_exam_query_without_loading_patient_data(parts):
         assert page.status_code == 200
         for entry_id in entries:
             assert f"/dashboard?selected_id={entry_id}" in page.text
+        assert f"/dashboard?selected_id={missing}" not in page.text
+        assert "원본 업무를 찾을 수 없습니다" in page.text
+        assert client.get(f"/dashboard?selected_id={entries[0]}").status_code == 200
     assert len(queries) == 1
     assert queries[0].startswith("SELECT exams.id, exams.kind")
     assert "JOIN" not in queries[0]
+    assert "patients" not in queries[0]
 
 
 @pytest.mark.parametrize("operation,target", [
