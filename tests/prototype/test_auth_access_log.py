@@ -128,6 +128,59 @@ def test_task_close_is_audited_atomic_and_role_checked(parts, clock, monkeypatch
         assert client.post(path, data={"status": "DONE", "csrf_token": token}).status_code == 409
 
 
+def test_task_notes_stay_in_db_and_out_of_every_list(parts):
+    app, auth, _, service = parts
+    roles = {"tasknurse": ["NURSE"], "taskadmin": ["ADMIN"], "taskdoctor": ["DOCTOR"],
+             "taskmulti": ["NURSE", "ADMIN"], "taskofficer": ["PRIVACY_OFFICER"]}
+    for username, assigned in roles.items():
+        make_staff(auth, username, assigned)
+    for i in range(4):
+        service.register("BIOPSY", f"T-08{i:02}", "테스트할일", date(2026, 11, 4),
+                         procedure_type="stomach", specimen_count="1")
+    service.tasks.run()
+    old, new, auto, remaining = [t for t in service.tasks.store.tasks() if t.rule_id == "PATH.L01"]
+    with service.tasks.store.locked() as tx:
+        tx.auto_resolve([auto.id], service.tasks.now())
+    notes = {old.id: "SYNTHETIC-OLD-NOTE", new.id: "SYNTHETIC-NEW-NOTE"}
+    service.tasks.close(old.id, "DONE", "tasknurse", notes[old.id])
+    with client_for(app) as client:
+        assert login(client, "tasknurse").status_code == 303
+        assert 'name="note"' in client.get("/tasks").text
+        response = client.post(f"/tasks/{new.id}/close", data={
+            "csrf_token": csrf(client), "status": "DISMISSED", "note": notes[new.id]}, follow_redirects=False)
+        assert response.status_code == 303
+        assert notes[new.id] not in response.headers["location"]
+
+    for username, assigned in roles.items():
+        with client_for(app) as client:
+            assert login(client, username).status_code == 303
+            for scope in ("mine", "all"):
+                for bucket in ("open", "overdue", "today", "pending", "done"):
+                    page = client.get("/tasks", params={"scope": scope, "bucket": bucket})
+                    assert all(note not in page.text for note in notes.values())
+                    if assigned == ["PRIVACY_OFFICER"]:
+                        assert page.status_code == 403
+                        continue
+                    assert page.status_code == 200
+                    rows = page.context["rows"]
+                    assert all(note not in repr(rows) for note in notes.values())
+                    assert all(not hasattr(row["task"], "resolution_note") for row in rows)
+                    visible = scope == "all" or "NURSE" in assigned
+                    assert page.context["counts"]["done"] == (3 if visible else 0)
+                    if bucket == "done" and visible:
+                        assert {row["task"].status for row in rows} == {"DONE", "DISMISSED", "AUTO_RESOLVED"}
+                    if bucket == "open" and visible:
+                        assert [row["task"].id for row in rows] == [remaining.id]
+                        assert rows[0]["can_close"] == ("NURSE" in assigned)
+
+    with service.engine.connect() as connection:
+        assert dict(connection.execute(text("SELECT id, resolution_note FROM tasks WHERE status IN "
+                                            "('DONE', 'DISMISSED')")).all()) == notes
+    records = logs(service.engine)
+    assert sum(r.target_type == "task_close" and r.outcome == "OK" for r in records) == 1
+    assert all(note not in repr(records) for note in notes.values())
+
+
 def test_task_list_uses_single_exam_query_without_loading_patient_data(parts):
     app, auth, _, service = parts
     make_staff(auth, "taskbatch", ["NURSE"])

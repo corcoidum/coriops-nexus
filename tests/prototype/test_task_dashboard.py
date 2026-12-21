@@ -67,7 +67,11 @@ def test_other_role_is_forbidden_and_reason_is_required(service):
             service.close(actor("NURSE"), task.id, status, reason)
         assert error.value.status_code == 422
     service.close(actor("NURSE"), task.id, "DISMISSED", "테스트 중복 확인")
-    assert service.snapshot(actor("NURSE"), "done")["rows"][0]["task"].status == "DISMISSED"
+    snapshot = service.snapshot(actor("NURSE"), "done")
+    assert snapshot["rows"][0]["task"].status == "DISMISSED"
+    assert "테스트 중복 확인" not in repr(snapshot)
+    assert not hasattr(snapshot["rows"][0]["task"], "resolution_note")
+    assert next(t for t in service.engine.store.tasks() if t.id == task.id).resolution_note == "테스트 중복 확인"
 
 
 def test_task_links_and_http_filters(monkeypatch):

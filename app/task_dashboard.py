@@ -1,7 +1,8 @@
 """환자정보를 복제하지 않고 담당별 할 일 조회·처리를 제공한다."""
 
 from collections.abc import Callable
-from datetime import date, timedelta
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -13,6 +14,25 @@ from app.kernel.web import UserError
 KST = ZoneInfo("Asia/Seoul")
 BUCKETS = {"overdue": "기한 지남", "today": "오늘", "pending": "이후 대기", "done": "처리됨"}
 STATUS_LABELS = {"OPEN": "대기", "DONE": "확인 완료", "DISMISSED": "해당 없음", "AUTO_RESOLVED": "자동 해소"}
+
+
+@dataclass(frozen=True)
+class TaskListItem:
+    """목록에 필요한 필드만 전달한다. 자유 입력 처리 사유는 저장 기록에만 남긴다(A42)."""
+
+    id: UUID
+    rule_id: str
+    title: str
+    assignee_role: str
+    due_at: datetime
+    status: str
+    resolved_at: datetime | None
+    resolved_by: str | None
+
+    @classmethod
+    def from_task(cls, task: Task) -> "TaskListItem":
+        return cls(task.id, task.rule_id, task.title, task.assignee_role, task.due_at,
+                   task.status, task.resolved_at, task.resolved_by)
 
 
 class TaskDashboardService:
@@ -60,8 +80,8 @@ class TaskDashboardService:
         selected = groups[bucket] if bucket != "open" else sum((groups[k] for k in ("overdue", "today", "pending")), [])
         selected.sort(key=lambda t: (t.due_at, str(t.id)))
         sources = self.sources(selected) if selected else {}
-        rows = [{"task": t, "source": sources.get(t.id), "can_close": t.status == "OPEN" and t.assignee_role in actor.roles}
-                for t in selected]
+        rows = [{"task": TaskListItem.from_task(t), "source": sources.get(t.id),
+                 "can_close": t.status == "OPEN" and t.assignee_role in actor.roles} for t in selected]
         return {"rows": rows, "counts": {k: len(v) for k, v in groups.items()}, "bucket": bucket,
                 "scope": scope, "buckets": BUCKETS, "status_labels": STATUS_LABELS,
                 "role_labels": ROLE_LABELS, "kst": KST, "today": today,
