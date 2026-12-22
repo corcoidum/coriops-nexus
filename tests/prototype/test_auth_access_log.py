@@ -11,7 +11,7 @@ from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
 import pytest
-from sqlalchemy import create_engine, inspect, select, text
+from sqlalchemy import create_engine, event, inspect, select, text
 from sqlalchemy.exc import DBAPIError
 
 from app.kernel.access_log import AccessLogger
@@ -128,6 +128,95 @@ def test_task_close_is_audited_atomic_and_role_checked(parts, clock, monkeypatch
         assert next(t for t in service.tasks.store.tasks() if t.id == task.id).resolved_by == "tasknurse"
         assert service.subject_of(entry_id) == "T-0910"
         assert client.post(path, data={"status": "DONE", "csrf_token": token}).status_code == 409
+
+
+def test_task_notes_stay_in_db_and_out_of_every_list(parts):
+    app, auth, _, service = parts
+    roles = {"tasknurse": ["NURSE"], "taskadmin": ["ADMIN"], "taskdoctor": ["DOCTOR"],
+             "taskmulti": ["NURSE", "ADMIN"], "taskofficer": ["PRIVACY_OFFICER"]}
+    for username, assigned in roles.items():
+        make_staff(auth, username, assigned)
+    for i in range(4):
+        service.register("BIOPSY", f"T-08{i:02}", "테스트할일", date(2026, 11, 4),
+                         procedure_type="stomach", specimen_count="1")
+    service.tasks.run()
+    old, new, auto, remaining = [t for t in service.tasks.store.tasks() if t.rule_id == "PATH.L01"]
+    with service.tasks.store.locked() as tx:
+        tx.auto_resolve([auto.id], service.tasks.now())
+    notes = {old.id: "SYNTHETIC-OLD-NOTE", new.id: "SYNTHETIC-NEW-NOTE"}
+    service.tasks.close(old.id, "DONE", "tasknurse", notes[old.id])
+    with client_for(app) as client:
+        assert login(client, "tasknurse").status_code == 303
+        assert 'name="note"' in client.get("/tasks").text
+        response = client.post(f"/tasks/{new.id}/close", data={
+            "csrf_token": csrf(client), "status": "DISMISSED", "note": notes[new.id]}, follow_redirects=False)
+        assert response.status_code == 303
+        assert notes[new.id] not in response.headers["location"]
+
+    for username, assigned in roles.items():
+        with client_for(app) as client:
+            assert login(client, username).status_code == 303
+            for scope in ("mine", "all"):
+                for bucket in ("open", "overdue", "today", "pending", "done"):
+                    page = client.get("/tasks", params={"scope": scope, "bucket": bucket})
+                    assert all(note not in page.text for note in notes.values())
+                    if assigned == ["PRIVACY_OFFICER"]:
+                        assert page.status_code == 403
+                        continue
+                    assert page.status_code == 200
+                    rows = page.context["rows"]
+                    assert all(note not in repr(rows) for note in notes.values())
+                    assert all(not hasattr(row["task"], "resolution_note") for row in rows)
+                    visible = scope == "all" or "NURSE" in assigned
+                    assert page.context["counts"]["done"] == (3 if visible else 0)
+                    if bucket == "done" and visible:
+                        assert {row["task"].status for row in rows} == {"DONE", "DISMISSED", "AUTO_RESOLVED"}
+                    if bucket == "open" and visible:
+                        assert [row["task"].id for row in rows] == [remaining.id]
+                        assert rows[0]["can_close"] == ("NURSE" in assigned)
+
+    with service.engine.connect() as connection:
+        assert dict(connection.execute(text("SELECT id, resolution_note FROM tasks WHERE status IN "
+                                            "('DONE', 'DISMISSED')")).all()) == notes
+    records = logs(service.engine)
+    assert sum(r.target_type == "task_close" and r.outcome == "OK" for r in records) == 1
+    assert all(note not in repr(records) for note in notes.values())
+
+
+def test_task_list_uses_single_exam_query_without_loading_patient_data(parts):
+    app, auth, _, service = parts
+    make_staff(auth, "taskbatch", ["NURSE"])
+    entries = [service.register("BIOPSY", f"T-09{i:02}", "테스트할일", date(2026, 11, 4),
+                               procedure_type="stomach", specimen_count="1") for i in range(3)]
+    missing = service.register("BIOPSY", "T-0999", "테스트검체누락", date(2026, 11, 4),
+                               procedure_type="stomach", specimen_count="1")
+    service.tasks.run()
+    # 합성 검사에 Task만 남고 검체가 없으면 원본 장부에서도 조회되지 않는다.
+    with service.engine.begin() as connection:
+        connection.execute(text("DELETE FROM specimens WHERE exam_id = :id"), {"id": missing})
+    queries = []
+
+    def capture(connection, cursor, statement, parameters, context, executemany):
+        if "FROM exams" in statement:
+            queries.append(statement)
+
+    with client_for(app) as client:
+        assert login(client, "taskbatch").status_code == 303
+        event.listen(service.engine, "before_cursor_execute", capture)
+        try:
+            page = client.get("/tasks")
+        finally:
+            event.remove(service.engine, "before_cursor_execute", capture)
+        assert page.status_code == 200
+        for entry_id in entries:
+            assert f"/dashboard?selected_id={entry_id}" in page.text
+        assert f"/dashboard?selected_id={missing}" not in page.text
+        assert "원본 업무를 찾을 수 없습니다" in page.text
+        assert client.get(f"/dashboard?selected_id={entries[0]}").status_code == 200
+    assert len(queries) == 1
+    assert queries[0].startswith("SELECT exams.id, exams.kind")
+    assert "JOIN" not in queries[0]
+    assert "patients" not in queries[0]
 
 
 @pytest.mark.parametrize("operation,target", [

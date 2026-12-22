@@ -1,7 +1,8 @@
 """환자정보를 복제하지 않고 담당별 할 일 조회·처리를 제공한다."""
 
 from collections.abc import Callable
-from datetime import timedelta
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -15,9 +16,28 @@ BUCKETS = {"overdue": "기한 지남", "today": "오늘", "pending": "이후 대
 STATUS_LABELS = {"OPEN": "대기", "DONE": "확인 완료", "DISMISSED": "해당 없음", "AUTO_RESOLVED": "자동 해소"}
 
 
+@dataclass(frozen=True)
+class TaskListItem:
+    """목록에 필요한 필드만 전달한다. 자유 입력 처리 사유는 저장 기록에만 남긴다(A42)."""
+
+    id: UUID
+    rule_id: str
+    title: str
+    assignee_role: str
+    due_at: datetime
+    status: str
+    resolved_at: datetime | None
+    resolved_by: str | None
+
+    @classmethod
+    def from_task(cls, task: Task) -> "TaskListItem":
+        return cls(task.id, task.rule_id, task.title, task.assignee_role, task.due_at,
+                   task.status, task.resolved_at, task.resolved_by)
+
+
 class TaskDashboardService:
-    def __init__(self, engine: TaskEngine, source: Callable[[Task], str | None], transaction: Callable):
-        self.engine, self.source, self.transaction = engine, source, transaction
+    def __init__(self, engine: TaskEngine, sources: Callable[[list[Task]], dict[UUID, str]], transaction: Callable):
+        self.engine, self.sources, self.transaction = engine, sources, transaction
 
     @staticmethod
     def validate(bucket: str, scope: str) -> None:
@@ -30,8 +50,7 @@ class TaskDashboardService:
             raise UserError("할 일을 찾을 수 없습니다.", 404)
         return found
 
-    def snapshot(self, actor: Actor, bucket: str = "open", scope: str = "mine") -> dict:
-        self.validate(bucket, scope)
+    def _groups(self, actor: Actor, scope: str) -> tuple[date, dict[str, list[Task]]]:
         self.engine.run_if_stale()
         now = self.engine.now()
         today = now.astimezone(KST).date()
@@ -48,10 +67,21 @@ class TaskDashboardService:
                 groups["today"].append(task)
             else:
                 groups["pending"].append(task)
+        return today, groups
+
+    def counts(self, actor: Actor, scope: str = "mine") -> dict[str, int]:
+        self.validate("open", scope)
+        _, groups = self._groups(actor, scope)
+        return {key: len(tasks) for key, tasks in groups.items()}
+
+    def snapshot(self, actor: Actor, bucket: str = "open", scope: str = "mine") -> dict:
+        self.validate(bucket, scope)
+        today, groups = self._groups(actor, scope)
         selected = groups[bucket] if bucket != "open" else sum((groups[k] for k in ("overdue", "today", "pending")), [])
         selected.sort(key=lambda t: (t.due_at, str(t.id)))
-        rows = [{"task": t, "source": self.source(t), "can_close": t.status == "OPEN" and t.assignee_role in actor.roles}
-                for t in selected]
+        sources = self.sources(selected) if selected else {}
+        rows = [{"task": TaskListItem.from_task(t), "source": sources.get(t.id),
+                 "can_close": t.status == "OPEN" and t.assignee_role in actor.roles} for t in selected]
         return {"rows": rows, "counts": {k: len(v) for k, v in groups.items()}, "bucket": bucket,
                 "scope": scope, "buckets": BUCKETS, "status_labels": STATUS_LABELS,
                 "role_labels": ROLE_LABELS, "kst": KST, "today": today,
