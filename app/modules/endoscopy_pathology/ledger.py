@@ -8,6 +8,7 @@ from hashlib import sha256
 from importlib.resources import files
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 from typing import Iterable, Mapping
 
@@ -218,13 +219,39 @@ def merge_records(
     return MergeResult(appended, unchanged, tuple(issues), known)
 
 
-def save_new_workbook(workbook: Workbook, path: Path) -> Path:
+def save_new_workbook(workbook: Workbook, path: Path, *, create_parent: bool = True) -> Path:
     """새 파일에만 저장한다. 검증·직렬화 실패와 기존 파일 덮어쓰기를 구분한다."""
+    content = workbook_bytes(workbook)
     path = Path(path)
+    if create_parent:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    return publish_workbook(content, path)
+
+
+def workbook_bytes(workbook: Workbook) -> bytes:
     content = BytesIO()
     workbook.save(content)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # xb는 기존 파일·심볼릭 링크가 있으면 실패하므로 원본을 덮어쓰지 않는다.
-    with path.open("xb") as destination:
-        destination.write(content.getvalue())
+    return content.getvalue()
+
+
+def publish_workbook(content: bytes, path: Path) -> Path:
+    """직렬화된 내용만 새 파일로 게시한다. 장부 DB 모드에서는 커밋 이후에만 호출한다."""
+    # 기존 파일과 링크는 거부한다. 실패 시 이번에 연 파일과 동일할 때만 정리한다.
+    created = None
+    try:
+        with open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as destination:
+            created = os.fstat(destination.fileno())
+            if destination.write(content) != len(content):
+                raise OSError("INCOMPLETE_WORKBOOK")
+            destination.flush()
+            os.fsync(destination.fileno())
+        if not os.path.samestat(created, path.lstat()):
+            raise OSError("OUTPUT_CHANGED")
+    except OSError:
+        try:
+            if created is not None and os.path.samestat(created, path.lstat()):
+                path.unlink()
+        except FileNotFoundError:
+            pass
+        raise
     return path

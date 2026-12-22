@@ -10,16 +10,20 @@ from threading import Event
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
+from openpyxl import load_workbook
 import pytest
-from sqlalchemy import create_engine, inspect, select, text
+import time
+from sqlalchemy import create_engine, event, inspect, select, text
 from sqlalchemy.exc import DBAPIError
 
 from app.kernel.access_log import AccessLogger
 from app.kernel.auth import Actor, AuthError, AuthService
+from app.kernel.patients import patients
 from app.kernel.security_db import access_logs, metadata as kernel_metadata, permission_history, staff
 from app.main import create_app
 from app.manage import main as manage_main
-from app.modules.endoscopy_pathology.ledger_db import PostgresStore, database_url
+from app.modules.endoscopy_pathology import ledger, manual_dashboard
+from app.modules.endoscopy_pathology.ledger_db import PostgresStore, database_url, exports
 from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
 from app.modules.screening_lab.dashboard import LabDashboardService
 from app.modules.screening_lab.store import PostgresLabStore
@@ -138,7 +142,7 @@ def test_task_close_is_audited_atomic_and_role_checked(parts, clock, monkeypatch
 ])
 def test_audit_failure_rolls_back_business_tasks_and_outputs(parts, clean, tmp_path, monkeypatch, operation, target):
     app, auth, logger, service = parts
-    make_staff(auth, "atomicdoctor", ["DOCTOR"])
+    actor = make_staff(auth, "atomicdoctor", ["DOCTOR"])
     day = date(2026, 11, 5)
     entry_ids = []
     if operation not in {"register", "import"}:
@@ -206,6 +210,11 @@ def test_audit_failure_rolls_back_business_tasks_and_outputs(parts, clean, tmp_p
         failing = False
         retried = client.post(path, data={"csrf_token": csrf_token, **data}, follow_redirects=False)
         assert retried.status_code == 303
+        if operation.startswith("export"):
+            assert service._store.exports()[0].actor_id == actor
+            exported = [r for r in logs(clean) if r.action == "EXPORT"]
+            assert [(r.actor_id, r.subject_ref, r.detail_count) for r in exported] == [
+                (actor, str(service._store.entries()[0].patient_id), 1)]
         assert logger.verify()["ok"] and len(logs(clean)) > before_logs
         assert service.tasks.store.runs()[-1].status == "SUCCEEDED"
 
@@ -390,10 +399,246 @@ def test_views_changes_and_exports_are_logged_per_chart_and_chain_verifies(parts
         by_action.setdefault(row.action, []).append(row)
     assert {r.subject_ref for r in by_action["LIST"]} == {"C-0001", "C-0002"}
     assert len(by_action["VIEW"]) == 1 and by_action["VIEW"][0].subject_ref in {"C-0001", "C-0002"}
-    assert by_action["EXPORT"][0].detail_count == 2
+    assert {r.subject_ref for r in by_action["EXPORT"]} == {str(e.patient_id) for e in service._store.entries()}
+    assert [r.detail_count for r in by_action["EXPORT"]] == [2, 2]
     assert all(r.actor_label == "admin1" and r.client_ip for r in rows if r.action != "LOGIN_FAIL")
     assert [r.sequence_no for r in rows] == list(range(1, len(rows) + 1))
     assert logger.verify()["ok"] is True
+
+
+@pytest.mark.parametrize("ledger,kind,column", [("tissue", "BIOPSY", 2), ("clo", "CLO", 1)])
+def test_copy_uses_written_rows_once_and_rolls_back_partial_audit(
+        parts, clean, clock, tmp_path, monkeypatch, ledger, kind, column):
+    app, auth, logger, service = parts
+    actor = make_staff(auth, "exportdoctor", ["DOCTOR"])
+    day = date(2026, 11, 5)
+    for number, offset in [(1, 1), (1, 0), (2, 0)]:
+        entry_id = service.register(kind, f"T-80{number}", f"합성대상{number}", day - timedelta(days=offset),
+                                    procedure_type="stomach", specimen_count="1", site="합성위치")
+    if kind == "BIOPSY":
+        service.handoff("테스트접수", "테스트인계", "테스트수령", 3)
+    result = "H#1" if kind == "BIOPSY" else "양성"
+    service.receive(entry_id, "T908010", result, "합성위치")
+    service.register("STOOL", "T-899", "합성제외", day)
+    with clean.connect() as db:
+        refs = {chart: str(key) for chart, key in db.execute(select(patients.c.chart_no, patients.c.id))}
+
+    reads = 0
+    entries = service._store.entries
+
+    def read_once():
+        nonlocal reads
+        reads += 1
+        return entries()
+
+    def fail_second_log(conn, cursor, statement, params, context, many):
+        nonlocal inserts
+        if statement.startswith("INSERT INTO access_logs") and params["action"] == "EXPORT":
+            inserts += 1
+            if inserts == 2:
+                raise RuntimeError("SYNTHETIC_SECOND_EXPORT_FAILURE")
+
+    with TestClient(app, base_url="https://testserver", client=OFFICE_PC, raise_server_exceptions=False) as client:
+        assert login(client, "exportdoctor").status_code == 303
+        data = {"csrf_token": csrf(client), "ledger": ledger}
+        initial = logs(clean)
+        inserts = 0
+        event.listen(clean, "after_cursor_execute", fail_second_log)
+        try:
+            assert client.post("/ledger/export", data=data, follow_redirects=False).status_code == 500
+        finally:
+            event.remove(clean, "after_cursor_execute", fail_second_log)
+        assert inserts == 2 and logs(clean) == initial and logger.verify()["ok"]
+        assert not service._store.exports() and not list(tmp_path.iterdir())
+        monkeypatch.setattr(service._store, "entries", read_once)
+        assert client.post("/ledger/export", data=data, follow_redirects=False).status_code == 303
+        assert reads == 1
+
+    record, = service._store.exports()
+    assert record.actor_id == actor and record.row_count == 3
+    book = load_workbook(tmp_path / record.file_name, read_only=True)
+    try:
+        rows = list(book.active.iter_rows(min_row=2, values_only=True))
+        assert any(result in row for row in rows)
+        written = [row[column] for row in rows]
+    finally:
+        book.close()
+    assert sorted(written) == ["T-801", "T-801", "T-802"]
+    exported = [r for r in logs(clean) if r.action == "EXPORT"]
+    assert len(exported) == 2 and {r.subject_ref for r in exported} == {refs[chart] for chart in written}
+    assert all((r.actor_id, r.target_type, r.detail_count, r.outcome) == (actor, "excel_export", 3, f"PREPARED:{record.id}")
+               for r in exported)
+    result_row, = [r for r in logs(clean) if r.action == "EXPORT_FILE"]
+    assert (result_row.target_type, result_row.outcome, result_row.subject_ref) == (str(record.id), "PUBLISHED", None)
+    assert record.publication == "PUBLISHED"
+    private = (*refs, "합성대상", "합성위치", "T908010", result, record.file_name, str(tmp_path))
+    assert not any(value in repr([*exported, result_row]) for value in private)
+    found, total = logger.search(clock.now() - timedelta(days=1), clock.now() + timedelta(days=1),
+                                 subject="T-801", action="EXPORT")
+    assert total == 1 and found[0].subject_ref == refs["T-801"]
+    assert logger.verify()["ok"]
+
+
+def _export_case(service, case):
+    day = date(2026, 11, 5)
+    ids = [service.register("CLO" if case == "clo" else "BIOPSY", f"T-77{n}", f"합성출력{n}", day,
+                            procedure_type="stomach", specimen_count="1") for n in (1, 2)]
+    if case == "followups":
+        service.handoff("테스트접수", "테스트인계", "테스트수령", 2)
+        for n, entry_id in enumerate(ids):
+            service.receive(entry_id, f"T77000{n}", "H#1", "합성위치")
+            service.decide(entry_id, "required", day + timedelta(days=5))
+        return "/ledger/export/followups", {}
+    if case == "paper":
+        return "/ledger/paper/export", {}
+    return "/ledger/export", {"ledger": case}
+
+
+@pytest.mark.parametrize("case", ["tissue", "clo", "followups", "paper"])
+@pytest.mark.parametrize("timing", ["IMMEDIATE", "DEFERRED"])
+def test_no_public_file_during_second_export_insert_or_commit(parts, clean, tmp_path, case, timing):
+    """별도 DB 연결이 두 번째 감사 행을 대기시킨 사이 호스트 관찰자가 출력 폴더 전체를 확인한다."""
+    app, auth, logger, service = parts
+    make_staff(auth, "waitdoctor", ["DOCTOR"])
+    path, data = _export_case(service, case)
+    with TestClient(app, base_url="https://testserver", client=OFFICE_PC, raise_server_exceptions=False) as client:
+        login(client, "waitdoctor")
+        data["csrf_token"] = csrf(client)
+        before = logs(clean)
+        with clean.begin() as db:
+            db.exec_driver_sql("""
+                CREATE FUNCTION block_second_export() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF (SELECT count(*) FROM access_logs WHERE action='EXPORT'
+                        AND sequence_no <= NEW.sequence_no) = 2 THEN
+                        PERFORM pg_advisory_xact_lock(771120);
+                        RAISE EXCEPTION 'SYNTHETIC_SECOND_EXPORT_FAILURE';
+                    END IF;
+                    RETURN NEW;
+                END $$""")
+            db.exec_driver_sql(f"""
+                CREATE CONSTRAINT TRIGGER block_export AFTER INSERT ON access_logs
+                DEFERRABLE INITIALLY {timing} FOR EACH ROW WHEN (NEW.action = 'EXPORT')
+                EXECUTE FUNCTION block_second_export()""")
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with clean.begin() as observer:
+                    observer.exec_driver_sql("SELECT pg_advisory_xact_lock(771120)")
+                    future = pool.submit(client.post, path, data=data, follow_redirects=False)
+                    deadline = time.monotonic() + 10
+                    while not observer.scalar(text("""SELECT EXISTS (SELECT FROM pg_locks
+                            WHERE locktype='advisory' AND objid=771120 AND NOT granted
+                            AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))""")):
+                        assert not future.done() and time.monotonic() < deadline
+                        time.sleep(0.02)
+                    assert not list(tmp_path.iterdir())
+                    assert not observer.execute(select(exports)).first()
+                    assert logs(clean) == before
+                assert future.result(timeout=10).status_code == 500
+        finally:
+            with clean.begin() as db:
+                db.exec_driver_sql("DROP TRIGGER block_export ON access_logs")
+                db.exec_driver_sql("DROP FUNCTION block_second_export()")
+        assert not list(tmp_path.iterdir()) and not service._store.exports()
+        assert logs(clean) == before and logger.verify()["ok"]
+        assert client.post(path, data=data, follow_redirects=False).status_code == 303
+        record, = service._store.exports()
+        assert record.publication == "PUBLISHED" and (tmp_path / record.file_name).is_file()
+        prepared = [row for row in logs(clean) if row.action == "EXPORT"]
+        assert len(prepared) == 2 and all(row.outcome == f"PREPARED:{record.id}" for row in prepared)
+        assert {row.subject_ref for row in prepared} == {str(e.patient_id) for e in service._store.entries()}
+        assert logger.verify()["ok"]
+
+
+@pytest.mark.parametrize("mode,status,expected", [
+    ("success", 303, "PUBLISHED"), ("collision", 409, "CONFLICT"), ("write", 503, "FAILED"),
+    ("result_lost", 503, None), ("replaced_folder", 503, "FAILED"),
+])
+def test_export_publication_after_commit_preserves_evidence(parts, clean, tmp_path, monkeypatch, mode, status, expected):
+    app, auth, logger, service = parts
+    actor = make_staff(auth, "publishdoctor", ["DOCTOR"])
+    path, data = _export_case(service, "tissue")
+    original = manual_dashboard.publish_workbook
+    original_log = logger.record
+    existing = b"SYNTHETIC_EXISTING"
+    sentinel = tmp_path / "keep.xlsx"
+    sentinel.write_bytes(existing)
+    observed = []
+
+    def publish(content, target):
+        # 타 연결에서 환자별 감사와 파일 이력이 모두 보이는 시점에만 파일을 연다.
+        with clean.connect() as reader:
+            record = reader.execute(select(exports)).one()
+            assert record.actor_id == actor and record.file_name == target.name and record.row_count == 2
+            prepared = reader.execute(select(access_logs).where(access_logs.c.action == "EXPORT")).all()
+            assert len(prepared) == 2 and all(r.outcome == f"PREPARED:{record.id}" for r in prepared)
+        observed.append(record.id)
+        if mode == "collision":
+            target.write_bytes(existing)
+        if mode == "write":
+            def fail_sync(fd):
+                assert target.stat().st_size == len(content)
+                raise OSError("SYNTHETIC_PRIVATE_PATH")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(ledger.os, "fsync", fail_sync)
+                return original(content, target)
+        return original(content, target)
+
+    def record_event(**kwargs):
+        if kwargs["action"] == "EXPORT_FILE" and mode == "result_lost":
+            raise RuntimeError("SYNTHETIC_RESULT_FAILURE")
+        original_log(**kwargs)
+        if kwargs["action"] == "EXPORT" and mode == "replaced_folder":
+            tmp_path.rename(tmp_path.with_name(tmp_path.name + "_original"))
+            tmp_path.mkdir()
+
+    monkeypatch.setattr(manual_dashboard, "publish_workbook", publish)
+    monkeypatch.setattr(logger, "record", record_event)
+    with client_for(app) as client:
+        login(client, "publishdoctor")
+        response = client.post(path, data={**data, "csrf_token": csrf(client)}, follow_redirects=False)
+        assert response.status_code == status and "SYNTHETIC_" not in response.text
+        assert str(tmp_path) not in response.text
+        record, = service._store.exports()
+        assert record.publication == expected and record.actor_id == actor
+        assert record.publication_label in client.get("/ledger/excel").text
+    if mode == "replaced_folder":
+        assert not observed and not list(tmp_path.iterdir())
+        sentinel = tmp_path.with_name(tmp_path.name + "_original") / sentinel.name
+    else:
+        assert observed == [record.id]
+    assert sentinel.read_bytes() == existing
+    target = tmp_path / record.file_name
+    if mode == "collision":
+        assert target.read_bytes() == existing
+    elif mode in {"success", "result_lost"}:
+        book = load_workbook(target, read_only=True)
+        assert book.active.max_row == 3
+        book.close()
+    else:
+        assert not target.exists()
+    rows = [row for row in logs(clean) if row.action in {"EXPORT", "EXPORT_FILE"}]
+    assert [r.outcome for r in rows] == [f"PREPARED:{record.id}"] * 2 + ([expected] if expected else [])
+    assert not any(value in repr(rows) for value in ("합성출력", "T-77", str(tmp_path), record.file_name, "SYNTHETIC_"))
+    assert logger.verify()["ok"]
+
+
+def test_empty_and_denied_copy_leave_no_success_or_file(parts, clean, tmp_path):
+    app, auth, logger, service = parts
+    for username, role, expected in [("emptydoctor", "DOCTOR", 422), ("deniednurse", "NURSE", 403)]:
+        make_staff(auth, username, [role])
+        with client_for(app) as client:
+            assert login(client, username).status_code == 303
+            result = client.post("/ledger/export", data={"csrf_token": csrf(client)}, follow_redirects=False)
+            assert result.status_code == expected
+    for subjects in (None, [], ["T-801"], [""]):
+        with pytest.raises(ValueError, match="EXPORT_PATIENT_UUID_REQUIRED"):
+            logger.record(actor_id=None, actor_label="합성", client_ip="local", action="EXPORT",
+                          target_type="excel_export", subjects=subjects)
+    assert not service._store.exports() and not list(tmp_path.iterdir())
+    assert not any(r.action == "EXPORT" for r in logs(clean))
+    assert logger.verify()["ok"]
 
 
 def test_tampering_is_detected_at_the_changed_row(parts, clean):
@@ -839,3 +1084,43 @@ def test_https_rehearsal_checks_source_before_login_and_logs_denials(parts, clea
         assert response.status_code == 303
         assert all(flag in response.headers["set-cookie"].lower() for flag in ("secure", "httponly", "samesite=strict"))
         assert logs(clean)[-1].client_ip == pc
+
+
+def test_external_checkpoint_uses_verified_prefix_without_personal_fields(clean, clock, tmp_path):
+    from app.kernel.database import transaction
+    from scripts.audit_checkpoint import compare, issue, parse, store
+
+    logger = AccessLogger(clean, clock)
+    assert compare(logger, "") == "NO_BASELINE"
+    with pytest.raises(ValueError):
+        issue(logger)
+    args = dict(actor_id=None, actor_label="합성담당", client_ip="127.0.0.1", action="VIEW",
+                target_type="test", subjects=["T-0012"])
+    logger.record(**args)
+    baseline = issue(logger)
+    assert set(parse(baseline)) == {"count", "last_hash"}
+    assert all(value not in baseline for value in ("합성담당", "127.0.0.1", "T-0012", "VIEW"))
+    exports = tmp_path / "exports"
+    exports.mkdir()
+    approval = tmp_path / "approved.txt"
+    approval.write_text(str(exports), encoding="utf-8")
+    with pytest.raises(ValueError, match="CHECKPOINT_NOT_ISOLATED"):
+        store(exports / "first.json", baseline, approval)
+    target = tmp_path / "first.json"
+    store(target, baseline, approval)
+    assert compare(logger, target.read_text()) == "MATCH"
+    with pytest.raises(FileExistsError):
+        store(target, baseline, approval)
+    logger.record(**args)
+    assert compare(logger, baseline) == "APPENDED"
+    assert compare(logger, compare(logger, baseline, advance=True)) == "MATCH"
+    # 합성 트랜잭션에서 3번째 행까지 고정한 뒤 2행 상태로 되돌려 끝부분 누락을 재현한다.
+    with pytest.raises(RuntimeError, match="synthetic rollback"):
+        with transaction(clean):
+            logger.record(**args)
+            later = issue(logger)
+            raise RuntimeError("synthetic rollback")
+    assert compare(logger, later) == "TAIL_MISSING"
+    assert compare(logger, baseline.replace('"count": 1', '"count": 2')) == "MISMATCH"
+    for invalid in ("{}", "null", "broken", '{"count":true,"last_hash":"x"}'):
+        assert compare(logger, invalid) == "INVALID_BASELINE"

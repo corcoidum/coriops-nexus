@@ -22,14 +22,32 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+  prepare:
+    image: ${COMPOSE_PROJECT_NAME}-https:local
+    pull_policy: never
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGDATABASE: rehearsal
+      PGUSER: rehearsal
+      PGPASSWORD: ${REHEARSAL_PASSWORD:?관리 암호 필요}
+      CORIOPS_APP_PASSWORD: ${CORIOPS_APP_PASSWORD:?앱 암호 필요}
+      CORIOPS_BACKUP_PASSWORD: ${CORIOPS_BACKUP_PASSWORD:?백업 암호 필요}
+    command: [python, -m, scripts.prepare_db]
+    networks: [database]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
   ledger:
     build:
       context: .
       dockerfile: Dockerfile.prototype
     image: ${COMPOSE_PROJECT_NAME}-https:local
     depends_on:
-      db:
-        condition: service_healthy
+      prepare:
+        condition: service_completed_successfully
     command: [python, -m, app.ledger_server]
     healthcheck:
       test: [CMD, python, -c, "import socket; socket.create_connection(('127.0.0.1', 8000), 2).close()"]
@@ -42,8 +60,8 @@ services:
       PGHOST: db
       PGPORT: '5432'
       PGDATABASE: rehearsal
-      PGUSER: rehearsal
-      PGPASSWORD: ${REHEARSAL_PASSWORD:?합성 시험 암호가 필요합니다}
+      PGUSER: nexus_app
+      PGPASSWORD: ${CORIOPS_APP_PASSWORD:?합성 시험 암호가 필요합니다}
       CORIOPS_EXPORT_DIR: /tmp
     networks:
       backend:

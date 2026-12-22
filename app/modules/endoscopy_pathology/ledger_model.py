@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -70,6 +70,8 @@ class LedgerEntry:
     followup_done_on: date | None = None
     followup_done_by: str | None = None
     import_batch_id: UUID | None = None
+    # DB 조회 시 출력 대상 식별에만 쓴다. 장부 입력값·변경 비교에는 포함하지 않는다.
+    patient_id: UUID | None = field(default=None, compare=False, repr=False)
 
     def needs_handoff(self, handoff_kinds: frozenset[str]) -> bool:
         return self.kind in handoff_kinds and self.entrusted_on is None
@@ -171,12 +173,19 @@ class ImportBatch:
 
 @dataclass(frozen=True)
 class ExportRecord:
-    """엑셀 출력 1회. 언제 몇 건을 어떤 파일 이름으로 지정 폴더에 저장했는지 남긴다."""
+    """출력 준비 이력 1건. DB 조회 시 별도 게시 기록이 없으면 결과 미확인이다."""
 
     id: UUID
     exported_at: datetime
     file_name: str
     row_count: int
+    actor_id: UUID | None = None  # 도입 전 이력·메모리 시연만 미상
+    publication: str | None = None  # 조회용. 게시 결과는 추가 전용 접속기록에서 읽는다.
+
+    @property
+    def publication_label(self) -> str:
+        return {"PUBLISHED": "게시 완료", "CONFLICT": "이름 충돌", "FAILED": "게시 실패"}.get(
+            self.publication, "게시 미확인")
 
     @property
     def exported_time(self) -> str:

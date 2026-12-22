@@ -1,6 +1,7 @@
-# DB 저장 장부(로그인·접속기록 항상 켜짐). .env에 CORIOPS_DB_PASSWORD·CORIOPS_EXPORT_HOST_DIR가 있어야 한다.
+# 출력은 호스트의 python -m scripts.ledger_start 명령으로만 연결한다.
 # 메모리 시연·시험(docker-compose.prototype.yml)은 .env 없이 쓰도록 파일을 나눴다.
 name: coriops-nexus-ledger
+x-export-directory: "${CORIOPS_EXPORT_HOST_DIR:-}"
 services:
   ledger-db:
     image: postgres:16.14-alpine
@@ -16,27 +17,60 @@ services:
       timeout: 3s
       retries: 30
     networks: [ledger-internal]
+  prepare:
+    image: ${COMPOSE_PROJECT_NAME}-ledger:local
+    pull_policy: never
+    depends_on:
+      ledger-db:
+        condition: service_healthy
+    environment:
+      PGHOST: ledger-db
+      PGDATABASE: coriops
+      PGUSER: coriops
+      PGPASSWORD: ${CORIOPS_DB_PASSWORD:?관리 암호 필요}
+      CORIOPS_APP_PASSWORD: ${CORIOPS_APP_PASSWORD:?앱 암호 필요}
+      CORIOPS_BACKUP_PASSWORD: ${CORIOPS_BACKUP_PASSWORD:?백업 암호 필요}
+    command: [python, -m, scripts.prepare_db]
+    networks: [ledger-internal]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+  audit:
+    profiles: [audit]
+    image: ${COMPOSE_PROJECT_NAME}-ledger:local
+    pull_policy: never
+    environment:
+      PGHOST: ledger-db
+      PGDATABASE: coriops
+      PGUSER: nexus_backup
+      PGPASSWORD: ${CORIOPS_BACKUP_PASSWORD:?백업 암호 필요}
+    entrypoint: [python, -m, scripts.audit_checkpoint]
+    networks: [ledger-internal]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
   ledger:
     build:
       context: .
       dockerfile: Dockerfile.prototype
-    image: coriops-nexus-prototype:local
+    image: ${COMPOSE_PROJECT_NAME}-ledger:local
     depends_on:
-      ledger-db:
-        condition: service_healthy
+      prepare:
+        condition: service_completed_successfully
     environment:
       CORIOPS_DATABASE_URL: 'postgresql+psycopg://'
       PGHOST: ledger-db
       PGPORT: '5432'
       PGDATABASE: coriops
-      PGUSER: coriops
-      PGPASSWORD: ${CORIOPS_DB_PASSWORD:?CORIOPS_DB_PASSWORD를 .env에 설정하세요}
-      CORIOPS_EXPORT_DIR: /exports
+      PGUSER: nexus_app
+      PGPASSWORD: ${CORIOPS_APP_PASSWORD:?CORIOPS_APP_PASSWORD를 .env에 설정하세요}
+    healthcheck:
+      test: [CMD, python, -c, "import socket; socket.create_connection(('127.0.0.1', 8000), 2).close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
     ports:
       - '127.0.0.1:8766:8000'
-    volumes:
-      # 지정 원내 폴더 하나만 연결한다. 클라우드 동기화 폴더를 지정하지 않는다.
-      - ${CORIOPS_EXPORT_HOST_DIR:?CORIOPS_EXPORT_HOST_DIR를 .env에 설정하세요}:/exports
     networks: [ledger-local, ledger-internal]
     read_only: true
     # 엑셀 저장 때 openpyxl이 시트를 임시 파일로 쓴다. 디스크가 아닌 메모리(tmpfs)에만 두고 컨테이너가 멈추면 사라진다.

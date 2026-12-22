@@ -13,7 +13,7 @@ from sqlalchemy import create_engine
 
 from app.kernel.access_log import AccessLogger
 from app.kernel.auth import AuthError, AuthService
-from app.ledger_server import migrate
+from app.kernel.database import transaction
 from app.modules.endoscopy_pathology.ledger_db import database_url
 
 
@@ -27,7 +27,6 @@ def main(argv: list[str] | None = None, read_password=getpass) -> int:
     create.add_argument("--reason", default="오프라인 초기 계정 생성")
     args = parser.parse_args(argv)
 
-    migrate()
     engine = create_engine(database_url())
     auth = AuthService(engine)
     password = read_password("임시 비밀번호: ")
@@ -36,13 +35,14 @@ def main(argv: list[str] | None = None, read_password=getpass) -> int:
         return 2
     roles = [r.strip().upper() for r in args.roles.split(",") if r.strip()]
     try:
-        auth.create_staff(args.username, args.display_name, roles, password, changed_by=None,
-                                     reason=args.reason, must_change_password=True)
+        with transaction(engine):
+            auth.create_staff(args.username, args.display_name, roles, password, changed_by=None,
+                              reason=args.reason, must_change_password=True)
+            AccessLogger(engine).record(actor_id=None, actor_label="SYSTEM:manage", client_ip="local", action="ACCOUNT",
+                                        target_type=f"staff_create:{args.username.strip().lower()}")
     except AuthError as error:
         print(error.message, file=sys.stderr)
         return 1
-    AccessLogger(engine).record(actor_id=None, actor_label="SYSTEM:manage", client_ip="local", action="ACCOUNT",
-                                target_type=f"staff_create:{args.username.strip().lower()}")
     print(f"계정을 만들었습니다: {args.username} (첫 로그인 때 비밀번호를 바꿔야 합니다)")
     return 0
 

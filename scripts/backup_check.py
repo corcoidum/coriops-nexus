@@ -3,7 +3,7 @@
 import json
 import os
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 
 from app.kernel.access_log import AccessLogger
 from app.modules.endoscopy_pathology.ledger_db import database_url
@@ -22,9 +22,12 @@ def main():
                  and cases[0].record.items[0].value == "52")
     report = {"lab_rows": len(cases), "business_preserved": preserved,
               "access_chain_ok": chain["ok"], "access_rows": chain["count"]}
+    with engine.connect() as db:
+        report["legacy_export_preserved"] = db.scalar(text(
+            "SELECT count(*) FROM ledger_exports WHERE actor_id IS NULL")) == 1
     print(json.dumps(report))
     engine.dispose()
-    return 0 if preserved and chain["ok"] and chain["count"] > 0 else 1
+    return 0 if report["legacy_export_preserved"] and preserved and chain["ok"] and chain["count"] > 0 else 1
 
 
 if __name__ == "__main__":

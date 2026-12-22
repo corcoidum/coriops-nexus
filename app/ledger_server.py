@@ -1,11 +1,9 @@
-"""DB 저장 장부 서버. 시작할 때 Alembic으로 스키마를 맞추고, DB 외 발신 연결은 막는다."""
+"""DB 저장 장부 서버. 비소유 앱 역할을 확인하고, DB 외 발신 연결은 막는다."""
 
 import os
-from pathlib import Path
 import socket
 
-from alembic import command
-from alembic.config import Config
+from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 import uvicorn
 
@@ -14,13 +12,29 @@ from app.kernel.network import NetworkPolicy
 from app.modules.endoscopy_pathology.ledger_db import database_url
 
 
-ROOT = Path(__file__).resolve().parents[1]
-
-
-def migrate() -> None:
-    config = Config(str(ROOT / "alembic.ini"))
-    config.set_main_option("script_location", str(ROOT / "migrations"))
-    command.upgrade(config, "head")
+def check_runtime() -> None:
+    engine = create_engine(database_url())
+    try:
+        with engine.connect() as db:
+            allowed = db.scalar(text("""
+                SELECT current_user = 'nexus_app' AND session_user = current_user
+                  AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)
+                  AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member=pg_roles.oid)
+                  AND NOT has_schema_privilege('public','CREATE')
+                  AND NOT has_database_privilege(current_database(),'CREATE,TEMP')
+                  AND NOT EXISTS (
+                    SELECT FROM pg_tables WHERE schemaname='public' AND
+                      (tableowner <> 'nexus_migrator' OR has_table_privilege(
+                         'public.' || quote_ident(tablename), 'TRUNCATE,TRIGGER,REFERENCES')
+                       OR (tablename IN ('access_logs','permission_history','access_log_reviews','ledger_exports')
+                           AND has_table_privilege('public.' || quote_ident(tablename), 'UPDATE,DELETE'))))
+                  AND (SELECT version_num FROM public.alembic_version) = '0006_export_actor'
+                FROM pg_roles WHERE rolname=current_user
+            """))
+            if not allowed:
+                raise SystemExit("UNSAFE_LEDGER_DB_ROLE_OR_SCHEMA")
+    finally:
+        engine.dispose()
 
 
 def database_address() -> tuple[frozenset[str], int]:
@@ -36,9 +50,9 @@ def main() -> None:
     if not os.environ.get("CORIOPS_DATABASE_URL"):
         raise SystemExit("CORIOPS_DATABASE_URL이 없습니다. 메모리 시연은 app.demo_server를 사용하세요.")
     NetworkPolicy.load()  # 잘못된 리허설 설정으로 DB 변경부터 실행하지 않는다.
-    migrate()
     hosts, port = database_address()
     block_outbound_sockets(hosts, port)
+    check_runtime()
     # Uvicorn이 전달 헤더로 TCP 상대 주소를 먼저 바꾸지 않도록 앱 한 곳에서만 판정한다.
     uvicorn.run("app.main:app", host="0.0.0.0", port=8000, access_log=False, proxy_headers=False)
 

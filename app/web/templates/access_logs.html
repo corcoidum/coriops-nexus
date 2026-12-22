@@ -33,7 +33,7 @@
           <button class="button secondary" type="submit">조회</button>
         </form>
       </div>
-      <div class="table-scroll"><table><thead><tr><th>순번</th><th>일시</th><th>아이디</th><th>접속지</th><th>업무</th><th>정보주체(차트번호)</th><th>대상</th><th>건수</th><th>결과</th></tr></thead><tbody>
+      <div class="table-scroll"><table><thead><tr><th>순번</th><th>일시</th><th>아이디</th><th>접속지</th><th>업무</th><th>정보주체(차트번호·환자 UUID)</th><th>대상</th><th>건수</th><th>결과</th></tr></thead><tbody>
         {% for row in rows %}<tr><td>{{ row.sequence_no }}</td><td>{{ row.at.astimezone(kst).strftime('%Y.%m.%d %H:%M:%S') }}</td><td>{{ row.actor_label }}</td><td>{{ row.client_ip }}</td><td>{{ row.action_label }}</td><td>{{ row.subject_ref or '—' }}</td><td class="cell-sub">{{ row.target_type }}</td><td>{{ row.detail_count if row.detail_count is not none else '' }}</td><td>{{ row.outcome }}</td></tr>
         {% else %}<tr><td colspan="9" class="empty-state">조건에 맞는 기록이 없습니다.</td></tr>{% endfor %}
       </tbody></table></div>

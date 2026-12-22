@@ -48,7 +48,7 @@ GitHub Actions(`.github/workflows/ci.yml`)가 PR마다 위 검사와 다음 합�
 
 - `python scripts/ledger_smoke.py`는 루프백 장부에서 로그인·접수·엑셀 출력·접속기록을 확인한다.
 - `python scripts/https_smoke.py`는 호스트 포트를 게시하지 않는 `docker-compose.https-test.yml`에서 Caddy 내부 TLS·HSTS, 허용·거부 PC와 실제 IP 기록을 확인한다. [격리 리허설](docs/https-rehearsal.md)은 TECH 검증에 한정한다. 원내 HTTPS 배포는 미구현이며 현장 OPS 확인이 필요하다.
-- `python scripts/verify_backup.py`는 합성 DB 암호화 백업·복원을 확인한다. 별도 Windows 작업에서는 PDF 추출 시험을 실행한다.
+- `python scripts/verify_backup.py`는 합성 DB 암호화 백업·복원을 확인한다. 별도 Windows 작업에서는 PDF 추출과 출력 승인 폴더·junction 거부 시험을 실행한다.
 
 빨간 CI는 병합하지 않는다. 시험을 건너뛰거나 지워서 통과시키지 않는다.
 

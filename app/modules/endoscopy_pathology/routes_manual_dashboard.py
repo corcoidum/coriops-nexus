@@ -11,11 +11,11 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import RedirectResponse
 
-from app.kernel.web import audit, check_csrf, render, require
+from app.kernel.web import audit, check_csrf, client_ip, render, require
 
 from .excel_io import PAPER_FORMS
 from .ledger_model import KINDS, STAGE_LABELS
-from .manual_dashboard import DashboardError, ManualDashboardService, form_date, parse_sex_age
+from .manual_dashboard import DashboardError, ExportAudit, ManualDashboardService, form_date, parse_sex_age
 
 
 router = APIRouter()
@@ -234,14 +234,18 @@ def import_commit(request: Request, service: Service, token: Annotated[str, Form
         return redirect("/ledger/excel", notice="imported")
 
 
+def _export_source(request: Request) -> ExportAudit | None:
+    if request.app.state.access_log is None:
+        return None
+    return ExportAudit(request.app.state.access_log, request.state.actor.label, client_ip(request))
+
+
 @router.post("/ledger/export", dependencies=[Csrf])
 def export(request: Request, service: Service, ledger: Annotated[str, Form()] = "tissue",
            back: Annotated[str, Form()] = ""):
-    require(request, "excel.export")
+    actor = require(request, "excel.export")
     with service.transaction():
-        record = service.export(ledger)
-        # 출력은 한 행: 건수와 함께 남기고, 파일명·시각은 출력 기록(ledger_exports)에 있다.
-        audit(request, "EXPORT", "excel_export", count=record.row_count)
+        service.export(ledger, actor_id=actor.staff_id, source=_export_source(request))
         if back == "ledger":
             return redirect(service.ledger_path(ledger), notice="exported")
         return redirect("/ledger/excel", notice="exported")
@@ -252,11 +256,10 @@ def export_followups(request: Request, service: Service, kind: Annotated[str, Fo
                      q: Annotated[str, Form()] = "", due: Annotated[str, Form()] = "",
                      due_from: Annotated[str, Form()] = "", due_to: Annotated[str, Form()] = "",
                      ledger: Annotated[str, Form()] = "tissue"):
-    require(request, "excel.export")
+    actor = require(request, "excel.export")
     with service.transaction():
-        record, subjects = service.export_followups(kind, q, due, form_date(due_from), form_date(due_to), ledger)
-        # 대상자 목록은 이름이 그대로 들어가므로 환자별로 기록한다.
-        audit(request, "EXPORT", "followup_list", subjects=subjects, count=record.row_count)
+        service.export_followups(kind, q, due, form_date(due_from), form_date(due_to), ledger,
+                                 actor_id=actor.staff_id, source=_export_source(request))
         return redirect(service.ledger_path(ledger), stage="FOLLOWUP", kind=kind, q=q, due=due, due_from=due_from, due_to=due_to,
                         notice="followups_exported")
 
@@ -275,11 +278,10 @@ def paper(request: Request, service: Service, form: str = "specimen", date_from:
 @router.post("/ledger/paper/export", dependencies=[Csrf])
 def paper_export(request: Request, service: Service, form: Annotated[str, Form()] = "specimen",
                  date_from: Annotated[str, Form()] = "", date_to: Annotated[str, Form()] = ""):
-    require(request, "excel.export")
+    actor = require(request, "excel.export")
     with service.transaction():
-        record, subjects = service.export_paper(form, form_date(date_from), form_date(date_to))
-        # 종이 대장 양식에는 이름이 그대로 들어가므로 환자별로 기록한다.
-        audit(request, "EXPORT", "paper_ledger", subjects=subjects, count=record.row_count)
+        service.export_paper(form, form_date(date_from), form_date(date_to),
+                             actor_id=actor.staff_id, source=_export_source(request))
         return redirect("/ledger/paper", form=form, date_from=date_from, date_to=date_to, notice="paper_exported")
 
 

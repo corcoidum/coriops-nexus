@@ -31,7 +31,7 @@
 | 권한 | 역할(원장·원무·간호·개인정보 책임자)별 업무 허용표. 허용되지 않은 접근은 403 + 권한 거부 기록. 표는 [가정]이며 Q01에서 확정 |
 | 계정 관리 | 개인정보 책임자만. 역할·사용 중지·비밀번호 초기화 시 대상의 로그인 즉시 끊김 + 권한 이력. 마지막 책임자 삭제·자기 역할 축소 금지 |
 
-**접속기록**에는 아이디·일시·접속지(IP)·업무·정보주체(차트번호)·결과가 남는다. 목록에 보인 환자는 `목록 조회`(이름 가림), 오른쪽 상세는 `상세 조회`(전체 이름), 접수·결과·지시·인계·가져오기는 환자별 `등록/변경/엑셀 가져오기` 행으로 남는다. 엑셀 출력은 건수와 함께 한 행이다.
+**접속기록**에는 아이디·일시·접속지(IP)·업무·정보주체(차트번호 또는 환자 UUID)·결과가 남는다. 목록에 보인 환자는 `목록 조회`(이름 가림), 오른쪽 상세는 `상세 조회`(전체 이름), 접수·결과·지시·인계·가져오기는 환자별 `등록/변경/엑셀 가져오기` 행으로 남는다. 장부 사본·재검 목록·종이 대장 출력은 환자 UUID별로 한 행씩 기록한다. 같은 환자의 검사 여러 건은 한 번만 기록하며 각 행의 건수는 파일 전체 자료 행 수다. 차트번호로 검색하면 기존 기록과 해당 UUID의 출력 기록을 함께 찾는다.
 
 - 기록은 추가만 된다. UPDATE·DELETE·TRUNCATE는 DB 트리거가 거부한다.
 - 각 행은 직전 행의 SHA-256 해시를 이어받는다. **접속기록 점검** 화면이 전체 체인을 다시 계산해 고쳐지거나 지워진 순번을 알려준다.
@@ -42,7 +42,7 @@
 ### 처음 계정 만들기 (원장 = 원장 + 개인정보 책임자)
 
 ```sh
-docker compose -f docker-compose.ledger.yml run --rm ledger \
+docker compose -f docker-compose.ledger.yml exec ledger \
   python -m app.manage create-staff --username wonjang --display-name 원장 --roles DOCTOR,PRIVACY_OFFICER
 ```
 
@@ -106,7 +106,7 @@ docker compose -f docker-compose.ledger.yml run --rm ledger \
 - **장부별로 저장한다.** `조직검체 장부 엑셀 저장`은 `조직검체장부_YYYYMMDD_HHMMSS.xlsx`(Biopsy 시트, 기존 17열 + `재검 예정일`·`재검 상태`), `CLO 대장 엑셀 저장`은 `CLO대장_YYYYMMDD_HHMMSS.xlsx`(CLO 시트, 수기 엑셀과 같은 5열만, A27)이다. CLO 대장 화면 제목 옆 버튼으로도 저장한다. 분변잠혈은 A22대로 종이 대장 ③ 양식으로 저장한다.
 - 저장 위치는 환경변수 `CORIOPS_EXPORT_DIR` 하나뿐이다. 화면에서 경로를 고를 수 없다.
 - 다음 경우는 저장하지 않는다: 폴더 미설정·상대 경로·없는 폴더·링크, OneDrive·Google Drive·Dropbox·CloudStorage가 경로에 들어간 폴더, 같은 이름의 파일이 이미 있을 때.
-- `=`로 시작하는 값은 수식이 아닌 글자로 저장한다. 출력 기록(시각·파일명·건수)은 DB에 남는다.
+- `=`로 시작하는 값은 수식이 아닌 글자로 저장한다. 추가 전용 출력 기록(출력자 UUID·시각·파일명·건수)은 DB에 남는다.
 - **원장 결정 필요:** 기존 설계의 'Export 없음'(P12)을 이 조건부 출력으로 바꾸는 것을 승인받아야 한다. 출력 파일의 보관기간·파기도 정해야 한다.
 
 ## 보관기간
@@ -115,13 +115,14 @@ docker compose -f docker-compose.ledger.yml run --rm ledger \
 
 ## 실행 — 원내 PC
 
-1. 저장소 폴더에서 `.env.example`을 `.env`로 복사해 두 값을 채운다.
-   - `CORIOPS_DB_PASSWORD`: 무작위 24자 이상
+1. 저장소 폴더에서 `.env.example`을 `.env`로 복사해 아래 값을 채운다. 환경변수가 파일보다 우선한다.
+   - `CORIOPS_DB_PASSWORD`, `CORIOPS_APP_PASSWORD`, `CORIOPS_BACKUP_PASSWORD`에 각각 서로 다른 무작위 24자 이상
    - `CORIOPS_EXPORT_HOST_DIR`: 엑셀 출력 지정 폴더(절대 경로, 클라우드 동기화 폴더 금지)
-2. 실행한다. 처음 시작할 때 Alembic이 DB 테이블을 만든다.
+2. [DB 보호·복귀 절차](db-protection.md)를 확인한다. 호스트에 기존 고정 의존성 PyYAML이 필요하다. 출력 폴더 밖에서 관리자가 보호하는 UTF-8 승인 파일에 지정 폴더의 절대 경로 한 줄을 적는다. 아래 승인 파일 경로는 예시다. 호스트 검증 후 준비 컨테이너가 DB를 이관하고 앱을 시작한다.
 
 ```sh
-docker compose -f docker-compose.ledger.yml up -d --build
+python -m pip install PyYAML==6.0.3
+python -m scripts.ledger_start --approval /관리경로/approved.txt
 ```
 
 브라우저: <http://127.0.0.1:8766/dashboard> (이 PC에서만 접속). 중지: `docker compose -f docker-compose.ledger.yml stop`
@@ -130,7 +131,7 @@ DB 자료는 Docker 볼륨 `ledger-data`에 남는다. `down -v`는 볼륨을 �
 
 ## 구조
 
-장부의 접수·인계·결과·원장 지시·재검 완료·가져오기·출력은 업무 변경과 접속기록을 같은 트랜잭션으로 저장한다(A30). 관련 할 일도 같은 연결을 쓴다. 접속기록에 실패하면 업무·할 일·출력 기록을 모두 되돌리고 미리보기를 복구한다. 출력 파일은 이번에 새로 만든 파일만 정리한다. 프로세스 강제 종료와 파일 정리 권한 상실은 별도 운영 점검 대상이다.
+장부의 접수·인계·결과·원장 지시·재검 완료·가져오기·출력은 업무 변경과 접속기록을 같은 트랜잭션으로 저장한다(A30). 관련 할 일도 같은 연결을 쓴다. 접속기록에 실패하면 업무·할 일·출력 기록을 모두 되돌리고 미리보기를 복구한다. 장부·재검·종이 대장 모두 환자별 `EXPORT` 준비 기록과 출력 이력의 최상위 커밋이 확인된 후에만 파일을 만든다. 파일 게시 결과는 같은 출력 UUID의 `EXPORT_FILE`로 따로 추가한다. 엑셀 이력에서 게시 완료·이름 충돌·게시 실패·게시 미확인을 구분한다. 실패·중단 시 확정 이력과 기존 파일을 보존하고 [게시 확인 및 복구 절차](db-protection.md#출력-게시와-중단-시-확인)를 따른다.
 
 | 파일 | 역할 |
 |---|---|
@@ -138,7 +139,7 @@ DB 자료는 Docker 볼륨 `ledger-data`에 남는다. `down -v`는 볼륨을 �
 | `ledger_db.py` | 저장소 계약. `MemoryStore`(합성 시연) / `PostgresStore`(version 검사로 동시 수정 방지, 한 업무 = 한 트랜잭션) |
 | `excel_io.py` | 엑셀 읽기(메모리, 셀 값 없는 오류 보고)·출력 workbook |
 | `migrations/` | Alembic 스키마. 업그레이드·다운그레이드·재업그레이드를 시험한다 |
-| `app/ledger_server.py` | 시작 시 마이그레이션 → DB 주소 외 발신 차단 → 서버 |
+| `app/ledger_server.py` | DB 주소 외 발신 차단 → 비소유 앱 역할·스키마 확인 → 서버 |
 | `app/kernel/auth.py`·`access_log.py`·`routes_auth.py` | 로그인·세션·권한·계정 관리, 추가 전용 해시 체인 접속기록·점검 |
 | `app/manage.py` | 오프라인 초기 계정 생성 |
 
@@ -197,7 +198,7 @@ python scripts/ledger_smoke.py
 
 - Windows Docker Desktop의 Python 3.12·PostgreSQL 16 전용 일회용 환경에서 전체 pytest **509 통과 / 0 실패**. 실제 자료는 사용하지 않았다.
 - pyflakes·생성 문서 일치 검사 통과. 생성기는 CRLF/LF를 같은 내용으로 취급해 Windows 체크아웃에서도 같은 해시를 만든다.
-- 접속기록 오류를 주입한 10개 장부 변경·출력 경로에서 업무·할 일·접속기록·출력 파일을 되돌리고 같은 입력으로 재시도했다. savepoint 오류·commit 실패 정리·동시 연결 분리·테스트 DB 설정 거부도 확인했다.
+- 접속기록 오류를 주입한 10개 장부 변경·출력 경로에서 업무·할 일·접속기록을 되돌리고 출력 폴더에 파일이 생기지 않음을 확인한 뒤 같은 입력으로 재시도했다. savepoint 오류·commit 실패 정리·동시 연결 분리·테스트 DB 설정 거부도 확인했다.
 - 실제 Chrome에서 오류 CLO가 결과 대기에 남고 재입력 후 종결되는 흐름, 다른 환자의 접수번호 충돌이 미리보기에 표시되고 저장되지 않는 흐름을 확인했다.
 - 기존 미리보기는 보존했다. 운영 DB·실제 환자·프로세스 강제 종료 중 파일 복구는 검증하지 않았다.
 

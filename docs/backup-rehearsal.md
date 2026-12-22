@@ -7,7 +7,6 @@
 Docker Desktop과 Python이 있는 저장소 폴더에서 실행한다. 호스트 리허설 스크립트는 표준 라이브러리만 사용한다.
 
 ```powershell
-docker build -f Dockerfile.prototype -t coriops-nexus-prototype:local .
 python scripts/verify_backup.py
 ```
 
@@ -15,8 +14,8 @@ python scripts/verify_backup.py
 
 ## 검증 순서
 
-1. 전용 DB에 합성 계정·혈액 접수·결과·접속기록을 만든다.
-2. pg_dump를 표준 age 공개키 암호화로 넘긴다. 평문 덤프 파일을 만들지 않는다.
+1. 전용 0005 DB에 합성 계정·혈액 접수·결과·접속기록·기존 출력 기록을 만들고 0006 이관 및 [역할별 권한](db-protection.md)을 확인한다.
+2. 읽기 전용 nexus_backup의 pg_dump를 표준 age 공개키 암호화로 넘긴다. 평문 덤프 파일을 만들지 않는다.
 3. 잘못된 키와 변조 파일의 복원이 거부되는지 확인한다.
 4. 복원은 명시적 허용과 `_restore_test` 이름을 확인하고, 사용자 테이블·시퀀스가 있는 대상은 거부한다.
 5. 암호문을 격리된 임시 경로에 복사해 인증을 먼저 확인한다. 같은 암호문을 다시 스트리밍 복호화해 빈 대상에 `pg_restore --single-transaction`으로 복원한다. 인증되지 않은 스트림을 먼저 DB에 확정하지 않는다.

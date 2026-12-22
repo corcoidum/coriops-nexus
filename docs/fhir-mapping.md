@@ -1,6 +1,6 @@
 # FHIR 개념 대응
 
-> 원천: `ontology/coriops.yaml` · SHA-256 `c65e6059f4f9086321f4652afe28af048c4c035e28e565cfc06bcee17df23933`
+> 원천: `ontology/coriops.yaml` · SHA-256 `c1a7424eab7f7b9a879f7f3cb92cee27db7a6b3adaa90ad3ee0144c99daed9e8`
 > `python scripts/gen_docs.py`가 만든 문서다. 직접 고치지 말고 YAML을 고친 뒤 다시 만든다.
 
 참조판: FHIR R4 4.0.1. 아래는 개념 대응이며 FHIR 적합성·profile·변환·서버 구현을 의미하지 않는다(Stage G). [HL7 공식 Resource Index](https://hl7.org/fhir/R4/resourcelist.html)

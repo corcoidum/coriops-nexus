@@ -43,13 +43,19 @@ $project = Read-Host "이번 시험의 정확한 프로젝트 이름"
 if ($project -cnotmatch '^nexus-https-[a-f0-9]{12}$') { throw "시험 프로젝트 이름 확인 필요" }
 $empty = New-TemporaryFile
 $previous = $env:REHEARSAL_PASSWORD
+$oldApp = $env:CORIOPS_APP_PASSWORD
+$oldBackup = $env:CORIOPS_BACKUP_PASSWORD
 try {
     $env:REHEARSAL_PASSWORD = [guid]::NewGuid().ToString('N')
+    $env:CORIOPS_APP_PASSWORD = [guid]::NewGuid().ToString('N')
+    $env:CORIOPS_BACKUP_PASSWORD = [guid]::NewGuid().ToString('N')
     docker compose --env-file $empty.FullName -p $project -f docker-compose.https-test.yml down -v
 } finally {
     $env:REHEARSAL_PASSWORD = $previous
+    $env:CORIOPS_APP_PASSWORD = $oldApp
+    $env:CORIOPS_BACKUP_PASSWORD = $oldBackup
     Remove-Item -LiteralPath $empty.FullName
 }
 ```
 
-이 시험은 법적 적합성이나 실사용 승인을 뜻하지 않는다. DB 계정 분리, 감사 체크포인트, 대조와 백업은 이 리허설 범위 밖이다.
+이 시험은 법적 적합성이나 실사용 승인을 뜻하지 않는다. DB 준비 후 앱 전용 계정으로 실행한다. [권한 거부·감사 체크포인트](db-protection.md), 대조와 백업은 별도 검증한다.

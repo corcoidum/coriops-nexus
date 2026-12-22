@@ -54,20 +54,18 @@ jobs:
       - name: Compose 구성 검사 (시연은 .env 없이, 장부는 필수값과 함께)
         run: |
           docker compose -f docker-compose.prototype.yml config --quiet
-          CORIOPS_DB_PASSWORD=ci-only-synthetic CORIOPS_EXPORT_HOST_DIR=/tmp/coriops-exports \
+          CORIOPS_DB_PASSWORD=ci-only-synthetic CORIOPS_APP_PASSWORD=ci-app CORIOPS_BACKUP_PASSWORD=ci-reader CORIOPS_EXPORT_HOST_DIR=/tmp/coriops-exports \
             docker compose -f docker-compose.ledger.yml config --quiet
-      - name: 시험 (pytest)
+      - name: PostgreSQL 시험 (출력 감사 INSERT·커밋 지연 중 폴더 관찰 포함)
         run: python -m pytest -q
-      - name: 합성 장부 컨테이너 스모크 테스트
+      - name: 합성 장부 컨테이너 스모크 테스트 (게시 결과와 감사 UUID 대조)
         run: python scripts/ledger_smoke.py
       - name: 격리 HTTPS 장부 허용·거부 PC 리허설
         run: python scripts/https_smoke.py
       - name: 합성 DB 암호화 백업·복원 리허설
-        run: |
-          docker build -f Dockerfile.prototype -t coriops-nexus-prototype:local .
-          python scripts/verify_backup.py
+        run: python scripts/verify_backup.py
 
-  # 원내 서버는 Windows다. DB 없이 도는 PDF 추출 시험만 Windows에서 돌린다(PostgreSQL 서비스 컨테이너 미지원).
+  # 원내 서버는 Windows다. DB 없이 도는 PDF 추출과 호스트 경로 시험을 Windows에서 돌린다(PostgreSQL 서비스 컨테이너 미지원).
   pdf-windows:
     runs-on: windows-latest
     timeout-minutes: 15
@@ -80,5 +78,5 @@ jobs:
           cache-dependency-path: pyproject.toml
       - name: 의존성 설치
         run: python -m pip install '.[test]'
-      - name: PDF 추출 시험 (pytest, DB 없음)
-        run: python -m pytest -q tests/pdf_worker
+      - name: PDF 추출·호스트 출력 경로 시험 (pytest, DB 없음)
+        run: python -m pytest -q tests/pdf_worker tests/host

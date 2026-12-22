@@ -47,6 +47,8 @@ def clock():
 @pytest.fixture
 def service(engine, clock):
     with engine.begin() as connection:
+        # 합성 시험 사이에만 출력 이력의 추가 전용 트리거를 우회한다.
+        connection.execute(text("SET LOCAL session_replication_role = replica"))
         connection.execute(text("TRUNCATE " + ", ".join(TABLES) + " CASCADE"))
     return ManualDashboardService(clock=clock, store=PostgresStore(engine), task_store=PostgresTaskStore(engine))
 

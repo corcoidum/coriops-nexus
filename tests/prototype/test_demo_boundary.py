@@ -155,10 +155,15 @@ def test_ledger_profile_keeps_db_internal_and_mounts_only_the_export_folder():
     assert ledger["read_only"] is True
     # 읽기 전용 컨테이너에서도 엑셀 출력이 되도록 임시 폴더는 메모리(tmpfs)로만 둔다.
     assert [t.split(":")[0] for t in ledger["tmpfs"]] == ["/tmp"]
-    assert [v.split(":")[-1] for v in ledger["volumes"]] == ["/exports"]
-    assert ledger["environment"]["CORIOPS_EXPORT_DIR"] == "/exports"
+    # 호스트 검증기를 통하지 않은 기본 compose에는 출력 마운트가 없다.
+    assert "volumes" not in ledger
+    assert "CORIOPS_EXPORT_DIR" not in ledger["environment"]
     assert "ports" not in database
     assert database["networks"] == ["ledger-internal"]
     assert compose["networks"]["ledger-internal"]["internal"] is True
+    assert ledger["environment"]["PGUSER"] == "nexus_app"
+    assert ledger["depends_on"]["prepare"]["condition"] == "service_completed_successfully"
+    assert compose["services"]["prepare"]["networks"] == ["ledger-internal"]
+    assert not any(key in str(ledger) for key in ("CORIOPS_DB_PASSWORD", "CORIOPS_BACKUP_PASSWORD"))
     # 비밀번호는 .env에서만 받고 compose 파일에 값을 쓰지 않는다.
-    assert ledger["environment"]["PGPASSWORD"].startswith("${CORIOPS_DB_PASSWORD:?")
+    assert ledger["environment"]["PGPASSWORD"].startswith("${CORIOPS_APP_PASSWORD:?")

@@ -7,7 +7,6 @@ from sqlalchemy import create_engine
 
 from app.kernel.access_log import AccessLogger
 from app.kernel.auth import AuthService
-from app.ledger_server import migrate
 from app.modules.endoscopy_pathology.ledger_db import database_url
 from app.modules.screening_lab.dashboard import LabDashboardService
 from app.modules.screening_lab.store import PostgresLabStore
@@ -21,7 +20,6 @@ class FixedClock:
 def main():
     if os.environ.get("CORIOPS_BACKUP_REHEARSAL") != "1" or os.environ.get("PGDATABASE") != "coriops_backup_demo":
         raise SystemExit("SYNTHETIC_BACKUP_DB_REQUIRED")
-    migrate()
     engine = create_engine(database_url())
     clock = FixedClock()
     staff = AuthService(engine, clock).create_staff("backup-check", "테스트백업직원", ["ADMIN"], os.environ["PGPASSWORD"],
