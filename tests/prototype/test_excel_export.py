@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 import os
+import re
 
 from openpyxl import load_workbook
 import pytest
@@ -92,7 +93,13 @@ def test_export_route_requires_csrf_and_redirects(tmp_path):
     app = create_app(service)
     with TestClient(app) as client:
         denied = client.post("/ledger/export", data={"csrf_token": "INVALID"})
-        done = client.post("/ledger/export", data={"csrf_token": app.state.csrf_token}, follow_redirects=False)
+        form = client.get("/ledger/excel").text
+        keys = re.findall(r'name="request_id" value="([^"]+)"', form)
+        assert len(keys) == len(set(keys)) == 2
+        data = {"csrf_token": app.state.csrf_token, "request_id": keys[0]}
+        done = client.post("/ledger/export", data=data, follow_redirects=False)
+        service.clock.moment += timedelta(seconds=1)
+        assert client.post("/ledger/export", data=data, follow_redirects=False).status_code == 409
         page = client.get("/ledger/excel?notice=exported").text
     assert denied.status_code == 403
     assert done.status_code == 303
@@ -122,3 +129,32 @@ def test_app_rejects_sync_directory(tmp_path, name):
     with pytest.raises(DashboardError):
         make_service(folder).export()
     assert list(folder.iterdir()) == []
+
+
+def test_replaced_private_file_is_neither_published_nor_removed(tmp_path, monkeypatch):
+    from app.modules.endoscopy_pathology.ledger import publish_workbook
+
+    original = os.fsync
+
+    def swap(fd):
+        original(fd)
+        pending, = tmp_path.glob(".coriops-*/pending")
+        pending.rename(pending.with_name("untouched"))
+        pending.write_bytes(b"UNKNOWN")
+
+    monkeypatch.setattr(os, "fsync", swap)
+    with pytest.raises(OSError, match="OUTPUT_CHANGED"):
+        publish_workbook(b"SYNTHETIC", tmp_path / "copy.xlsx")
+    stage, = tmp_path.iterdir()
+    assert (stage / "pending").read_bytes() == b"UNKNOWN"
+    assert (stage / "untouched").read_bytes() == b"SYNTHETIC"
+
+
+def test_existing_dangling_link_is_not_replaced(tmp_path):
+    from app.modules.endoscopy_pathology.ledger import publish_workbook
+
+    target = tmp_path / "copy.xlsx"
+    target.symlink_to(tmp_path / "absent")
+    with pytest.raises(FileExistsError):
+        publish_workbook(b"SYNTHETIC", target)
+    assert target.is_symlink() and list(tmp_path.iterdir()) == [target]

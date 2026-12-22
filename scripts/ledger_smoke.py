@@ -86,7 +86,11 @@ def verify(client: Client, password: str, export_dir: Path) -> None:
     client.check("/ledger/register", 303, {"csrf_token": client.csrf("/dashboard?new=1"),
                  "kind": "BIOPSY", "chart_no": CHART, "patient_name": "테스트환자",
                  "exam_date": today, "procedure_type": "stomach", "specimen_count": "2"})
-    redirect, _ = client.check("/ledger/export", 303, {"csrf_token": client.csrf("/ledger/excel")})
+    _, page = client.check("/ledger/excel", 200)
+    form = {"csrf_token": CSRF.search(page).group(1),
+            "request_id": re.search(r'name="request_id" value="([^"]+)"', page).group(1)}
+    redirect, _ = client.check("/ledger/export", 303, form)
+    client.check("/ledger/export", 409, form)
     files = list(export_dir.glob("*.xlsx"))
     if "notice=exported" not in redirect or len(files) != 1:
         raise RuntimeError("합성 엑셀 파일 하나가 생성되어야 합니다.")
@@ -103,7 +107,7 @@ def verify(client: Client, password: str, export_dir: Path) -> None:
     published = [row[5] for row in cells if len(row) == 8 and row[1] == USERNAME
                  and row[3] == "파일 게시" and row[7] == "PUBLISHED"]
     _, history = client.check("/ledger/excel", 200)
-    if (len(prepared) != 1 or prepared != published or "게시 완료" not in history
+    if (prepared != [form["request_id"]] or prepared != published or "게시 완료" not in history
             or "해시 체인 일치" not in page or ("등록", CHART) not in actions or ("로그인", "—") not in actions):
         raise RuntimeError("합성 계정의 로그인·접수·출력 기록 또는 해시 체인을 확인하지 못했습니다.")
 

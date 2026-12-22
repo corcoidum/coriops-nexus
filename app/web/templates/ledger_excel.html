@@ -1,4 +1,5 @@
 {% extends "ledger_base.html" %}
+{% from "export_controls.html" import request_fields, pending_table with context %}
 {% block crumb %}엑셀 가져오기·대조·출력{% endblock %}
 {% block footer %}<span>CoriOps Nexus · 엑셀</span><span>기간 대조는 장부를 변경하지 않습니다.</span>{% endblock %}
 {% block content %}
@@ -45,14 +46,15 @@
         <p class="form-intro">장부별로 <strong>지정 원내 폴더에만</strong> 새 파일로 저장합니다. 조직검체 장부는 기존 17열 양식(+재검 2열), CLO 대장은 수기 엑셀과 같은 5열입니다. 분변잠혈은 종이 대장 대조에서 ③ 양식으로 출력합니다. 출력 파일을 고쳐 DB로 되돌리지 않습니다.</p>
         {% if not can_export %}<p class="alert-chip warn">출력 권한이 없습니다(원무·원장).</p>
         {% elif export_ready %}
-        {% for key, label in choices.export.items() %}<form action="/ledger/export" method="post" class="export-choice"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="ledger" value="{{ key }}"><button class="button {% if loop.first %}primary{% else %}secondary{% endif %} full" type="submit">{{ label }} 엑셀 저장</button></form>{% endfor %}
+        {% for key, label in choices.export.items() %}<form action="/ledger/export" method="post" class="export-choice">{{ request_fields(scopes[key]) }}<input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="ledger" value="{{ key }}"><button class="button {% if loop.first %}primary{% else %}secondary{% endif %} full" type="submit">{{ label }} 엑셀 저장</button></form>{% endfor %}
         {% else %}<p class="alert-chip warn">출력 폴더가 설정되지 않았습니다(CORIOPS_EXPORT_DIR).</p>{% endif %}
-        {% if exports %}<ul class="plain-list">{% for item in exports %}<li>{{ item.exported_time }} · {{ item.file_name }} · {{ item.row_count }}건 · {{ item.publication_label }}</li>{% endfor %}</ul>{% endif %}
+        {% if exports %}<ul class="plain-list">{% for item in exports %}<li>{{ item.exported_time }} · {{ item.file_name }} · {{ item.row_count }}건 · {{ item.publication_label }}{% if can_export and item.actor_id == actor.staff_id %} · {{ item.id }}{% endif %}</li>{% endfor %}</ul>{% endif %}
         <h3>보관기간</h3>
         <p class="form-intro">종결 후 <strong>{{ retention.years }}년</strong> 보관(개인정보 보유·파기 정책 초안, 상태 {{ retention.status }}). {% if retention.expired %}<span class="alert-chip warn">보관기간 경과 후보 {{ retention.expired }}건</span> 자동 삭제하지 않으며 원장 승인 절차로 파기합니다.{% else %}경과한 기록은 없습니다.{% endif %}</p>
       </section>
     </div>
 
+    {% if can_export and unconfirmed %}{{ pending_table(unconfirmed, true) }}{% endif %}
     {% endif %}
     {% if preview %}
     <section class="panel preview-panel" aria-labelledby="preview-title">
