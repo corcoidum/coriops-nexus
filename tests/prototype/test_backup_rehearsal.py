@@ -7,7 +7,7 @@ import pytest
 
 from app.modules.endoscopy_pathology.ledger_db import MemoryStore
 from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
-from scripts.backup_check import ORIGINAL, check_handoffs, check_owners, check_rows
+from scripts.backup_check import ORIGINAL, check_handoffs, check_owners, check_rows, check_triggers
 from scripts.prepare_db import TABLES
 from scripts.backup_recovery import (
     RecoveryClock, can_resume, check_supplement_audit, confirm_supplement, coverage_holds, rehearse_cutover, review_clo,
@@ -34,6 +34,23 @@ def test_same_wrong_owner_in_both_copies_is_not_accepted(changed):
     wrong = [(kind, name, "backup_demo" if kind == changed else "nexus_migrator") for kind, name in objects]
     with pytest.raises(ValueError, match="PUBLIC_OBJECT_OWNER_MISMATCH"):
         check_owners(wrong)
+
+
+@pytest.mark.parametrize("index", range(8))
+@pytest.mark.parametrize("column, wrong", [(None, None), (2, 19), (3, "D"), (3, "R"), (4, False), (5, False)])
+def test_append_only_trigger_missing_wrong_definition_disabled_or_wrong_function(index, column, wrong):
+    tables = ("access_logs", "access_log_reviews", "permission_history", "ledger_exports")
+    rows = [(table, f"{table}_{suffix}", flags, "O", True, True) for table in tables
+            for suffix, flags in (("no_update", 27), ("no_truncate", 34))]
+    check_triggers(rows)
+    if column is None:
+        rows.pop(index)
+    else:
+        row = list(rows[index])
+        row[column] = wrong
+        rows[index] = tuple(row)
+    with pytest.raises(ValueError, match="APPEND_ONLY_TRIGGER_MISMATCH"):
+        check_triggers(rows)
 
 
 @pytest.mark.parametrize("column, changed", [
@@ -161,7 +178,7 @@ def test_resume_requires_resolution_second_person_and_approval(holds, reviewer, 
                           rechecked=False, approved=approved)
 
 
-@pytest.mark.parametrize("entry", [backup_recovery.main, role_smoke.restore_roles])
+@pytest.mark.parametrize("entry", [backup_recovery.main, role_smoke.restore_roles, role_smoke.probe_triggers])
 @pytest.mark.parametrize("key, value", [
     ("CORIOPS_BACKUP_REHEARSAL", "0"), ("PGHOST", "source"), ("PGDATABASE", "coriops_backup_demo"),
 ])

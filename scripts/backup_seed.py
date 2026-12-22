@@ -1,6 +1,6 @@
 """백업 리허설의 새 합성 DB에만 접수·결과·계정·접속기록을 만든다."""
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -65,6 +65,8 @@ def seed_ledgers():
             AccessLogger(engine, clock).record(actor_id=staff, actor_label="backup-check", client_ip="local",
                 action="CREATE", target_type="backup_rehearsal", subjects=["T-1001", "T-1002", "T-2001", "T-2002", "T-3001"])
         service.export(actor_id=staff)
+        # 복원본의 점검 이력 보호도 실제 1행을 대상으로 확인한다.
+        AccessLogger(engine, clock).add_review(staff, clock.now() - timedelta(days=1), clock.now(), "합성 복원 점검")
         service.tasks.run()
     engine.dispose()
     print("THREE_LEDGERS_OK")

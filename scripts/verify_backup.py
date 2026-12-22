@@ -118,6 +118,10 @@ def main() -> int:
                 raise RuntimeError("EXTERNAL_ANCHOR_MISMATCH")
 
         verify_copy(True)
+        if run("run", "--rm", *target, "prepare", "python", "-m", "scripts.role_smoke",
+               "probe-triggers") != "OWNER_TRIGGER_ROLLBACK_OK":
+            raise RuntimeError("OWNER_TRIGGER_PROBE_FAILED")
+        verify_copy(True)
         run("run", "--rm", *target, "check", "python", "-m", "scripts.backup_check", "app")
         verified_seconds = round(monotonic() - restore_start, 2)
         wrong_anchor = dict(json.loads(anchor), last_hash="0" * 64)
@@ -135,6 +139,7 @@ def main() -> int:
             raise RuntimeError("RECOVERY_AUDIT_MISSING")
         result = dict(counts=baseline["counts"], lab_rows=baseline["counts"]["LAB"], business_preserved=True,
                       verified_owners=dict(Counter(row[0] for row in baseline["owners"])),
+                      append_only_triggers_ok=True, owner_trigger_rollback_ok=True,
                       access_chain_ok=True, supplement_audit_ok=True, wrong_anchor_rejected=True,
                       export_rows=baseline["tables"]["ledger_exports"][0],
                       access_rows=json.loads(anchor)["count"], legacy_export_preserved=True, external_anchor="MATCH",

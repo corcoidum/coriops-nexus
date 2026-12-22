@@ -16,6 +16,9 @@ from scripts.backup_seed import FixedClock
 from scripts.prepare_db import TABLES
 
 
+AUDIT_TABLES = ("access_logs", "access_log_reviews", "permission_history", "ledger_exports")
+
+
 # 접수 순서와 이월·회신을 먼저 정한 대조용 원본. seed·DB·출력 파일로부터 만들지 않는다.
 # 장부, 합성 차트, 원검사/접수일, 단계, 위탁일, 회신일, 조직검체 병 수
 ORIGINAL = (
@@ -99,6 +102,34 @@ def check_owners(rows):
     return inventory
 
 
+def check_triggers(rows):
+    # PostgreSQL 16 tgtype 플래그. BEFORE(2), ROW(1), DELETE(8), UPDATE(16), TRUNCATE(32).
+    expected = {(table, f"{table}_{suffix}", flags, "O", True, True)
+                for table in AUDIT_TABLES
+                for suffix, flags in (("no_update", 2 | 1 | 8 | 16), ("no_truncate", 2 | 32))}
+    if {tuple(row) for row in rows} != expected:
+        raise ValueError("APPEND_ONLY_TRIGGER_MISMATCH")
+
+
+def verify_protection(db):
+    # 조건·대상 열·인수가 없는 일반 트리거만 허용한다. 같은 이름의 다른 함수는 거부한다.
+    check_triggers(db.exec_driver_sql("""
+        SELECT c.relname, t.tgname, t.tgtype, t.tgenabled,
+               t.tgfoid='public.coriops_append_only()'::regprocedure,
+               t.tgqual IS NULL AND t.tgattr=''::int2vector AND t.tgnargs=0 AND t.tgconstraint=0
+        FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
+        WHERE c.relnamespace='public'::regnamespace AND NOT t.tgisinternal
+    """))
+    body = db.exec_driver_sql("""
+        SELECT p.prosrc FROM pg_proc p JOIN pg_language l ON l.oid=p.prolang
+        WHERE p.oid='public.coriops_append_only()'::regprocedure AND p.prorettype='trigger'::regtype
+          AND l.lanname='plpgsql' AND NOT p.prosecdef
+    """).scalar_one()
+    if " ".join(body.split()) != ("BEGIN RAISE EXCEPTION 'APPEND_ONLY_TABLE: %', TG_TABLE_NAME "
+                                  "USING ERRCODE = 'insufficient_privilege'; END;"):
+        raise ValueError("APPEND_ONLY_FUNCTION_MISMATCH")
+
+
 def snapshot(db):
     db.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
     db.exec_driver_sql("SET LOCAL TIME ZONE 'UTC'")
@@ -106,6 +137,7 @@ def snapshot(db):
         raise ValueError("BACKUP_READER_REQUIRED")
     rows = database_rows(db)
     check_rows(rows)
+    verify_protection(db)
     owners = check_owners(db.exec_driver_sql("""
         SELECT relkind::text, relname::text, pg_get_userbyid(relowner)
         FROM pg_class WHERE relnamespace='public'::regnamespace AND relkind IN ('r','p','i','I','S')

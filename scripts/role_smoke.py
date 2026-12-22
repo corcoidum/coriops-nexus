@@ -11,6 +11,7 @@ from sqlalchemy.exc import DBAPIError
 from app.kernel.access_log import AccessLogger
 from app.kernel.database import transaction
 from scripts import backup_seed, prepare_db
+from scripts.backup_check import AUDIT_TABLES
 
 
 def denied(engine, statement: str) -> None:
@@ -117,12 +118,45 @@ def check_rollback(admin, app):
                              action="VIEW", target_type="role_check")
 
 
-def restore_roles() -> None:
-    # pg_dump --no-privileges에는 로그인과 ACL이 없다. 합성 복원본에만 재설정한다.
+def restore_admin():
     if (os.environ.get("CORIOPS_BACKUP_REHEARSAL"), os.environ.get("PGHOST"),
             os.environ.get("PGDATABASE")) != ("1", "restore", "coriops_restore_test"):
         raise SystemExit("SYNTHETIC_RESTORE_DB_REQUIRED")
-    admin = create_engine("postgresql+psycopg://", hide_parameters=True)
+    return create_engine("postgresql+psycopg://", hide_parameters=True)
+
+
+def probe_triggers() -> None:
+    """복원본 전용. 소유 역할로 실제 행을 겨냥하고 성공·실패 모두 명시적으로 롤백한다."""
+    admin = restore_admin()
+    for table in AUDIT_TABLES:
+        with admin.connect() as db:
+            try:
+                db.exec_driver_sql("SET LOCAL ROLE nexus_migrator")
+                authorized = db.scalar(text("""
+                    SELECT current_database()='coriops_restore_test' AND current_user='nexus_migrator'
+                       AND pg_get_userbyid(relowner)=current_user AND has_table_privilege(oid, 'UPDATE')
+                    FROM pg_class WHERE relnamespace='public'::regnamespace AND relname=:table
+                """), {"table": table})
+                if not authorized:
+                    raise RuntimeError("TRIGGER_OWNER_REQUIRED")
+                try:
+                    db.exec_driver_sql(f"UPDATE public.{table} SET id=id "
+                                       f"WHERE id=(SELECT id FROM public.{table} ORDER BY id LIMIT 1)")
+                except DBAPIError as error:
+                    # 일반 ACL 거부도 같은 SQLSTATE다. 함수가 발생시킨 표별 문구까지 확인한다.
+                    if (error.orig.sqlstate != "42501"
+                            or error.orig.diag.message_primary != f"APPEND_ONLY_TABLE: {table}"):
+                        raise
+                else:
+                    raise RuntimeError("APPEND_ONLY_TRIGGER_NOT_FIRED")
+            finally:
+                db.rollback()
+    print("OWNER_TRIGGER_ROLLBACK_OK")
+
+
+def restore_roles() -> None:
+    # pg_dump --no-privileges에는 로그인과 ACL이 없다. 합성 복원본에만 재설정한다.
+    admin = restore_admin()
     with admin.begin() as db:
         db.exec_driver_sql("SET LOCAL search_path = public")
         tables = set(db.exec_driver_sql("SELECT tablename FROM pg_tables WHERE schemaname='public'").scalars())
@@ -148,5 +182,7 @@ def restore_roles() -> None:
 if __name__ == "__main__":
     if sys.argv[1:] == ["restore"]:
         restore_roles()
+    elif sys.argv[1:] == ["probe-triggers"]:
+        probe_triggers()
     else:
         main()
