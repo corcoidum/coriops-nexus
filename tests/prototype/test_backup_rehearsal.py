@@ -12,7 +12,7 @@ from scripts.prepare_db import TABLES
 from scripts.backup_recovery import (
     RecoveryClock, can_resume, check_supplement_audit, confirm_supplement, coverage_holds, rehearse_cutover, review_clo,
 )
-from scripts import backup_recovery, role_smoke
+from scripts import backup_recovery, backup_recovery_trials, role_smoke
 from ledger_helpers import period_book
 
 
@@ -185,7 +185,9 @@ def test_resume_requires_resolution_second_person_and_approval(holds, reviewer, 
                           rechecked=False, approved=approved)
 
 
-@pytest.mark.parametrize("entry", [backup_recovery.main, role_smoke.restore_roles, role_smoke.probe_triggers])
+@pytest.mark.parametrize("entry", [
+    backup_recovery.main, backup_recovery_trials.main, role_smoke.restore_roles, role_smoke.probe_triggers,
+])
 @pytest.mark.parametrize("key, value", [
     ("CORIOPS_BACKUP_REHEARSAL", "0"), ("PGHOST", "source"), ("PGDATABASE", "coriops_backup_demo"),
 ])
@@ -193,6 +195,7 @@ def test_restore_guards_before_connecting(monkeypatch, entry, key, value):
     monkeypatch.setenv("CORIOPS_BACKUP_REHEARSAL", "1")
     monkeypatch.setenv("PGHOST", "restore")
     monkeypatch.setenv("PGDATABASE", "coriops_restore_test")
+    monkeypatch.setenv("PGUSER", "nexus_app")
     monkeypatch.setenv(key, value)
     with pytest.raises(SystemExit, match="SYNTHETIC_RESTORE_DB_REQUIRED"):
         entry()

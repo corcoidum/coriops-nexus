@@ -47,7 +47,9 @@ def main() -> int:
         if success and result.returncode:
             # 컨테이너 오류 원문·인수·개인키를 호스트 로그로 전달하지 않는다.
             step = next((v for v in args if v.startswith("scripts.") or v in ("backup", "restore-test")), args[0])
-            raise RuntimeError("BACKUP_REHEARSAL_STEP_FAILED: " + step)
+            reason = next((s for s in result.stderr.splitlines() if s.startswith("HOLD_EXCEL: ")
+                           and s[12:].replace("_", "").isalpha() and s.isascii() and len(s) <= 60), "")
+            raise RuntimeError("BACKUP_REHEARSAL_STEP_FAILED: " + step + " " + reason)
         if not success and result.returncode == 0:
             raise RuntimeError("BACKUP_REHEARSAL_EXPECTED_REJECTION")
         if expected_error and expected_error not in result.stderr + result.stdout:
@@ -160,7 +162,17 @@ def main() -> int:
         run(*restore, "archive", "restore-test", filename, success=False, expected_error="RESTORE_TARGET_NOT_EMPTY")
         verify_copy(True)
         verify_copy(False)
-        if run("run", "--rm", *target, "check", "python", "-m", "scripts.backup_recovery") != "SUPPLEMENTED":
+        # 오류 주입은 기준 대조를 마친 복원본의 일회용 사본에만 수행한다.
+        for case in ("date", "duplicate", "reference", "bottles", "retry"):
+            run("exec", "-T", "restore", "createdb", "-U", "backup_demo", "-T", "coriops_restore_test",
+                f"trial_{case}_restore_test")
+        context = json.dumps({"anchor": anchor, "tables": baseline["tables"]})
+        if run("run", "--rm", "-T", *target, "-e", "CORIOPS_BACKUP_PASSWORD", "check", "python", "-m",
+               "scripts.backup_recovery_trials", stdin=context) != "RECOVERY_TRIALS_OK":
+            raise RuntimeError("RECOVERY_TRIALS_FAILED")
+        verify_copy(True)
+        if run("run", "--rm", "-T", *target, "check", "python", "-m", "scripts.backup_recovery",
+               stdin=context) != "SUPPLEMENTED":
             raise RuntimeError("SUPPLEMENT_FAILED")
         if reader("scripts.backup_recovery", restored=True, stdin=anchor) != "HOLD_EXCEL":
             raise RuntimeError("RECOVERY_RECHECK_FAILED")
@@ -170,7 +182,7 @@ def main() -> int:
                       verified_owners=dict(Counter(row[0] for row in baseline["owners"])),
                       append_only_triggers_ok=True, owner_trigger_rollback_ok=True,
                       function_type_schema_rejected=True, function_acl_ok=True,
-                      access_chain_ok=True, supplement_audit_ok=True, wrong_anchor_rejected=True,
+                      access_chain_ok=True, supplement_audit_ok=True, recovery_rollback_ok=True, wrong_anchor_rejected=True,
                       export_rows=baseline["tables"]["ledger_exports"][0],
                       access_rows=json.loads(anchor)["count"], legacy_export_preserved=True, external_anchor="MATCH",
                       recovery_point_utc=cutoff, backup_seconds=backup_seconds, restore_seconds=restore_seconds,

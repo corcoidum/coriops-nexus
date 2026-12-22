@@ -68,15 +68,15 @@ def database_rows(db):
 
 
 def app_rows(engine, clock=None):
-    service = ManualDashboardService(clock=clock or FixedClock(), store=PostgresStore(engine))
+    store = PostgresStore(engine)
+    service = ManualDashboardService(clock=clock or FixedClock(), store=store)
     lab = LabDashboardService(clock=clock or FixedClock(), store=PostgresLabStore(engine))
     rows = []
-    for ledger in ("tissue", "clo"):
-        view = service.snapshot(ledger=ledger)
-        for item in view["cases"]:
-            rows.append((item.kind, item.chart_no, str(item.exam_date), view["stages"][item.id],
-                         item.entrusted_on and str(item.entrusted_on), item.reported_on and str(item.reported_on),
-                         item.specimen_count if item.kind == "BIOPSY" else None, None))
+    # 대시보드 snapshot은 규칙을 갱신할 수 있다. 복구 조회는 저장소와 읽기 전용 단계 조회만 쓴다.
+    for item in store.entries():
+        rows.append((item.kind, item.chart_no, str(item.exam_date), service.stage_of(item.id),
+                     item.entrusted_on and str(item.entrusted_on), item.reported_on and str(item.reported_on),
+                     item.specimen_count if item.kind == "BIOPSY" else None, None))
     for case in lab.snapshot()["cases"]:
         item = case.record
         rows.append(("LAB", item.chart_no, str(item.received_date), case.stage,
@@ -84,7 +84,7 @@ def app_rows(engine, clock=None):
                      None, item.report_ref))
         if item.chart_no == "T-BACKUP0001" and (case.result_entered_by != "backup-check" or item.items[0].value != "52"):
             raise ValueError("LAB_RESULT_CHANGED")
-    if Counter(row.publication for row in view["exports"]) != Counter([None, "PUBLISHED"]):
+    if Counter(row.publication for row in store.exports()) != Counter([None, "PUBLISHED"]):
         raise ValueError("PUBLICATION_MISMATCH")
     return rows
 
@@ -131,6 +131,19 @@ def verify_protection(db):
         raise ValueError("APPEND_ONLY_FUNCTION_MISMATCH")
 
 
+def table_signatures(db, *, include_future=True):
+    # UUID·연결·버전·결과·규칙·감사 이력 전체를 비교하되 원문은 컨테이너 밖으로 보내지 않는다.
+    names = TABLES.split(", ")
+    if include_future:
+        names.append("future_table")
+    tables = {}
+    for table in names:
+        records = db.exec_driver_sql(
+            f'SELECT to_jsonb(t)::text COLLATE "C" FROM {table} t ORDER BY 1').scalars().all()
+        tables[table] = [len(records), sha256(json.dumps(records).encode()).hexdigest()]
+    return tables
+
+
 def snapshot(db):
     db.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
     db.exec_driver_sql("SET LOCAL TIME ZONE 'UTC'")
@@ -175,12 +188,7 @@ def snapshot(db):
     if (len(exports) != 2 or exports[0].actor_id is not None or exports[1].actor_id is None
             or exports[1].row_count != 2 or exports[1].prepared != subjects or exports[1].published != 1):
         raise ValueError("EXPORT_AUDIT_MISMATCH")
-    # UUID·연결·버전·결과·감사 이력 전체를 비교하되 원문은 컨테이너 밖으로 보내지 않는다.
-    tables = {}
-    for table in [*TABLES.split(", "), "future_table"]:
-        records = db.exec_driver_sql(
-            f'SELECT to_jsonb(t)::text COLLATE "C" FROM {table} t ORDER BY 1').scalars().all()
-        tables[table] = [len(records), sha256(json.dumps(records).encode()).hexdigest()]
+    tables = table_signatures(db)
     # 시험용 미래 표의 기본 거부 시험이 끝난 시점의 최종 권한도 원본과 같아야 한다.
     grants = db.exec_driver_sql("""
         SELECT table_name, grantee, privilege_type, is_grantable
