@@ -114,7 +114,8 @@ def test_retention_counts_closed_rows_past_the_policy_without_deleting():
     assert sum(service.snapshot(ledger=name)["total"] for name in ("tissue", "clo", "fobt")) == 14
 
 
-@pytest.mark.parametrize("name", ["OneDrive - 합성", "GOOGLE  Drive", "Dropbox", "CloudStorage", "iCloud", "MYBOX"])
+@pytest.mark.parametrize("name", ["OneDrive - 합성", "GOOGLE  Drive", "Dropbox", "CloudStorage", "iCloud", "MYBOX",
+                                  "My Drive", "내 드라이브", "Shared drives", "공유 드라이브"])
 def test_app_rejects_sync_directory(tmp_path, name):
     folder = tmp_path / name / "exports"
     folder.mkdir(parents=True)

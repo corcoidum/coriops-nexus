@@ -148,3 +148,32 @@ def test_checkpoint_rejects_repository_alias_and_sync_but_accepts_separate_media
     separate.mkdir()
     store(separate / "audit.json", CHECKPOINT, approval)
     assert json.loads((separate / "audit.json").read_text()) == json.loads(CHECKPOINT)
+
+
+@pytest.mark.parametrize("name", ["My Drive", "내 드라이브", "Shared drives", "공유 드라이브"])
+def test_drive_names_block_approval_export_and_checkpoint_before_use(tmp_path, monkeypatch, name):
+    synced = tmp_path / name / "nested"
+    synced.mkdir(parents=True)
+    exports = tmp_path / "exports"
+    exports.mkdir()
+    media = tmp_path / "media"
+    media.mkdir()
+    trusted = tmp_path / "approved.txt"
+    trusted.write_text(str(exports), encoding="utf-8")
+    unsafe = synced / "approved.txt"
+    unsafe.write_text(str(exports), encoding="utf-8")
+    bad_export = tmp_path / "other.txt"
+    bad_export.write_text(str(synced), encoding="utf-8")
+    before = set(tmp_path.rglob("*"))
+    for folder, approval in [(exports, unsafe), (synced, bad_export)]:
+        _reject_before_mount(monkeypatch, folder, approval)
+        with pytest.raises(ValueError, match="SYNC_DIRECTORY"):
+            store(media / "blocked.json", CHECKPOINT, approval)
+    with pytest.raises(ValueError, match="SYNC_DIRECTORY"):
+        store(synced / "checkpoint.json", CHECKPOINT, trusted)
+    assert set(tmp_path.rglob("*")) == before
+
+    config = ledger_start.export_override(str(exports), trusted)
+    assert config["services"]["ledger"]["volumes"][0]["source"] == str(exports)
+    store(media / "checkpoint.json", CHECKPOINT, trusted)
+    assert json.loads((media / "checkpoint.json").read_text()) == json.loads(CHECKPOINT)
