@@ -774,6 +774,7 @@ class ManualDashboardService:
         # 같은 장부의 월별 시트를 합쳐 DB 한 건을 한 번만 센다.
         matched: set[UUID] = set()
         pending: set[UUID] = set()
+        pairs: list[tuple[RowDraft, LedgerEntry, dict]] = []
         duplicates = self._duplicate_fields(parsed) if reconcile else {}
         review_rows = {(i.sheet, i.row) for i in issues if i.row}
         name_conflicts = {(i.sheet, i.row) for i in issues if i.code == "NAME_MISMATCH"}
@@ -820,10 +821,6 @@ class ManualDashboardService:
                         counts["invalid"] += 1
                         continue
                     match = next((e for e in candidates if reconcile or e.id not in matched), None)
-                if reconcile and match is not None and match.id in matched:
-                    issues.append(Issue(sheet.sheet, draft.row, "AMBIGUOUS"))
-                    counts["invalid"] += 1
-                    continue
                 if review:
                     if match is not None:
                         pending.add(match.id)
@@ -832,14 +829,9 @@ class ManualDashboardService:
                     counts["new"] += 1
                     new_rows.append(draft)
                     continue
-                matched.add(match.id)
-                fields = self._diff(draft, match, reconcile=reconcile)
-                if fields:
-                    counts["different"] += 1
-                    differences.append({"sheet": sheet.sheet, "row": draft.row, "entry": match,
-                                        "path": self._config.ledger_path(match.kind), "fields": fields})
-                else:
-                    counts["same"] += 1
+                if not reconcile:
+                    matched.add(match.id)  # 가져오기 미리보기는 기존처럼 시트 안에서 즉시 배정한다.
+                pairs.append((draft, match, counts))
             if reconcile:
                 review_count = sum((sheet.sheet, d.row) in result_reviews for d in sheet.rows)
             else:
@@ -847,8 +839,22 @@ class ManualDashboardService:
             sheets.append({"kind": sheet.kind, "sheet": sheet.sheet, "counts": counts, "skipped": sheet.skipped,
                            "ignored_headers": sheet.ignored_headers, "unknown_headers": sheet.unknown_headers,
                            "review": review_count})
+        # 대조는 모든 시트의 보류 건을 먼저 정한다. 번호 없는 행도 보류된 DB 건을 쓸 수 없다.
+        for draft, match, counts in pairs:
+            if reconcile:
+                if match.id in pending or match.id in matched:
+                    issues.append(Issue(draft.sheet, draft.row, "AMBIGUOUS"))
+                    counts["invalid"] += 1
+                    continue
+                matched.add(match.id)
+            fields = self._diff(draft, match, reconcile=reconcile)
+            if fields:
+                counts["different"] += 1
+                differences.append({"sheet": draft.sheet, "row": draft.row, "entry": match,
+                                    "path": self._config.ledger_path(match.kind), "fields": fields})
+            else:
+                counts["same"] += 1
         if reconcile:
-            pending -= matched
             missing = [{"entry": e, "path": self._config.ledger_path(e.kind)}
                        for e in existing if e.id not in matched and e.id not in pending]
         sheet_order = {s.sheet: index for index, s in enumerate(parsed.sheets)}

@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from io import BytesIO
+from itertools import permutations
 from pathlib import Path
 from threading import Event
 
@@ -1187,6 +1188,45 @@ def test_reconcile_inclusive_range_across_months_and_audit(parts, ledger):
         assert "합성대조" not in held.text and "/ledger/import/commit" not in held.text
         assert logs(service.engine)[-1].target_type == "excel_reconcile"
     assert service._store.entries() == before
+
+
+def test_reconcile_duplicate_ref_holds_db_before_numberless_row_in_any_order(parts):
+    app, auth, _, service = parts
+    day = date(2026, 10, 31)
+    original = biopsy_row(day, "T870001", "T-8700", "합성보류", kind="colon", reported=day, count=2)
+    corrected = original.copy()
+    corrected[10] = 4
+    blank = original.copy()
+    blank[1] = ""
+    assert service.commit_import(service.preview_import(period_book("tissue", [original]), "tissue")) == 1
+    before = service._store.entries()
+    for rows in permutations((original, corrected, blank)):
+        for sheets in ([rows], [rows[:1], rows[1:]], [[r] for r in rows]):
+            result = service.reconcile(period_book("tissue", *sheets), "tissue", day, day)
+            assert result["incomplete"] and result["pending_total"] == 1
+            assert result["same_total"] == result["difference_total"] == result["excel_total"] == 0
+            assert result["missing_total"] == result["new_total"] == 0
+            expected = []
+            for number, group in enumerate(sheets, 1):
+                counts = result["sheets"][number - 1]["counts"]
+                assert counts["duplicates"] == len(group) - group.count(blank)
+                assert counts["invalid"] == group.count(blank)
+                for position, row in enumerate(group, 2):
+                    code, field = ("AMBIGUOUS", "") if row is blank else ("DUPLICATE_REVIEW", "검체수량")
+                    expected.append((f"시트 {number}", position, code, field))
+            assert [(i.sheet, i.row, i.code, i.column) for i in result["issues"]] == expected
+
+    make_staff(auth, "holdoffice", ["ADMIN"])
+    with client_for(app) as client:
+        login(client, "holdoffice")
+        data = {"ledger": "tissue", "start": day.isoformat(), "end": day.isoformat(), "csrf_token": csrf(client)}
+        files = {"ledger_file": ("합성.xlsx", period_book("tissue", [blank], [original, corrected]))}
+        page = client.post("/ledger/reconcile", data=data, files=files)
+        assert page.status_code == 200 and "대조 미완료" in page.text and "DB 대조 보류 1건" in page.text
+        assert "동일 0건 · 차이 0건" in page.text and "시트 1 2행" in page.text and "보류된 건" in page.text
+        for marker in ("합성보류", "T870001", "T-8700", "합성1", "합성2", "/ledger/import/commit", 'name="token"'):
+            assert marker not in page.text
+    assert service._store.entries() == before and service._preview is None
 
 
 def test_blood_recovery_previous_month_duplicate_and_recheck(parts, clock):

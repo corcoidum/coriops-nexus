@@ -382,6 +382,37 @@ def test_duplicate_db_candidates_are_not_arbitrarily_paired(service):
     assert result["issues"][0].code == "AMBIGUOUS" and result["missing_total"] == 2
 
 
+def test_duplicate_hold_preserves_unrelated_numberless_exam_and_checks_identity(service):
+    numbered = biopsy_row(DAY, "T870002", "T-8702", "합성확인", kind="colon", reported=DAY)
+    other = biopsy_row(DAY, "", "T-8702", "합성확인", kind="stomach", reported=DAY)
+    service.commit_import(service.preview_import(period_book("tissue", [numbered, other]), "tissue"))
+    single = service.reconcile(period_book("tissue", [other]), "tissue", DAY, DAY)
+    assert not single["incomplete"] and single["same_total"] == single["missing_total"] == 1
+    assert single["missing"][0]["entry"].report_ref == "T870002"
+    mixed = service.reconcile(period_book("tissue", [other, numbered, numbered]), "tissue", DAY, DAY)
+    assert mixed["incomplete"] and mixed["pending_total"] == mixed["same_total"] == 1
+    assert mixed["missing_total"] == mixed["difference_total"] == mixed["new_total"] == 0
+
+    # 접수번호가 같아도 다른 차트의 중복 행으로 DB 건을 보류하지 않는다.
+    conflict = biopsy_row(DAY, "T870002", "T-8703", "합성다른검사", kind="colon", reported=DAY)
+    blank = numbered.copy()
+    blank[1] = ""
+    result = service.reconcile(period_book("tissue", [conflict, conflict, blank, other]), "tissue", DAY, DAY)
+    assert result["incomplete"] and result["pending_total"] == 0
+    assert sum(i.code == "IDENTITY_MISMATCH" for i in result["issues"]) == 2
+    assert result["same_total"] == result["difference_total"] == 1
+    assert result["differences"][0]["fields"] == ["접수번호"]
+
+
+def test_duplicate_ref_cannot_reserve_one_of_multiple_numberless_candidates(service):
+    for _ in range(2):
+        service.register("BIOPSY", "T-8704", "합성복수", DAY, procedure_type="colon", specimen_count="2")
+    row = biopsy_row(DAY, "T870004", "T-8704", "합성복수", kind="colon", reported=DAY)
+    result = service.reconcile(period_book("tissue", [row, row]), "tissue", DAY, DAY)
+    assert result["incomplete"] and result["pending_total"] == result["excel_total"] == 0
+    assert result["missing_total"] == 2 and sum(i.code == "AMBIGUOUS" for i in result["issues"]) == 2
+
+
 def test_tissue_recovery_does_not_backdate_handoff_or_correct_results(service):
     entry_id = service.register("BIOPSY", "T-8300", "합성장애", DAY, procedure_type="stomach", specimen_count="2")
     with pytest.raises(DashboardError):

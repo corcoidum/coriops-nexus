@@ -55,7 +55,7 @@ ISSUE_LABELS = {
     "DUPLICATE_HEADER": "같은 항목의 열이 여러 개임",
     "OTHER_LEDGER": "선택한 장부와 열 구성이 다름",
     "INCOMPLETE_HEADER": "대조할 열 없음",
-    "AMBIGUOUS": "DB 후보 중복 또는 이미 대조된 건",
+    "AMBIGUOUS": "DB 후보가 여러 개이거나 이미 대조·보류된 건 · 원본 확인 필요",
     "DUPLICATE_IN_FILE": "파일 안 중복 행(첫 행만 사용)",
 }
 
