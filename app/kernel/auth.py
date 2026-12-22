@@ -22,6 +22,7 @@ from sqlalchemy import delete, insert, select, update
 from sqlalchemy.engine import Engine
 import yaml
 
+from app.kernel.database import transaction
 from app.kernel.clock import Clock, SystemClock
 from app.kernel.security_db import ROLES, auth_sessions, permission_history, staff, staff_roles
 
@@ -178,7 +179,7 @@ class AuthService:
         reason = self._reason(reason)
         now = self._clock.now()
         staff_id = uuid4()
-        with self._engine.begin() as connection:
+        with transaction(self._engine) as connection:
             if connection.execute(select(staff.c.id).where(staff.c.username == username)).first():
                 raise AuthError("이미 있는 아이디입니다.", "DUPLICATE_USERNAME", 409)
             connection.execute(insert(staff).values(

@@ -112,7 +112,8 @@ def main() -> None:
         # Linux bind mount에 쓰는 계정을 호스트 실행자와 맞춘다. 출력 폴더 권한은 넓히지 않는다.
         uid, gid = getattr(os, "getuid", lambda: 0)(), getattr(os, "getgid", lambda: 0)()
         override.write_text(f'services:\n  ledger:\n    user: "{uid}:{gid}"\n', encoding="utf-8")
-        env = dict(os.environ, CORIOPS_DB_PASSWORD=secrets.token_hex(24), CORIOPS_EXPORT_HOST_DIR=str(exports))
+        env = dict(os.environ, CORIOPS_APP_PASSWORD=secrets.token_hex(24), CORIOPS_BACKUP_PASSWORD=secrets.token_hex(24),
+               CORIOPS_DB_PASSWORD=secrets.token_hex(24), CORIOPS_EXPORT_HOST_DIR=str(exports))
         empty_env = directory / "smoke.env"
         empty_env.touch()
         compose = ["docker", "compose", "--env-file", str(empty_env), "-p", project,

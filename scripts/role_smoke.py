@@ -1,0 +1,86 @@
+"""백업 시험 전용 tmpfs DB에서 기존 0005 이관과 실제 로그인 권한을 검증한다."""
+
+import os
+
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import create_engine, text
+from sqlalchemy.exc import DBAPIError
+
+from app.kernel.access_log import AccessLogger
+from app.kernel.database import transaction
+from scripts import backup_seed, prepare_db
+
+
+def denied(engine, statement: str) -> None:
+    with engine.connect() as db:
+        try:
+            db.exec_driver_sql(statement)
+        except DBAPIError as error:
+            if error.orig.sqlstate == "42501":
+                return
+            raise
+    raise RuntimeError("ROLE_UNEXPECTEDLY_ALLOWED: " + statement)
+
+
+def main() -> None:
+    if (os.environ.get("CORIOPS_BACKUP_REHEARSAL"), os.environ.get("PGHOST"),
+            os.environ.get("PGDATABASE")) != ("1", "source", "coriops_backup_demo"):
+        raise SystemExit("SYNTHETIC_DB_REQUIRED")
+    admin = create_engine("postgresql+psycopg://")
+    with admin.connect() as db:
+        if db.scalar(text("SELECT to_regclass('public.alembic_version')")) is not None:
+            raise SystemExit("EMPTY_DB_REQUIRED")
+    command.upgrade(Config("alembic.ini"), "0005_lab_cases")
+    backup_seed.main()
+    before = AccessLogger(admin).verify()
+    prepare_db.main()
+    prepare_db.main()
+    with admin.begin() as db:
+        db.exec_driver_sql("SET LOCAL ROLE nexus_migrator")
+        db.exec_driver_sql("CREATE TABLE future_table (id int)")
+        db.exec_driver_sql("CREATE FUNCTION future_function() RETURNS int LANGUAGE sql AS 'SELECT 1'")
+    app = create_engine("postgresql+psycopg://", connect_args={
+        "user": "nexus_app", "password": os.environ["CORIOPS_APP_PASSWORD"]})
+    backup = create_engine("postgresql+psycopg://", connect_args={
+        "user": "nexus_backup", "password": os.environ["CORIOPS_BACKUP_PASSWORD"]})
+    for engine in (app, backup):
+        if AccessLogger(engine).verify() != before or not before["ok"] or before["count"] != 1:
+            raise RuntimeError("AUDIT_NOT_PRESERVED")
+        for statement in ("SET ROLE nexus_migrator", "SET ROLE backup_demo", "CREATE SCHEMA forbidden",
+                          "CREATE TABLE forbidden (id int)", "CREATE TEMP TABLE forbidden (id int)",
+                          "SELECT * FROM future_table", "SELECT future_function()",
+                          "ALTER TABLE access_logs DISABLE TRIGGER ALL", "UPDATE alembic_version SET version_num=''"):
+            denied(engine, statement)
+        for table in prepare_db.APPEND.split(", "):
+            for statement in (f"UPDATE {table} SET id=id WHERE false", f"DELETE FROM {table} WHERE false",
+                              f"TRUNCATE {table}"):
+                denied(engine, statement)
+    denied(backup, "UPDATE lab_cases SET id=id")
+    denied(backup, "INSERT INTO access_logs DEFAULT VALUES")
+    denied(app, "SET ROLE nexus_backup")
+    with admin.begin() as db:
+        db.exec_driver_sql("REVOKE INSERT ON access_logs FROM nexus_app")
+    try:
+        with transaction(app) as db:
+            db.exec_driver_sql("UPDATE lab_cases SET version=version+1")
+            AccessLogger(app).record(actor_id=None, actor_label="합성", client_ip="local",
+                                     action="UPDATE", target_type="rollback")
+    except DBAPIError as error:
+        if error.orig.sqlstate != "42501":
+            raise
+    else:
+        raise RuntimeError("MISSING_AUDIT_FAILURE")
+    with admin.begin() as db:
+        db.exec_driver_sql("GRANT INSERT ON access_logs TO nexus_app")
+        # 기본 권한 거부를 확인한 후에만 이 합성 표도 덤프 대상에 포함한다.
+        db.exec_driver_sql("GRANT SELECT ON future_table TO nexus_backup")
+        if db.scalar(text("SELECT version FROM lab_cases")) != 2:
+            raise RuntimeError("BUSINESS_ROLLBACK_FAILED")
+    AccessLogger(app).record(actor_id=None, actor_label="합성", client_ip="local",
+                             action="VIEW", target_type="role_check")
+    print("ROLE_CHECKS_OK")
+
+
+if __name__ == "__main__":
+    main()

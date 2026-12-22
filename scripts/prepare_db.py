@@ -1,0 +1,110 @@
+"""전용 클러스터에서만 실행하는 일회성 관리 작업. 앱에는 관리자 암호를 주지 않는다."""
+
+import os
+from pathlib import Path
+
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Connection
+
+
+ROOT = Path(__file__).resolve().parents[1]
+APPEND = "access_logs, access_log_reviews, permission_history, ledger_exports"
+INSERT = "patients, ledger_import_batches, ledger_handoffs, rule_runs"
+EDIT = "staff, auth_sessions, exams, rules, tasks, lab_cases"
+CHILDREN = "specimens, exam_results, doctor_reviews, followups"
+TABLES = f"alembic_version, staff_roles, {APPEND}, {INSERT}, {EDIT}, {CHILDREN}"
+
+
+def roles(db: Connection) -> None:
+    passwords = {"nexus_app": os.environ["CORIOPS_APP_PASSWORD"],
+                 "nexus_backup": os.environ["CORIOPS_BACKUP_PASSWORD"]}
+    if len({*passwords.values(), os.environ["PGPASSWORD"]}) != 3 or not all(passwords.values()):
+        raise ValueError("DB_PASSWORDS_MUST_DIFFER")
+    existing = dict(db.execute(text("""
+        SELECT rolname, rolcanlogin FROM pg_roles
+        WHERE rolname IN ('nexus_app','nexus_backup','nexus_migrator')
+        AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)
+        AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member=pg_roles.oid OR roleid=pg_roles.oid)
+    """)).all())
+    if existing:
+        if (existing != {"nexus_migrator": False, "nexus_app": True, "nexus_backup": True}
+                or db.scalar(text("SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname='public'"))
+                != "nexus_migrator"):
+            raise ValueError("UNEXPECTED_EXISTING_ROLES")
+        # 재실행 때 기존 계정의 암호를 바꾸지 않는다. 실제 로그인으로 설정 일치를 확인한다.
+        for name, password in passwords.items():
+            engine = create_engine("postgresql+psycopg://", connect_args={"user": name, "password": password})
+            try:
+                with engine.connect() as probe:
+                    if probe.scalar(text("SELECT session_user")) != name:
+                        raise ValueError("INVALID_LOGIN")
+            finally:
+                engine.dispose()
+        return
+    db.exec_driver_sql("CREATE ROLE nexus_migrator NOLOGIN")
+    for name, password in passwords.items():
+        # libpq에서 SCRAM 검증값을 만든다. SQL 문에 평문 암호를 싣지 않는다.
+        verifier = db.connection.driver_connection.pgconn.encrypt_password(
+            password.encode(), name.encode(), b"scram-sha-256").decode()
+        db.exec_driver_sql(f"CREATE ROLE {name} LOGIN PASSWORD '{verifier}'")
+
+
+def prepare(db: Connection) -> None:
+    database = db.scalar(text("SELECT current_database()"))
+    others = db.scalar(text("""SELECT count(*) FROM pg_database
+        WHERE datname NOT IN (current_database(), 'postgres', 'template0', 'template1')"""))
+    if others or database not in {"coriops", "rehearsal", "coriops_backup_demo"}:
+        raise ValueError("DEDICATED_DATABASE_REQUIRED")
+    db.exec_driver_sql("SELECT pg_advisory_xact_lock(7340012)")
+    db.exec_driver_sql("SET LOCAL search_path = public")
+    actual = set(db.execute(text("SELECT tablename FROM pg_tables WHERE schemaname='public'")).scalars())
+    if actual and (actual != set(TABLES.split(", ")) or
+                   db.scalar(text("SELECT version_num FROM alembic_version")) not in {"0005_lab_cases"}):
+        raise ValueError("UNSUPPORTED_LEDGER_SCHEMA")
+    roles(db)
+    db.exec_driver_sql(f"REVOKE ALL ON DATABASE {database} FROM PUBLIC, nexus_app, nexus_backup")
+    db.exec_driver_sql(f"GRANT CONNECT ON DATABASE {database} TO nexus_app, nexus_backup")
+    # 전용 클러스터의 기본 DB로 우회해 임시 객체를 만들지 못하게 한다.
+    for other in ("postgres", "template1"):
+        db.exec_driver_sql(f"REVOKE CONNECT ON DATABASE {other} FROM PUBLIC")
+    db.exec_driver_sql("ALTER SCHEMA public OWNER TO nexus_migrator")
+    db.exec_driver_sql("REVOKE ALL ON SCHEMA public FROM PUBLIC, nexus_app, nexus_backup")
+    db.exec_driver_sql("GRANT USAGE ON SCHEMA public TO nexus_app, nexus_backup")
+    # 0005의 기존 객체만 명시적으로 이관한다. 클러스터 전체 REASSIGN OWNED는 하지 않는다.
+    for table in sorted(actual):
+        db.exec_driver_sql(f"ALTER TABLE public.{table} OWNER TO nexus_migrator")
+    if actual:
+        db.exec_driver_sql("ALTER FUNCTION public.coriops_append_only() OWNER TO nexus_migrator")
+    db.exec_driver_sql("SET LOCAL ROLE nexus_migrator")
+    for kind in ("TABLES", "SEQUENCES", "FUNCTIONS"):
+        db.exec_driver_sql(f"ALTER DEFAULT PRIVILEGES REVOKE ALL ON {kind} FROM PUBLIC, nexus_app, nexus_backup")
+    config = Config(str(ROOT / "alembic.ini"))
+    config.set_main_option("script_location", str(ROOT / "migrations"))
+    config.attributes["connection"] = db
+    command.upgrade(config, "head")
+    for kind in ("TABLES", "SEQUENCES", "FUNCTIONS"):
+        db.exec_driver_sql(f"REVOKE ALL ON ALL {kind} IN SCHEMA public FROM PUBLIC, nexus_app, nexus_backup")
+    db.exec_driver_sql(f"GRANT SELECT ON {TABLES} TO nexus_backup, nexus_app")
+    db.exec_driver_sql("GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO nexus_backup")
+    db.exec_driver_sql(f"GRANT INSERT ON {APPEND}, {INSERT}, staff_roles TO nexus_app")
+    db.exec_driver_sql(f"GRANT INSERT, UPDATE ON {EDIT}, {CHILDREN} TO nexus_app")
+    db.exec_driver_sql(f"GRANT DELETE ON staff_roles, {CHILDREN} TO nexus_app")
+
+
+def main() -> None:
+    engine = create_engine("postgresql+psycopg://", hide_parameters=True)
+    try:
+        with engine.begin() as db:
+            prepare(db)
+    except Exception as error:
+        # 예외 원문에는 SQL·접속 정보가 있을 수 있다.
+        raise SystemExit(f"DB_PREPARATION_FAILED ({type(error).__name__})") from None
+    finally:
+        engine.dispose()
+    print("DB_PREPARED")
+
+
+if __name__ == "__main__":
+    main()

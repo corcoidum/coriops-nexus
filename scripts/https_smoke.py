@@ -92,7 +92,8 @@ def check_client(role: str) -> None:
 
 def main() -> None:
     project = f"nexus-https-{uuid4().hex[:12]}"
-    env = dict(os.environ, REHEARSAL_PASSWORD=secrets.token_hex(24))
+    env = dict(os.environ, CORIOPS_APP_PASSWORD=secrets.token_hex(24), CORIOPS_BACKUP_PASSWORD=secrets.token_hex(24),
+               REHEARSAL_PASSWORD=secrets.token_hex(24))
     with TemporaryDirectory(prefix=project) as temp:
         empty = Path(temp) / "empty.env"
         empty.touch()
@@ -113,7 +114,7 @@ def main() -> None:
             require(services["ledger"]["environment"].get("CORIOPS_NETWORK_MODE") == "https-rehearsal",
                     "리허설 모드 누락")
             topology = {"allowed": {"clients"}, "denied": {"clients"}, "caddy": {"clients", "backend"},
-                        "ledger": {"backend", "database"}, "db": {"database"}}
+                        "ledger": {"backend", "database"}, "db": {"database"}, "prepare": {"database"}}
             require({name: set(s["networks"]) for name, s in services.items()} == topology, "망 분리 오류")
             compose("build", "ledger")
             built = True

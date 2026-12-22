@@ -28,7 +28,7 @@ services:
     networks: [private]
   keys:
     build: {context: ., dockerfile: Dockerfile.backup}
-    image: coriops-backup:local
+    image: ${COMPOSE_PROJECT_NAME}-backup:local
     entrypoint: []
     command: [age-keygen, -o, /keys/identity.key]
     network_mode: none
@@ -38,14 +38,14 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
   archive:
-    image: coriops-backup:local
+    image: ${COMPOSE_PROJECT_NAME}-backup:local
     user: '${CORIOPS_BACKUP_TEST_UID:-0}:${CORIOPS_BACKUP_TEST_GID:-0}'
     environment:
       PGHOST: source
       PGPORT: '5432'
       PGDATABASE: coriops_backup_demo
-      PGUSER: backup_demo
-      PGPASSWORD: ${CORIOPS_BACKUP_TEST_PASSWORD:?시험 비밀번호 필요}
+      PGUSER: nexus_backup
+      PGPASSWORD: ${CORIOPS_BACKUP_PASSWORD:?백업 암호 필요}
       CORIOPS_BACKUP_RECIPIENT: ${CORIOPS_BACKUP_TEST_RECIPIENT:-}
       CORIOPS_ALLOW_SYNTHETIC_RESTORE: '1'
     command: [backup]
@@ -57,15 +57,35 @@ services:
     networks: [private]
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
+  prepare:
+    image: ${COMPOSE_PROJECT_NAME}-check:local
+    pull_policy: never
+    depends_on:
+      source:
+        condition: service_healthy
+    environment:
+      PGHOST: source
+      PGDATABASE: coriops_backup_demo
+      PGUSER: backup_demo
+      PGPASSWORD: ${CORIOPS_BACKUP_TEST_PASSWORD:?관리 암호 필요}
+      CORIOPS_APP_PASSWORD: ${CORIOPS_APP_PASSWORD:?앱 암호 필요}
+      CORIOPS_BACKUP_PASSWORD: ${CORIOPS_BACKUP_PASSWORD:?백업 암호 필요}
+      CORIOPS_BACKUP_REHEARSAL: '1'
+    command: [python, -m, scripts.prepare_db]
+    networks: [private]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
   check:
-    image: coriops-nexus-prototype:local
+    build: {context: ., dockerfile: Dockerfile.prototype}
+    image: ${COMPOSE_PROJECT_NAME}-check:local
     environment:
       CORIOPS_DATABASE_URL: postgresql+psycopg://
       PGHOST: source
       PGPORT: '5432'
       PGDATABASE: coriops_backup_demo
-      PGUSER: backup_demo
-      PGPASSWORD: ${CORIOPS_BACKUP_TEST_PASSWORD:?시험 비밀번호 필요}
+      PGUSER: nexus_app
+      PGPASSWORD: ${CORIOPS_APP_PASSWORD:?시험 비밀번호 필요}
       CORIOPS_BACKUP_REHEARSAL: '1'
     command: [python, -m, scripts.backup_seed]
     volumes: ['./scripts:/workspace/scripts:ro']

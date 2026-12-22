@@ -54,7 +54,7 @@ jobs:
       - name: Compose 구성 검사 (시연은 .env 없이, 장부는 필수값과 함께)
         run: |
           docker compose -f docker-compose.prototype.yml config --quiet
-          CORIOPS_DB_PASSWORD=ci-only-synthetic CORIOPS_EXPORT_HOST_DIR=/tmp/coriops-exports \
+          CORIOPS_DB_PASSWORD=ci-only-synthetic CORIOPS_APP_PASSWORD=ci-app CORIOPS_BACKUP_PASSWORD=ci-reader CORIOPS_EXPORT_HOST_DIR=/tmp/coriops-exports \
             docker compose -f docker-compose.ledger.yml config --quiet
       - name: 시험 (pytest)
         run: python -m pytest -q
@@ -63,9 +63,7 @@ jobs:
       - name: 격리 HTTPS 장부 허용·거부 PC 리허설
         run: python scripts/https_smoke.py
       - name: 합성 DB 암호화 백업·복원 리허설
-        run: |
-          docker build -f Dockerfile.prototype -t coriops-nexus-prototype:local .
-          python scripts/verify_backup.py
+        run: python scripts/verify_backup.py
 
   # 원내 서버는 Windows다. DB 없이 도는 PDF 추출 시험만 Windows에서 돌린다(PostgreSQL 서비스 컨테이너 미지원).
   pdf-windows:

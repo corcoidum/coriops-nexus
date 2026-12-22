@@ -160,5 +160,9 @@ def test_ledger_profile_keeps_db_internal_and_mounts_only_the_export_folder():
     assert "ports" not in database
     assert database["networks"] == ["ledger-internal"]
     assert compose["networks"]["ledger-internal"]["internal"] is True
+    assert ledger["environment"]["PGUSER"] == "nexus_app"
+    assert ledger["depends_on"]["prepare"]["condition"] == "service_completed_successfully"
+    assert compose["services"]["prepare"]["networks"] == ["ledger-internal"]
+    assert not any(key in str(ledger) for key in ("CORIOPS_DB_PASSWORD", "CORIOPS_BACKUP_PASSWORD"))
     # 비밀번호는 .env에서만 받고 compose 파일에 값을 쓰지 않는다.
-    assert ledger["environment"]["PGPASSWORD"].startswith("${CORIOPS_DB_PASSWORD:?")
+    assert ledger["environment"]["PGPASSWORD"].startswith("${CORIOPS_APP_PASSWORD:?")
