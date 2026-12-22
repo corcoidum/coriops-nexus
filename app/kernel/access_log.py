@@ -14,12 +14,13 @@ import json
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, insert, select, text
+from sqlalchemy import Text, cast, func, insert, select, text
 from sqlalchemy.engine import Engine
 import yaml
 
 from app.kernel.clock import Clock, SystemClock
 from app.kernel.database import connection as database_connection, transaction as database_transaction
+from app.kernel.patients import patients
 from app.kernel.security_db import access_log_reviews, access_logs
 
 
@@ -78,6 +79,13 @@ class ReviewPolicy:
         return cls(int(raw["bulk_distinct_patients_threshold"]), int(raw["bulk_window_minutes"]))
 
 
+def _is_patient_uuid(value: str) -> bool:
+    try:
+        return str(UUID(value)) == value
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
 class AccessLogger:
     def __init__(self, engine: Engine, clock: Clock | None = None, policy: ReviewPolicy | None = None):
         self._engine = engine
@@ -88,6 +96,8 @@ class AccessLogger:
                subjects: list[str] | None = None, detail_count: int | None = None, outcome: str = "OK") -> None:
         """정보주체마다 한 행. 기록에 실패하면 예외가 올라가 화면도 응답하지 않는다."""
         now = self._clock.now()
+        if action == "EXPORT" and (not subjects or any(not _is_patient_uuid(s) for s in subjects)):
+            raise ValueError("EXPORT_PATIENT_UUID_REQUIRED")
         refs = list(dict.fromkeys(s for s in (subjects or []) if s)) or [None]
         with database_transaction(self._engine) as connection:
             # 순번·직전 해시 읽기·추가를 직렬화한다.
@@ -127,7 +137,9 @@ class AccessLogger:
         if actor:
             conditions.append(access_logs.c.actor_label == actor)
         if subject:
-            conditions.append(access_logs.c.subject_ref == subject)
+            # 예전 기록은 그대로 두고, 차트번호 검색 시 새 출력 기록의 환자 UUID도 대조한다.
+            patient_ref = select(cast(patients.c.id, Text)).where(patients.c.chart_no == subject)
+            conditions.append((access_logs.c.subject_ref == subject) | access_logs.c.subject_ref.in_(patient_ref))
         if action:
             conditions.append(access_logs.c.action == action)
         with database_connection(self._engine) as connection:

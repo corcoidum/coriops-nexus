@@ -1,6 +1,6 @@
 # Ontology 데이터 사전
 
-> 원천: `ontology/coriops.yaml` · SHA-256 `e502a1b235c75404f8ad39a7510a0f7beec700337dcc8d6a21572c4f714f7e39`
+> 원천: `ontology/coriops.yaml` · SHA-256 `5b08a2e359fae0cd4f0ebaf29fc0494f68b6a2ef9b1a6335ba97836953caffba`
 > `python scripts/gen_docs.py`가 만든 문서다. 직접 고치지 말고 YAML을 고친 뒤 다시 만든다.
 
 실제 운영 흐름(A04~A13)에 맞춘 정식 모델이다. `implemented`는 실제 테이블이 있고 시험(`tests/prototype/test_ontology.py`)이 열·타입·NULL·FK·UNIQUE 일치를 검사한다. `planned`는 표시된 단계에서 구현한다.
@@ -129,7 +129,7 @@
 | prev_hash | string | 금지 | — |
 | hash | string | 금지 | — |
 
-제약: subject_ref는 대상 1건(차트번호) / 이름·결과·비밀번호 저장 금지 / 최소 2년 보유
+제약: subject_ref는 대상 1명(신규 엑셀 출력은 환자 UUID·기존 차트번호 유지) / 이름·결과·비밀번호 저장 금지 / 최소 2년 보유
 
 ### AccessLogReview
 

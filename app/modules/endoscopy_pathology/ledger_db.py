@@ -263,7 +263,7 @@ def _save_children(connection, entry: LedgerEntry, parts) -> None:
 def _entries_query():
     e, s, r, d, f = exams.c, specimens.c, exam_results.c, doctor_reviews.c, followups.c
     return (
-        select(e.id, e.version, e.kind, e.source, patients.c.chart_no, patients.c.name.label("patient_name"), e.sex,
+        select(e.id, e.version, e.kind, e.source, e.patient_id, patients.c.chart_no, patients.c.name.label("patient_name"), e.sex,
                e.age, e.exam_date, e.procedure_type, s.specimen_count, s.site, e.report_ref, s.registered_by,
                s.handed_by, s.received_by, s.handoff_id, s.entrusted_on, r.reported_on, r.findings, r.sydney,
                r.result_code, r.review_codes, d.decided_at, d.decided_by, f.due_on.label("followup_due"),

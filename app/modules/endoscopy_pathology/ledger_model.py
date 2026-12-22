@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -70,6 +70,8 @@ class LedgerEntry:
     followup_done_on: date | None = None
     followup_done_by: str | None = None
     import_batch_id: UUID | None = None
+    # DB 조회 시 출력 대상 식별에만 쓴다. 장부 입력값·변경 비교에는 포함하지 않는다.
+    patient_id: UUID | None = field(default=None, compare=False, repr=False)
 
     def needs_handoff(self, handoff_kinds: frozenset[str]) -> bool:
         return self.kind in handoff_kinds and self.entrusted_on is None

@@ -114,7 +114,7 @@ classes:
       outcome: {type: string}
       prev_hash: {type: string}
       hash: {type: string}
-    constraints: [subject_ref는 대상 1건(차트번호), 이름·결과·비밀번호 저장 금지, 최소 2년 보유]
+    constraints: [subject_ref는 대상 1명(신규 엑셀 출력은 환자 UUID·기존 차트번호 유지), 이름·결과·비밀번호 저장 금지, 최소 2년 보유]
   AccessLogReview:
     status: implemented
     table: access_log_reviews

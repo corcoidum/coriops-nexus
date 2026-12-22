@@ -239,9 +239,8 @@ def export(request: Request, service: Service, ledger: Annotated[str, Form()] = 
            back: Annotated[str, Form()] = ""):
     actor = require(request, "excel.export")
     with service.transaction():
-        record = service.export(ledger, actor_id=actor.staff_id)
-        # 출력은 한 행: 건수와 함께 남기고, 파일명·시각은 출력 기록(ledger_exports)에 있다.
-        audit(request, "EXPORT", "excel_export", count=record.row_count)
+        record, subjects = service.export_with_subjects(ledger, actor_id=actor.staff_id)
+        audit(request, "EXPORT", "excel_export", subjects=subjects, count=record.row_count)
         if back == "ledger":
             return redirect(service.ledger_path(ledger), notice="exported")
         return redirect("/ledger/excel", notice="exported")

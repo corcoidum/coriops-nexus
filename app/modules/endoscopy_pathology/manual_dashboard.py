@@ -863,8 +863,21 @@ class ManualDashboardService:
         return {"import": {n: m["label"] for n, m in ledgers.items() if len(self._config.ledger_kinds(n)) == 1},
                 "export": {n: m["label"] for n, m in ledgers.items() if self._export_prefix(n)}}
 
+    def _export_subject(self, entry: LedgerEntry) -> str:
+        if not self.persistent:
+            return entry.chart_no  # 감사 DB를 사용하지 않는 메모리 시연
+        if entry.patient_id is None:
+            raise DashboardError("출력 대상자를 확인할 수 없습니다.", 409)
+        return str(entry.patient_id)
+
     def export(self, ledger: str = "tissue", *, actor_id: UUID | None = None) -> ExportRecord:
-        """장부 하나의 사본을 지정 폴더에 새 파일로 저장한다(조직검체, CLO 대장 A27)."""
+        """기존 서비스 호출에서는 출력 기록만 반환한다."""
+        record, _ = self.export_with_subjects(ledger, actor_id=actor_id)
+        return record
+
+    def export_with_subjects(self, ledger: str = "tissue", *,
+                             actor_id: UUID | None = None) -> tuple[ExportRecord, list[str]]:
+        """실제 사본에 쓰는 행에서 감사 대상도 얻는다. 쓰기 후 장부를 다시 조회하지 않는다."""
         with self.transaction():
             kinds = self._ledger_kinds(ledger)
             prefix = self._export_prefix(ledger)
@@ -876,6 +889,7 @@ class ManualDashboardService:
             stored = [e for e in self._store.entries() if e.kind in kinds]
             if not stored:
                 raise DashboardError("출력할 장부가 없습니다.", 422)
+            subjects = [self._export_subject(e) for e in stored]
             workbook = build_workbook([(e, self._stage(e)) for e in stored], self._config, self._codebook, kinds)
             now = self._clock.now()
             name = f"{prefix}_{now.astimezone(KST):%Y%m%d_%H%M%S}.xlsx"
@@ -885,12 +899,12 @@ class ManualDashboardService:
                 raise DashboardError("같은 이름의 파일이 있습니다. 잠시 뒤 다시 출력해 주세요.", 409) from None
             record = ExportRecord(uuid4(), now, name, len(stored), actor_id)
             self._write(export=record)
-            return record
+            return record, subjects
 
     def export_followups(self, kind: str = "ALL", query: str = "", due: str = "", due_from: date | None = None,
                          due_to: date | None = None, ledger: str = "tissue", *,
                          actor_id: UUID | None = None) -> tuple[ExportRecord, list[str]]:
-        """화면의 재검 대상 조건 그대로 대상자 목록만 지정 폴더에 저장한다. (기록, 차트번호들)"""
+        """화면의 재검 대상 조건 그대로 대상자 목록만 지정 폴더에 저장한다. (기록, 감사 대상들)"""
         with self.transaction():
             kinds = self._ledger_kinds(ledger)
             if kind != "ALL" and kind not in kinds:
@@ -921,7 +935,7 @@ class ManualDashboardService:
                 raise DashboardError("같은 이름의 파일이 있습니다. 잠시 뒤 다시 출력해 주세요.", 409) from None
             record = ExportRecord(uuid4(), now, name, len(rows), actor_id)
             self._write(export=record)
-            return record, [e.chart_no for e in rows]
+            return record, [self._export_subject(e) for e in rows]
 
     # ---------- 종이 대장 대조 (A15)
 
@@ -949,6 +963,7 @@ class ManualDashboardService:
                 if e.kind not in ("BIOPSY", "CLO"):
                     continue
                 row = grouped.setdefault((e.exam_date, e.chart_no, e.procedure_type or "stomach"), {
+                    "subject_ref": self._export_subject(e),
                     "exam_date": e.exam_date, "chart_no": e.chart_no, "name": e.patient_name,
                     "display_name": e.display_name, "procedure": e.procedure_type or "stomach",
                     "biopsy": None, "rut": None})
@@ -962,7 +977,8 @@ class ManualDashboardService:
                 row["rut_result"] = (r.result_code or "판정 전") if r else ""
                 rows.append(row)
         elif form == "fobt":
-            rows = [{"exam_date": e.exam_date, "chart_no": e.chart_no, "name": e.patient_name,
+            rows = [{"subject_ref": self._export_subject(e),
+                     "exam_date": e.exam_date, "chart_no": e.chart_no, "name": e.patient_name,
                      "display_name": e.display_name, "sex": e.sex, "age": e.age, "reported_on": e.reported_on,
                      "result": e.result_code or ""}
                     for e in entries if self._config.kinds[e.kind]["ledger"] == "fobt"]
@@ -977,6 +993,7 @@ class ManualDashboardService:
                     continue
                 sydney = self._codebook.format_sydney(dict(e.sydney)) if e.sydney else ""
                 rows.append({
+                    "subject_ref": self._export_subject(e),
                     "exam_date": e.exam_date, "report_ref": e.report_ref, "chart_no": e.chart_no,
                     "name": e.patient_name, "display_name": e.display_name,
                     "sex_age": format_sex_age(e.sex, e.age), "site": e.site, "registered_by": e.registered_by,
@@ -988,7 +1005,7 @@ class ManualDashboardService:
 
     def export_paper(self, form: str, start: date | None = None, end: date | None = None, *,
                      actor_id: UUID | None = None) -> tuple[ExportRecord, list[str]]:
-        """종이 대장과 같은 양식으로 지정 폴더에 저장한다. (기록, 차트번호들)"""
+        """종이 대장과 같은 양식으로 지정 폴더에 저장한다. (기록, 감사 대상들)"""
         with self.transaction():
             if self.persistent and actor_id is None:
                 raise DashboardError("출력자를 확인할 수 없습니다.", 403)
@@ -1007,7 +1024,7 @@ class ManualDashboardService:
                 raise DashboardError("같은 이름의 파일이 있습니다. 잠시 뒤 다시 출력해 주세요.", 409) from None
             record = ExportRecord(uuid4(), now, name, len(data["rows"]), actor_id)
             self._write(export=record)
-            return record, [row["chart_no"] for row in data["rows"]]
+            return record, [row["subject_ref"] for row in data["rows"]]
 
     # ---------- 시연 초기화
 

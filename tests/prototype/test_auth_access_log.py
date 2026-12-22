@@ -10,12 +10,14 @@ from threading import Event
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
+from openpyxl import load_workbook
 import pytest
-from sqlalchemy import create_engine, inspect, select, text
+from sqlalchemy import create_engine, event, inspect, select, text
 from sqlalchemy.exc import DBAPIError
 
 from app.kernel.access_log import AccessLogger
 from app.kernel.auth import Actor, AuthError, AuthService
+from app.kernel.patients import patients
 from app.kernel.security_db import access_logs, metadata as kernel_metadata, permission_history, staff
 from app.main import create_app
 from app.manage import main as manage_main
@@ -208,7 +210,9 @@ def test_audit_failure_rolls_back_business_tasks_and_outputs(parts, clean, tmp_p
         assert retried.status_code == 303
         if operation.startswith("export"):
             assert service._store.exports()[0].actor_id == actor
-            assert [r.actor_id for r in logs(clean) if r.action == "EXPORT"] == [actor]
+            exported = [r for r in logs(clean) if r.action == "EXPORT"]
+            assert [(r.actor_id, r.subject_ref, r.detail_count) for r in exported] == [
+                (actor, str(service._store.entries()[0].patient_id), 1)]
         assert logger.verify()["ok"] and len(logs(clean)) > before_logs
         assert service.tasks.store.runs()[-1].status == "SUCCEEDED"
 
@@ -393,10 +397,98 @@ def test_views_changes_and_exports_are_logged_per_chart_and_chain_verifies(parts
         by_action.setdefault(row.action, []).append(row)
     assert {r.subject_ref for r in by_action["LIST"]} == {"C-0001", "C-0002"}
     assert len(by_action["VIEW"]) == 1 and by_action["VIEW"][0].subject_ref in {"C-0001", "C-0002"}
-    assert by_action["EXPORT"][0].detail_count == 2
+    assert {r.subject_ref for r in by_action["EXPORT"]} == {str(e.patient_id) for e in service._store.entries()}
+    assert [r.detail_count for r in by_action["EXPORT"]] == [2, 2]
     assert all(r.actor_label == "admin1" and r.client_ip for r in rows if r.action != "LOGIN_FAIL")
     assert [r.sequence_no for r in rows] == list(range(1, len(rows) + 1))
     assert logger.verify()["ok"] is True
+
+
+@pytest.mark.parametrize("ledger,kind,column", [("tissue", "BIOPSY", 2), ("clo", "CLO", 1)])
+def test_copy_uses_written_rows_once_and_rolls_back_partial_audit(
+        parts, clean, clock, tmp_path, monkeypatch, ledger, kind, column):
+    app, auth, logger, service = parts
+    actor = make_staff(auth, "exportdoctor", ["DOCTOR"])
+    day = date(2026, 11, 5)
+    for number, offset in [(1, 1), (1, 0), (2, 0)]:
+        entry_id = service.register(kind, f"T-80{number}", f"합성대상{number}", day - timedelta(days=offset),
+                                    procedure_type="stomach", specimen_count="1", site="합성위치")
+    if kind == "BIOPSY":
+        service.handoff("테스트접수", "테스트인계", "테스트수령", 3)
+    result = "H#1" if kind == "BIOPSY" else "양성"
+    service.receive(entry_id, "T908010", result, "합성위치")
+    service.register("STOOL", "T-899", "합성제외", day)
+    with clean.connect() as db:
+        refs = {chart: str(key) for chart, key in db.execute(select(patients.c.chart_no, patients.c.id))}
+
+    reads = 0
+    entries = service._store.entries
+
+    def read_once():
+        nonlocal reads
+        reads += 1
+        return entries()
+
+    def fail_second_log(conn, cursor, statement, params, context, many):
+        nonlocal inserts
+        if statement.startswith("INSERT INTO access_logs") and params["action"] == "EXPORT":
+            inserts += 1
+            if inserts == 2:
+                raise RuntimeError("SYNTHETIC_SECOND_EXPORT_FAILURE")
+
+    with TestClient(app, base_url="https://testserver", client=OFFICE_PC, raise_server_exceptions=False) as client:
+        assert login(client, "exportdoctor").status_code == 303
+        data = {"csrf_token": csrf(client), "ledger": ledger}
+        initial = logs(clean)
+        inserts = 0
+        event.listen(clean, "after_cursor_execute", fail_second_log)
+        try:
+            assert client.post("/ledger/export", data=data, follow_redirects=False).status_code == 500
+        finally:
+            event.remove(clean, "after_cursor_execute", fail_second_log)
+        assert inserts == 2 and logs(clean) == initial and logger.verify()["ok"]
+        assert not service._store.exports() and not list(tmp_path.iterdir())
+        monkeypatch.setattr(service._store, "entries", read_once)
+        assert client.post("/ledger/export", data=data, follow_redirects=False).status_code == 303
+        assert reads == 1
+
+    record, = service._store.exports()
+    assert record.actor_id == actor and record.row_count == 3
+    book = load_workbook(tmp_path / record.file_name, read_only=True)
+    try:
+        rows = list(book.active.iter_rows(min_row=2, values_only=True))
+        assert any(result in row for row in rows)
+        written = [row[column] for row in rows]
+    finally:
+        book.close()
+    assert sorted(written) == ["T-801", "T-801", "T-802"]
+    exported = [r for r in logs(clean) if r.action == "EXPORT"]
+    assert len(exported) == 2 and {r.subject_ref for r in exported} == {refs[chart] for chart in written}
+    assert all((r.actor_id, r.target_type, r.detail_count, r.outcome) == (actor, "excel_export", 3, "OK")
+               for r in exported)
+    private = (*refs, "합성대상", "합성위치", "T908010", result, record.file_name, str(tmp_path))
+    assert not any(value in repr(exported) for value in private)
+    found, total = logger.search(clock.now() - timedelta(days=1), clock.now() + timedelta(days=1),
+                                 subject="T-801", action="EXPORT")
+    assert total == 1 and found[0].subject_ref == refs["T-801"]
+    assert logger.verify()["ok"]
+
+
+def test_empty_and_denied_copy_leave_no_success_or_file(parts, clean, tmp_path):
+    app, auth, logger, service = parts
+    for username, role, expected in [("emptydoctor", "DOCTOR", 422), ("deniednurse", "NURSE", 403)]:
+        make_staff(auth, username, [role])
+        with client_for(app) as client:
+            assert login(client, username).status_code == 303
+            result = client.post("/ledger/export", data={"csrf_token": csrf(client)}, follow_redirects=False)
+            assert result.status_code == expected
+    for subjects in (None, [], ["T-801"], [""]):
+        with pytest.raises(ValueError, match="EXPORT_PATIENT_UUID_REQUIRED"):
+            logger.record(actor_id=None, actor_label="합성", client_ip="local", action="EXPORT",
+                          target_type="excel_export", subjects=subjects)
+    assert not service._store.exports() and not list(tmp_path.iterdir())
+    assert not any(r.action == "EXPORT" for r in logs(clean))
+    assert logger.verify()["ok"]
 
 
 def test_tampering_is_detected_at_the_changed_row(parts, clean):
