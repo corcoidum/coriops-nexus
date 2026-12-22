@@ -1,13 +1,14 @@
 """세 장부 독립 대조와 장애 후 재개 조건의 합성 대조군."""
 
 from datetime import date
+from types import SimpleNamespace
 
 import pytest
 
 from app.modules.endoscopy_pathology.ledger_db import MemoryStore
 from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
 from scripts.backup_check import ORIGINAL, check_rows
-from scripts.backup_recovery import RecoveryClock, can_resume, review_clo
+from scripts.backup_recovery import RecoveryClock, can_resume, confirm_supplement, review_clo
 from scripts import backup_recovery, role_smoke
 from ledger_helpers import period_book
 
@@ -57,6 +58,19 @@ def test_manual_exceptions_do_not_overwrite_cancel_or_insert():
     before = store.entries()
     assert len(review_clo(service)) == 4
     assert store.entries() == before
+
+
+@pytest.mark.parametrize("intake, excel", [(False, True), (True, False), (False, False)])
+def test_empty_lookup_alone_never_authorizes_supplement(intake, excel):
+    with pytest.raises(ValueError, match="UNCONFIRMED_SUPPLEMENT"):
+        confirm_supplement([], intake_verified=intake, excel_verified=excel)
+
+
+@pytest.mark.parametrize("chart, ref", [("T-3002", ""), ("T-3003", "TEST-RECOVERY-02")])
+def test_recheck_holds_possible_duplicate_even_after_manual_confirmation(chart, ref):
+    case = SimpleNamespace(record=SimpleNamespace(chart_no=chart, report_ref=ref))
+    with pytest.raises(ValueError, match="DUPLICATE_SUPPLEMENT"):
+        confirm_supplement([case], intake_verified=True, excel_verified=True)
 
 
 @pytest.mark.parametrize("holds, reviewer, approved, expected", [

@@ -104,10 +104,19 @@ def snapshot(db):
         raise ValueError("EXPORT_AUDIT_MISMATCH")
     # UUID·연결·버전·결과·감사 이력 전체를 비교하되 원문은 컨테이너 밖으로 보내지 않는다.
     tables = {}
-    for table in TABLES.split(", "):
+    for table in [*TABLES.split(", "), "future_table"]:
         records = db.exec_driver_sql(
             f'SELECT to_jsonb(t)::text COLLATE "C" FROM {table} t ORDER BY 1').scalars().all()
         tables[table] = [len(records), sha256(json.dumps(records).encode()).hexdigest()]
+    # 시험용 미래 표의 기본 거부 시험이 끝난 시점의 최종 권한도 원본과 같아야 한다.
+    grants = db.exec_driver_sql("""
+        SELECT table_name, grantee, privilege_type, is_grantable
+        FROM information_schema.table_privileges
+        WHERE table_schema='public' AND grantee IN ('nexus_backup','PUBLIC')
+        ORDER BY 1,2,3
+    """).all()
+    if set(grants) != {(table, "nexus_backup", "SELECT", "NO") for table in tables}:
+        raise ValueError("BACKUP_GRANT_MISMATCH")
     return {"counts": dict(Counter(row[0] for row in rows)), "tables": tables,
             "fk": [tuple(row) for row in foreign_keys]}
 

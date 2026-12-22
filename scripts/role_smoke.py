@@ -137,6 +137,9 @@ def restore_roles() -> None:
         db.exec_driver_sql("SET LOCAL ROLE nexus_migrator")
         prepare_db._grant_permissions(db)
     check_roles(AccessLogger(admin).verify())
+    # 원본과 같이 기본 거부 확인 후 합성 표를 다음 덤프에서도 읽을 수 있게 한다.
+    with admin.begin() as db:
+        db.exec_driver_sql("GRANT SELECT ON future_table TO nexus_backup")
     print("RESTORE_ROLES_OK")
 
 

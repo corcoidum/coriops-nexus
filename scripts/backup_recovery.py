@@ -26,6 +26,14 @@ def can_resume(*, unresolved, operator, reviewer, rechecked, approved):
             and rechecked is True and approved is True)
 
 
+def confirm_supplement(cases, *, intake_verified, excel_verified):
+    """합성 혈액 보충 1건의 수동 확인 조건. 조회 결과가 비었다는 이유만으로 쓰지 않는다."""
+    if not (intake_verified and excel_verified):
+        raise ValueError("UNCONFIRMED_SUPPLEMENT")
+    if any(c.record.chart_no == "T-3002" or c.record.report_ref == "TEST-RECOVERY-02" for c in cases):
+        raise ValueError("DUPLICATE_SUPPLEMENT")
+
+
 def review_clo(service):
     # 기존 엑셀의 원본·정정본과 제외 행. 취소로 빠진 당월 건은 DB에서 지우지 않는다.
     book = Workbook()
@@ -66,9 +74,7 @@ def rehearse(engine):
     with engine.connect() as db:
         staff = db.execute(text("SELECT id FROM staff WHERE username='backup-check'")).scalar_one()
     with lab.transaction():
-        if any(c.record.chart_no == "T-3002" or c.record.report_ref == "TEST-RECOVERY-02"
-               for c in lab.snapshot()["cases"]):
-            raise ValueError("DUPLICATE_SUPPLEMENT")
+        confirm_supplement(lab.snapshot()["cases"], intake_verified=True, excel_verified=True)
         case = lab.register(chart_no="T-3002", patient_name="합성보충", received_date=date(2026, 11, 5),
                             exam_kinds=["일반검진6종"], registered_by="backup-check")
         lab.enter_result(case, report_ref="TEST-RECOVERY-02", report_date=date(2026, 11, 6),
