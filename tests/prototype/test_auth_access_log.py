@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
+from io import BytesIO
+from itertools import permutations
 from pathlib import Path
 from threading import Event
 
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 import pytest
 import time
 from sqlalchemy import create_engine, event, inspect, select, text
@@ -27,7 +29,7 @@ from app.modules.endoscopy_pathology.ledger_db import PostgresStore, database_ur
 from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
 from app.modules.screening_lab.dashboard import LabDashboardService
 from app.modules.screening_lab.store import PostgresLabStore
-from ledger_helpers import FixedClock, biopsy_row, workbook_bytes
+from ledger_helpers import FixedClock, biopsy_row, period_book, workbook_bytes
 
 ROOT = Path(__file__).resolve().parents[2]
 PASSWORD = "합성-비밀번호-0001"
@@ -1124,3 +1126,160 @@ def test_external_checkpoint_uses_verified_prefix_without_personal_fields(clean,
     assert compare(logger, baseline.replace('"count": 1', '"count": 2')) == "MISMATCH"
     for invalid in ("{}", "null", "broken", '{"count":true,"last_hash":"x"}'):
         assert compare(logger, invalid) == "INVALID_BASELINE"
+
+
+@pytest.mark.parametrize("ledger", ["tissue", "clo"])
+def test_reconcile_inclusive_range_across_months_and_audit(parts, ledger):
+    app, auth, logger, service = parts
+    make_staff(auth, "compareoffice", ["ADMIN"])
+    make_staff(auth, "comparenurse", ["NURSE"])
+    days = [date(2026, 10, 31) + timedelta(days=i) for i in range(3)]
+    rows = [biopsy_row(day, f"T80000{i}", f"T-800{i}", "합성대조", reported=day, count=2) if ledger == "tissue"
+            else [day, f"T-800{i}", "합성대조", "F", "+"] for i, day in enumerate(days)]
+    content = period_book(ledger, rows)
+    assert service.commit_import(service.preview_import(content, ledger)) == 3
+    before = service._store.entries()
+    for lost in ([0, 1, 2], [0], [1], [2], []):
+        # 경계 날짜를 포함해 하루의 전 행이 없어져도 대상 기간은 달라지지 않는다.
+        remaining = [r for i, r in enumerate(rows) if i not in lost]
+        result = service.reconcile(period_book(ledger, remaining[:1], remaining[1:]), ledger, days[0], days[2])
+        assert {item["entry"].exam_date for item in result["missing"]} == {days[i] for i in lost}
+        assert (result["db_total"], result["same_total"], result["missing_total"]) == (3, 3 - len(lost), len(lost))
+        assert result["new_total"] == result["difference_total"] == 0
+        assert not result["incomplete"]
+
+    # 원본과 정정본의 순서·시트가 바뀌어도 어느 쪽도 동일·차이·누락으로 확정하지 않는다.
+    corrected = rows[0].copy()
+    if ledger == "tissue":
+        corrected[10] = 4
+    else:
+        corrected[4] = "-"
+    field = "검체수량" if ledger == "tissue" else "CLO결과"
+    for pair in ([rows[0], corrected], [corrected, rows[0]]):
+        for sheets in ([pair], [[pair[0]], [pair[1]]]):
+            result = service.reconcile(period_book(ledger, *sheets), ledger, days[0], days[0])
+            assert result["incomplete"] and result["pending_total"] == 1
+            assert result["same_total"] == result["difference_total"] == 0
+            assert result["new_total"] == result["missing_total"] == result["excel_total"] == 0
+            locations = [(issue.sheet, issue.row) for issue in result["issues"] if issue.code == "DUPLICATE_REVIEW"]
+            assert locations == [("시트 1", 2), ("시트 1", 3) if len(sheets) == 1 else ("시트 2", 2)]
+            assert [issue.column for issue in result["issues"]] == [field, field]
+    data = {"ledger": ledger, "start": days[0].isoformat(), "end": days[0].isoformat()}
+    files = {"ledger_file": ("합성.xlsx", period_book(ledger, []))}
+    with client_for(app) as client:
+        login(client, "comparenurse")
+        assert client.post("/ledger/reconcile", data={**data, "csrf_token": csrf(client)}, files=files).status_code == 403
+    with client_for(app) as client:
+        login(client, "compareoffice")
+        data["csrf_token"] = csrf(client)
+        page = client.post("/ledger/reconcile", data=data, files=files)
+        assert page.status_code == 200 and "DB에만 1건" in page.text and "합성대조" not in page.text
+        assert '/ledger/import/commit' not in page.text and 'name="token"' not in page.text
+        entry = next(e for e in before if e.exam_date == days[0])
+        path = "/dashboard" if ledger == "tissue" else "/clo"
+        link = f"{path}?selected_id={entry.id}"
+        assert link in page.text and "합성대조" in client.get(link).text
+        assert [(log.action, log.subject_ref) for log in logs(service.engine)
+                if log.target_type == "excel_reconcile"] == [("LIST", "T-8000")]
+        duplicate = period_book(ledger, [rows[0], corrected])
+        held = client.post("/ledger/reconcile", data=data, files={"ledger_file": ("합성.xlsx", duplicate)})
+        assert "DB 대조 보류 1건" in held.text and "시트 1 2행" in held.text and "시트 1 3행" in held.text
+        assert held.text.count(f"<td>{field}</td>") == 2 and "합성1" not in held.text
+        assert "합성대조" not in held.text and "/ledger/import/commit" not in held.text
+        assert logs(service.engine)[-1].target_type == "excel_reconcile"
+    assert service._store.entries() == before
+
+
+def test_reconcile_duplicate_ref_holds_db_before_numberless_row_in_any_order(parts):
+    app, auth, _, service = parts
+    day = date(2026, 10, 31)
+    original = biopsy_row(day, "T870001", "T-8700", "합성보류", kind="colon", reported=day, count=2)
+    corrected = original.copy()
+    corrected[10] = 4
+    blank = original.copy()
+    blank[1] = ""
+    assert service.commit_import(service.preview_import(period_book("tissue", [original]), "tissue")) == 1
+    before = service._store.entries()
+    for rows in permutations((original, corrected, blank)):
+        for sheets in ([rows], [rows[:1], rows[1:]], [[r] for r in rows]):
+            result = service.reconcile(period_book("tissue", *sheets), "tissue", day, day)
+            assert result["incomplete"] and result["pending_total"] == 1
+            assert result["same_total"] == result["difference_total"] == result["excel_total"] == 0
+            assert result["missing_total"] == result["new_total"] == 0
+            expected = []
+            for number, group in enumerate(sheets, 1):
+                counts = result["sheets"][number - 1]["counts"]
+                assert counts["duplicates"] == len(group) - group.count(blank)
+                assert counts["invalid"] == group.count(blank)
+                for position, row in enumerate(group, 2):
+                    code, field = ("AMBIGUOUS", "") if row is blank else ("DUPLICATE_REVIEW", "검체수량")
+                    expected.append((f"시트 {number}", position, code, field))
+            assert [(i.sheet, i.row, i.code, i.column) for i in result["issues"]] == expected
+
+    make_staff(auth, "holdoffice", ["ADMIN"])
+    with client_for(app) as client:
+        login(client, "holdoffice")
+        data = {"ledger": "tissue", "start": day.isoformat(), "end": day.isoformat(), "csrf_token": csrf(client)}
+        files = {"ledger_file": ("합성.xlsx", period_book("tissue", [blank], [original, corrected]))}
+        page = client.post("/ledger/reconcile", data=data, files=files)
+        assert page.status_code == 200 and "대조 미완료" in page.text and "DB 대조 보류 1건" in page.text
+        assert "동일 0건 · 차이 0건" in page.text and "시트 1 2행" in page.text and "보류된 건" in page.text
+        for marker in ("합성보류", "T870001", "T-8700", "합성1", "합성2", "/ledger/import/commit", 'name="token"'):
+            assert marker not in page.text
+    assert service._store.entries() == before and service._preview is None
+
+
+def test_blood_recovery_previous_month_duplicate_and_recheck(parts, clock):
+    _, _, _, service = parts
+    lab = LabDashboardService(clock=clock, store=PostgresLabStore(service.engine))
+    original = date(2026, 10, 31)
+    intake = dict(chart_no="T-8800", patient_name="합성보충", received_date=original,
+                  exam_kinds=["일반검진6종"], registered_by="테스트접수")
+    case_id = lab.register(**intake)
+    assert lab.register(**intake, intake_id=case_id) == case_id
+    assert not lab.paper_snapshot()["rows"]
+    report = dict(report_ref="T880001", report_date=date(2026, 11, 2), rows=[], qualitative={},
+                  no_flagged=True, entered_by="테스트입력")
+    lab.enter_result(case_id, **report)
+    from app.kernel.web import UserError
+    with pytest.raises(UserError) as error:
+        lab.enter_result(case_id, **{**report, "report_date": date(2026, 11, 3)})
+    assert error.value.status_code == 409
+    lab.check(case_id, "테스트재확인")
+    snapshot = lab.paper_snapshot(original, date(2026, 11, 5))
+    assert len(snapshot["rows"]) == 1 and len(snapshot["headers"]) == 13
+    values = snapshot["rows"][0]["values"]
+    assert (values[0], values[7], values[10]) == (original, None, report["report_date"])
+    assert snapshot["cases"][0].checked_by == "테스트재확인"
+
+
+def test_excel_sheet_names_never_reach_responses_or_audit_and_commit_remains_one_time(parts):
+    app, auth, _, service = parts
+    make_staff(auth, "sheetoffice", ["ADMIN"])
+    marker = "합성시트명표식"
+    book = Workbook()
+    book.active.title = marker + "요약"
+    book.active.append(["합성통계"])
+    sheet = book.create_sheet(marker + "장부")
+    sheet.append(["검사일", "차트번호", "수진자명", "성별", "CLO결과"])
+    sheet.append([date(2026, 10, 31), "T-8610", "합성접수", "F", "+"])
+    sheet.append(["합성날짜오류", "T-8611", "합성제외", "M", "-"])
+    buf = BytesIO()
+    book.save(buf)
+    files = {"ledger_file": ("합성.xlsx", buf.getvalue())}
+    with client_for(app) as client:
+        login(client, "sheetoffice")
+        token = csrf(client)
+        data = {"csrf_token": token, "ledger": "clo"}
+        preview = client.post("/ledger/import/preview", data=data, files=files)
+        assert preview.status_code == 200 and "읽지 않은 시트: 시트 1" in preview.text and "시트 2 3행" in preview.text
+        commit = {"csrf_token": token, "token": preview.text.split('name="token" value="')[1].split('"')[0]}
+        check = client.post("/ledger/reconcile", data={**data, "start": "2026-10-31", "end": "2026-10-31"}, files=files)
+        assert "시트 2 2행" in check.text and "시트 2 3행" in check.text
+        assert "대조 미완료" in check.text and 'name="token"' not in check.text and not service._store.entries()
+        saved = client.post("/ledger/import/commit", data=commit)
+        reused = client.post("/ledger/import/commit", data=commit)
+        assert saved.status_code == 200 and reused.status_code == 410
+        assert all(marker not in response.text for response in (check, preview, saved, reused))
+        assert len(service._store.entries()) == 1 and service._store.imports()[0].sheet_counts == {"시트 2": 1}
+    assert all(marker not in str(value) for record in logs(service.engine) for value in record)
