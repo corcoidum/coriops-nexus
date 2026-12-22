@@ -136,7 +136,8 @@ def rehearse(engine):
         raise ValueError("UNRESOLVED_RECOVERY")
 
 
-RECOVERED = (*ORIGINAL, ("LAB", "T-3002", "2026-11-05", "CHECK_PENDING", None, "2026-11-06", None))
+RECOVERED = (*ORIGINAL, ("LAB", "T-3002", "2026-11-05", "CHECK_PENDING", None, "2026-11-06", None,
+                         "TEST-RECOVERY-02"))
 
 
 def check_supplement_audit(rows, baseline_count, staff_id):

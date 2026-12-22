@@ -70,11 +70,18 @@ def test_duplicate_cannot_replace_missing_row():
 
 @pytest.mark.parametrize("counts", [(3, 1), (2, 2), (1, 2)])
 def test_identical_copies_with_wrong_bottle_counts_fail_even_when_total_matches(counts):
-    before = [(*ORIGINAL[i][:-1], count) for i, count in enumerate(counts)] + list(ORIGINAL[2:])
+    before = [(*ORIGINAL[i][:6], count, None) for i, count in enumerate(counts)] + list(ORIGINAL[2:])
     restored = list(before)
     check_rows(restored, before)
     with pytest.raises(ValueError, match="INTAKE_MISMATCH"):
         check_rows(restored)
+
+
+def test_both_copies_must_preserve_empty_reference_on_pending_lab():
+    wrong = [(*row[:-1], "TEST-UNEXPECTED") if row[1] == "T-3001" else row for row in ORIGINAL]
+    check_rows(list(wrong), wrong)
+    with pytest.raises(ValueError, match="INTAKE_MISMATCH"):
+        check_rows(wrong)
 
 
 @pytest.mark.parametrize("totals", [(1, 3, 1, 2), (1, 2, 1, 3), (1, 3, 1, 3), (2, 2, 1, 2)])
