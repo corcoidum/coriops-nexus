@@ -73,7 +73,7 @@ services:
       - '127.0.0.1:8766:8000'
     networks: [ledger-local, ledger-internal]
     read_only: true
-    # 엑셀 저장 때 openpyxl이 시트를 임시 파일로 쓴다. 디스크가 아닌 메모리(tmpfs)에만 두고 컨테이너가 멈추면 사라진다.
+    # 컨테이너 임시 영역은 메모리에 둔다. 장부 출력 시트 XML은 프로세스 메모리에서만 만든다.
     tmpfs:
       - /tmp:size=64m,mode=1777,noexec,nosuid
     cap_drop: [ALL]

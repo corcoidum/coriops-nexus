@@ -2,19 +2,27 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
-from datetime import date
+from datetime import date, datetime, timezone
 from hashlib import sha256
 from importlib.resources import files
 from io import BytesIO
 import json
 import os
 from pathlib import Path
+import stat
+import sys
 from typing import Iterable, Mapping
+from uuid import UUID, uuid4
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from openpyxl import Workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.formatting.rule import CellIsRule
+from openpyxl.drawing.spreadsheet_drawing import SpreadsheetDrawing
+from openpyxl.worksheet._writer import WorksheetWriter
+from openpyxl.writer.excel import ExcelWriter
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 import yaml
@@ -228,30 +236,111 @@ def save_new_workbook(workbook: Workbook, path: Path, *, create_parent: bool = T
     return publish_workbook(content, path)
 
 
+class _MemoryExcelWriter(ExcelWriter):
+    """openpyxl 3.1.5의 일반 시트 XML을 전역 임시 폴더로 내보내지 않는다."""
+
+    def write_worksheet(self, ws):
+        ws._drawing = SpreadsheetDrawing()
+        ws._drawing.charts, ws._drawing.images = ws._charts, ws._images
+        with BytesIO() as xml:
+            writer = WorksheetWriter(ws, out=xml)
+            writer.write()
+            ws._rels = writer._rels
+            self._archive.writestr(ws.path[1:], xml.getvalue())
+        self.manifest.append(ws)
+
+
 def workbook_bytes(workbook: Workbook) -> bytes:
-    content = BytesIO()
-    workbook.save(content)
-    return content.getvalue()
+    if workbook.write_only:
+        raise ValueError("NORMAL_WORKBOOK_REQUIRED")
+    with BytesIO() as content:
+        with ZipFile(content, "w", ZIP_DEFLATED) as archive:
+            workbook.properties.modified = datetime.now(timezone.utc).replace(tzinfo=None)
+            _MemoryExcelWriter(workbook, archive).write_data()
+        return content.getvalue()
 
 
-def publish_workbook(content: bytes, path: Path) -> Path:
-    """직렬화된 내용만 새 파일로 게시한다. 장부 DB 모드에서는 커밋 이후에만 호출한다."""
-    # 기존 파일과 링크는 거부한다. 실패 시 이번에 연 파일과 동일할 때만 정리한다.
-    created = None
+class PublicationUnknown(Exception):
+    """게시 뒤 동기화·정리 등에서 실패했다. 실패로 단정하거나 사본을 지우지 않는다."""
+
+
+def _same_entry(parent: int, name: str, expected: os.stat_result) -> bool:
+    return os.path.samestat(expected, os.stat(name, dir_fd=parent, follow_symlinks=False))
+
+
+def _private(info: os.stat_result) -> None:
+    if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise OSError("PRIVATE_STORAGE_REQUIRED")
+
+
+def _clean_pending(root: int, stage: str, folder: os.stat_result, private: int, created: os.stat_result) -> None:
+    # 중단된 다른 실행의 폴더나 교체된 파일은 건드리지 않는다. 재귀 삭제하지 않는다.
+    if _same_entry(root, stage, folder) and _same_entry(private, "pending", created):
+        os.unlink("pending", dir_fd=private)
+        if _same_entry(root, stage, folder):
+            os.rmdir(stage, dir_fd=root)
+
+
+def publish_workbook(content: bytes, path: Path, *, export_id: UUID | None = None,
+                     directory: os.stat_result | None = None) -> Path:
+    """최상위 커밋 후에만 호출한다. 동일 파일 시스템의 완성본만 배타적으로 연결한다."""
+    if os.name != "posix" or not path.name or path.name in (".", ".."):
+        raise OSError("SAFE_PUBLICATION_UNAVAILABLE")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    stage = f".coriops-{export_id or uuid4()}-{uuid4().hex}"
+    linked = False
     try:
-        with open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as destination:
-            created = os.fstat(destination.fileno())
-            if destination.write(content) != len(content):
+        with ExitStack() as stack:
+            root = os.open(path.parent, flags)
+            stack.callback(os.close, root)
+            parent = os.fstat(root)
+            if directory is not None and not os.path.samestat(directory, parent):
+                raise OSError("OUTPUT_CHANGED")
+            try:
+                os.mkdir(stage, 0o700, dir_fd=root)
+                private = os.open(stage, flags, dir_fd=root)
+                stack.callback(os.close, private)
+                folder = os.fstat(private)
+                _private(folder)
+                fd = os.open("pending", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o600, dir_fd=private)
+            except FileExistsError:
+                raise OSError("PRIVATE_STORAGE_CONFLICT") from None
+            output = stack.enter_context(os.fdopen(fd, "wb"))
+            created = os.fstat(fd)
+            _private(created)
+            if not stat.S_ISREG(created.st_mode) or created.st_nlink != 1:
+                raise OSError("PRIVATE_FILE_REQUIRED")
+            stack.callback(_clean_pending, root, stage, folder, private, created)
+            if output.write(content) != len(content):
                 raise OSError("INCOMPLETE_WORKBOOK")
-            destination.flush()
-            os.fsync(destination.fileno())
-        if not os.path.samestat(created, path.lstat()):
-            raise OSError("OUTPUT_CHANGED")
-    except OSError:
-        try:
-            if created is not None and os.path.samestat(created, path.lstat()):
-                path.unlink()
-        except FileNotFoundError:
-            pass
+            output.flush()
+            os.fsync(fd)
+            current = os.fstat(fd)
+            _private(current)
+            _private(os.fstat(private))
+            if (current.st_size != len(content) or current.st_nlink != 1
+                    or not _same_entry(private, "pending", created) or not _same_entry(root, stage, folder)
+                    or not os.path.samestat(parent, path.parent.lstat())
+                    or path.parent.resolve(strict=True) != path.parent.absolute()):
+                raise OSError("OUTPUT_CHANGED")
+            # Linux에서는 파일명 교체와 무관하게 방금 쓴 열린 파일을 연결한다.
+            try:
+                if sys.platform == "linux":
+                    os.link(f"/proc/self/fd/{fd}", path.name, dst_dir_fd=root)
+                else:
+                    os.link("pending", path.name, src_dir_fd=private, dst_dir_fd=root, follow_symlinks=False)
+            except OSError:
+                # 연결은 됐지만 성공 응답만 유실된 경우도 실패로 확정하지 않는다.
+                if os.fstat(fd).st_nlink != 1:
+                    raise PublicationUnknown() from None
+                raise
+            linked = True
+            if not _same_entry(root, path.name, created) or not os.path.samestat(parent, path.parent.lstat()):
+                raise OSError("OUTPUT_CHANGED")
+            os.fsync(root)
+    except Exception:
+        if linked:
+            raise PublicationUnknown() from None
         raise
     return path
