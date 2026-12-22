@@ -10,6 +10,7 @@ from sqlalchemy.engine import make_url
 import uvicorn
 
 from app.demo_server import block_outbound_sockets
+from app.kernel.network import NetworkPolicy
 from app.modules.endoscopy_pathology.ledger_db import database_url
 
 
@@ -34,10 +35,12 @@ def database_address() -> tuple[frozenset[str], int]:
 def main() -> None:
     if not os.environ.get("CORIOPS_DATABASE_URL"):
         raise SystemExit("CORIOPS_DATABASE_URL이 없습니다. 메모리 시연은 app.demo_server를 사용하세요.")
+    NetworkPolicy.load()  # 잘못된 리허설 설정으로 DB 변경부터 실행하지 않는다.
     migrate()
     hosts, port = database_address()
     block_outbound_sockets(hosts, port)
-    uvicorn.run("app.main:app", host="0.0.0.0", port=8000, access_log=False)
+    # Uvicorn이 전달 헤더로 TCP 상대 주소를 먼저 바꾸지 않도록 앱 한 곳에서만 판정한다.
+    uvicorn.run("app.main:app", host="0.0.0.0", port=8000, access_log=False, proxy_headers=False)
 
 
 if __name__ == "__main__":

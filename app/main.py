@@ -67,6 +67,8 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
         # DB 모드에서는 허용 대역 밖의 접속을 끌 수 없다(고시 제6조①1호).
         app.state.network = network or NetworkPolicy.load()
     else:
+        if os.environ.get("CORIOPS_NETWORK_MODE", "local") != "local" or (network and network.https_host):
+            raise ValueError("HTTPS 리허설에는 로그인과 접속기록이 있는 DB 장부가 필요합니다.")
         app.state.auth, app.state.access_log, app.state.network = None, None, None
     # 환자·권한·접속기록과 같은 엔진을 써서 혈액 변경도 동일 트랜잭션에서 확정한다.
     app.state.lab_service = (LabDashboardService(clock=service.clock, store=PostgresLabStore(service.engine))
@@ -77,7 +79,9 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
     app.state.csrf_token = csrf_token or secrets.token_urlsafe(32)
     web = Path(__file__).parent / "web"
     app.state.templates = Jinja2Templates(directory=web / "templates")
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
+    https_host = app.state.network.https_host if app.state.network else None
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=[https_host] if https_host else
+                       ["127.0.0.1", "localhost", "testserver"])
 
     def error_page(request: Request, message: str, status_code: int):
         return app.state.templates.TemplateResponse(
@@ -88,15 +92,20 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
         network = app.state.network
         if network is not None:
             peer = request.client.host if request.client else "unknown"
-            address = network.client_ip(peer, request.headers.get("x-forwarded-for"))
+            address, allowed = network.evaluate(peer, request.headers, request.method)
             request.state.client_ip = address
-            if not network.allows(address):
+            if not allowed:
                 # 거부도 접속기록에 남겨 유출 시도를 점검할 수 있게 한다(제6조①2호).
                 await run_in_threadpool(app.state.access_log.record, actor_id=None, actor_label="anonymous",
                                         client_ip=address, action="DENIED", target_type="network",
                                         outcome="DENIED")
+                if network.https_host:
+                    return error_page(request, "업무 PC 또는 HTTPS 요청 출처를 확인할 수 없습니다.", 403)
                 return error_page(request, f"허용된 원내 업무 PC에서만 접속할 수 있습니다. 이 PC의 주소({address})를 "
                                   "개인정보 책임자에게 알려 주세요.", 403)
+            if network.https_host:
+                # 신뢰한 Caddy의 단일 HTTPS 요청임을 확인한 뒤에만 URL과 리다이렉트에 반영한다.
+                request.scope["scheme"] = "https"
         if request.method == "POST" and not same_origin(request):
             return error_page(request, "다른 사이트에서 보낸 요청은 받지 않습니다.", 403)
         path = request.url.path
@@ -119,7 +128,7 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
         if actor is None:
             if request.method == "GET":
                 response = RedirectResponse("/login?notice=expired" if token else "/login", status_code=303)
-                response.delete_cookie(SESSION_COOKIE, path="/")
+                response.delete_cookie(SESSION_COOKIE, path="/", secure=True, httponly=True, samesite="strict")
                 return response
             return error_page(request, "로그인이 필요합니다. 다시 로그인해 주세요.", 401)
         if actor.must_change_password and path not in PASSWORD_PATHS:

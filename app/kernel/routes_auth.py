@@ -74,7 +74,7 @@ def logout(request: Request, csrf_token: Annotated[str, Form()] = ""):
     audit(request, "LOGOUT", "login")
     auth.logout(request.cookies.get(SESSION_COOKIE, ""))
     response = see_other("/login", notice="logout")
-    response.delete_cookie(SESSION_COOKIE, path="/")
+    response.delete_cookie(SESSION_COOKIE, path="/", secure=True, httponly=True, samesite="strict")
     return response
 
 
