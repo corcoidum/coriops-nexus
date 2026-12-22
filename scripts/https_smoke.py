@@ -17,6 +17,7 @@ from uuid import uuid4
 ROOT = Path(__file__).resolve().parents[1]
 ORIGIN = "https://nexus.test"
 USERNAME = "https-smoke"
+HSTS = "Strict-Transport-Security"
 
 
 def require(ok: bool, message: str) -> None:
@@ -37,11 +38,17 @@ def check_client(role: str) -> None:
             for method in ("GET", "POST"):
                 response = client.request(method, "/login", headers=spoof | {"Origin": ORIGIN})
                 require(response.status_code == 403 and "set-cookie" not in response.headers, "비허용 PC 차단 실패")
+                require(response.headers.get_list(HSTS) == ["max-age=300"], "HTTPS 거부 응답의 HSTS 오류")
             return
 
         redirect = client.get("http://nexus.test/login")
         require(redirect.status_code == 308 and redirect.headers["location"] == ORIGIN + "/login", "HTTPS 전환 실패")
-        require(client.get("/login", headers={"Host": "other.test"}).status_code in (403, 421), "다른 Host 허용")
+        require(HSTS not in redirect.headers, "HTTP 리다이렉트에 HSTS 포함")
+        page = client.get("/login")
+        require(page.status_code == 200 and page.headers.get_list(HSTS) == ["max-age=300"], "HTTPS 로그인 HSTS 오류")
+        for host in ("other.test", "nexus.test:8000"):
+            invalid = client.get("/login", headers={"Host": host})
+            require(invalid.status_code in (403, 421) and HSTS not in invalid.headers, "잘못된 Host 처리 오류")
         # 공개 루트가 없는 클라이언트에서 TLS 검증을 건너뛰지 않는지 확인한다.
         untrusted = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         with socket.create_connection(("nexus.test", 443), timeout=3) as raw:
@@ -129,7 +136,8 @@ def main() -> None:
                     WHERE action IN ('LOGIN','CREATE','DENIED','LOGIN_FAIL')
                     GROUP BY action, client_ip, outcome ORDER BY action, client_ip;
             """, capture=True)
-            require(result.splitlines() == ["1", "CREATE|192.0.2.20|OK|1", "DENIED|192.0.2.20|DENIED|3",
+            # 다른 포트의 Host 1건과 유효하지 않은 Origin 3건이 앱에서 거부된다.
+            require(result.splitlines() == ["1", "CREATE|192.0.2.20|OK|1", "DENIED|192.0.2.20|DENIED|4",
                                             "DENIED|192.0.2.42|DENIED|2", "LOGIN|192.0.2.20|OK|1"],
                     "합성 저장 건수 또는 접속기록의 주소·결과 불일치")
             print(result)

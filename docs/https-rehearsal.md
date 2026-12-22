@@ -15,14 +15,16 @@ python scripts/https_smoke.py
 | 검사항목 | 통과 조건 |
 |---|---|
 | TLS | HTTP 308로 같은 경로의 HTTPS로 전환한다. 시험용 공개 루트로 호스트 이름과 인증서 체인을 검증한다. 루트가 없으면 검증에 실패한다. 다른 Host와 관리 API 접속을 거부한다. |
+| HSTS | `https://nexus.test`의 로그인 화면과 비허용 PC의 403 응답에 `Strict-Transport-Security: max-age=300`이 한 번만 있다. HTTP 308과 다른 Host·포트의 응답에는 없다. |
 | 허용 PC 192.0.2.20 | 로그인과 첫 비밀번호 변경 후 CSRF 없이 등록하면 403이다. 정상 토큰으로 합성 조직검사 1건이 저장되고 LOGIN·CREATE 각 1건의 IP가 이 PC와 일치한다. |
-| Origin | 로그인 POST에서 누락·null·다른 출처는 모두 403이다. 허용 PC에 DENIED 3건이 남는다. |
+| Host·Origin | 잘못된 포트의 Host 1건과 로그인 POST의 Origin 누락·null·다른 출처 3건은 모두 403이다. 허용 PC에 DENIED 4건이 남는다. |
 | 비허용 PC 192.0.2.42 | 허용 주소를 헤더에 넣어도 로그인 GET·POST 모두 403이며 세션이 없다. 이 PC에 DENIED 2건이 남는다. |
 
 마지막에 DB 대조 결과와 `격리 HTTPS 합성 리허설 통과`가 나온다. HTTPX가 쿠키를 관리한다. 브라우저의 실제 SameSite 동작은 별도 확인한다. 같은 문서용 서브넷을 쓰는 리허설을 동시에 실행하지 않는다. 충돌 시 다른 네트워크를 지우거나 허용 대역을 넓히지 않고 시험을 중단한다.
 
 ## 요청과 데이터의 경계
 
+- HSTS는 한 번의 로그인·접수 시험 중 HTTPS를 유지하고 임시 CA 교체 뒤 브라우저에 정책이 오래 남지 않도록 마지막 유효 응답부터 5분(`max-age=300`)으로 정했다. 범위를 시험 호스트 하나로 제한하고 `includeSubDomains`와 `preload`는 사용하지 않는다. 이 값은 합성 시험 전용이다. HTTPX는 응답 헤더를 검사하며 브라우저의 정책 저장·만료는 현장 확인 대상이다.
 - [Caddy 2.11.9](https://github.com/caddyserver/caddy/releases/tag/v2.11.9) Alpine 이미지는 격리 시험에서 실제 인증서 발급·리다이렉트·TLS 종료와 전달 헤더 처리를 검증하기 위해 버전을 고정했다. 로컬 앱의 새 Python 의존성은 없다. [내부 CA](https://caddyserver.com/docs/caddyfile/directives/tls)만 사용하고 관리 API와 자동 신뢰 설치를 끈다. 공개 루트만 표준입력으로 시험 클라이언트에 전한다. CA 개인키와 DB는 각각 컨테이너의 tmpfs에 둔다.
 - 세 네트워크 모두 internal이다. 합성 PC → `nexus.test`(Caddy) → 장부 → PostgreSQL 경로만 구성한다. 클라이언트는 앱·DB 망에, Caddy는 DB 망에 붙지 않는다. 장부의 DB 외 발신 차단을 유지한다. 호스트 방화벽과 외부 통신 차단의 현장 검증은 별도다.
 - [Caddy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#defaults)는 클라이언트가 보낸 전달 헤더를 지우고 현재 연결로 다시 만든다. Uvicorn의 프록시 자동 처리를 끈다. 앱은 TCP 상대가 `198.51.100.2/32`인 경우에만 단일 IP를 받고, `192.0.2.16/28` 안의 허용 목록과 대조한다. 이 주소들은 격리 시험의 상한이다. 로컬 Docker·루프백 허용 목록을 가져오지 않는다.
