@@ -43,11 +43,11 @@ def issue(logger) -> str:
 
 
 def store(path: Path, raw: str, approval: Path) -> None:
-    from app.kernel.export_path import local_directory
-    from scripts.ledger_start import ROOT, approved_folder
+    from app.kernel.export_path import inside_directory, local_directory
+    from scripts.ledger_start import ROOT, approved_folder, forbidden_components
 
-    folder = local_directory(path.parent, ())
-    if folder.is_relative_to(approved_folder(approval)) or folder.is_relative_to(ROOT):
+    folder = local_directory(path.parent, forbidden_components())
+    if inside_directory(folder, approved_folder(approval)) or inside_directory(folder, ROOT):
         raise ValueError("CHECKPOINT_NOT_ISOLATED")
     payload = json.dumps(parse(raw)) + "\n"
     # 관리자가 통제하는 독립 매체에서만 새 파일로 보관한다.

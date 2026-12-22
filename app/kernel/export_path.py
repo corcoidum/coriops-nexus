@@ -25,3 +25,11 @@ def local_directory(folder: Path, forbidden: Iterable[str]) -> Path:
     if folder.resolve(strict=True) != folder:
         raise ValueError("PATH_CHANGED")
     return folder
+
+
+def inside_directory(folder: Path, protected: Path) -> bool:
+    """검사한 실제 폴더와 모든 상위 폴더를 대조한다. 대소문자 별칭도 같은 객체다."""
+    try:
+        return any(candidate.samefile(protected) for candidate in (folder, *folder.parents))
+    except OSError as error:
+        raise ValueError("DIRECTORY_IDENTITY_UNKNOWN") from error

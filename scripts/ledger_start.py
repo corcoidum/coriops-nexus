@@ -4,26 +4,33 @@ import argparse
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 
 import yaml
 
-from app.kernel.export_path import local_directory
+from app.kernel.export_path import inside_directory, local_directory
 
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def approved_folder(approval: Path) -> Path:
+def forbidden_components() -> list[str]:
     policy = yaml.safe_load((ROOT / "config/security.yaml").read_text(encoding="utf-8"))
-    forbidden = policy["backup"]["forbidden_path_components"]
-    if not approval.is_absolute() or approval.is_symlink() or not approval.is_file():
+    return policy["backup"]["forbidden_path_components"]
+
+
+def approved_folder(approval: Path) -> Path:
+    forbidden = forbidden_components()
+    parent = local_directory(approval.parent, forbidden)
+    if (approval.is_symlink() or not approval.is_file()
+            or getattr(approval.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
         raise ValueError("INVALID_APPROVAL")
     lines = approval.read_text(encoding="utf-8-sig").splitlines()
     if len(lines) != 1:
         raise ValueError("INVALID_APPROVAL")
     folder = local_directory(Path(lines[0]), forbidden)
-    if approval.resolve(strict=True).is_relative_to(folder):
+    if inside_directory(parent, folder):
         raise ValueError("APPROVAL_INSIDE_EXPORT_DIRECTORY")
     return folder
 
