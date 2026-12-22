@@ -19,3 +19,18 @@ python scripts/verify_backup.py
 ```
 
 신규 장부와 HTTPS는 준비 후 앱 계정으로 최초 직원·로그인·접수를 확인한다. 백업 호환 시험은 임시 DB에서 관리자 소유 0005 합성 자료를 만든 뒤 전환과 재실행, 권한 거부(SQLSTATE 42501), 감사 실패 시 업무 롤백, 읽기 계정 덤프와 별도 합성 DB 복원을 확인한다. 복원 시험의 키 마운트·관리자와 운영 키 보관은 별개다. 보관 기간, 주기, 복구 목표는 확정하지 않는다.
+
+## 외부 감사 기준
+
+점검 화면의 같은 DB 안 기록과 별도로, 담당자가 앱·DB에 마운트되지 않은 독립 매체에 최신 기준을 보관한다. 매체와 최신 파일 목록은 별도 관리자 또는 쓰기 방지 매체가 통제해야 한다. 앱 호스트의 출력 폴더·동기화 폴더·저장소에 두지 않는다. 검증 명령은 읽기 계정으로 전체 체인을 한 SELECT에서 다시 계산하며 원문 없이 마지막 순번(1부터 연속인 행 수)과 해시만 내보낸다. 아래는 POSIX 셸 예시다. Windows에서는 표준입출력 인코딩과 ACL을 별도 검증한다.
+
+```sh
+audit() { docker compose -f docker-compose.ledger.yml run --rm -T --no-deps audit "$@"; }
+# 최초 한 번만, 별도로 검증한 이력에서 시작한다. 빈 체인은 거부된다.
+audit issue | python -m scripts.audit_checkpoint store "$MEDIA/first.json"
+audit compare < "$MEDIA/first.json"
+# 기존 기준 대조에 성공한 동일 스냅샷으로 다음 기준을 새 파일에만 저장한다.
+audit advance < "$MEDIA/first.json" | python -m scripts.audit_checkpoint store "$MEDIA/next.json"
+```
+
+MATCH는 동일, APPENDED는 기존 순번까지 일치하고 이후 정상 추가다. TAIL_MISSING은 기준보다 짧은 정상 체인, MISMATCH는 체인 또는 해당 순번 해시 불일치다. NO_BASELINE·INVALID_BASELINE·파일 없음·명령 실패도 통과가 아니다. 실패하면 원본과 기존 매체를 보존하고 담당자에게 인계한다. issue로 재설정하지 않는다. 최초 기준 이전 조작, 최신 기준 이후 추가됐다 사라진 행, 기준 매체까지 교체할 수 있는 관리자, 허위 신규 행은 검출을 보장하지 않는다. 점검 주기와 매체 보관·인계는 현장에서 결정한다.

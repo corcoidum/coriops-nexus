@@ -128,6 +128,16 @@ def main() -> None:
                             "--username", USERNAME, "--display-name", "테스트 담당자", "--roles", "DOCTOR,PRIVACY_OFFICER"],
                            cwd=ROOT, env=env, input=f"{password}\n{password}\n", text=True, check=True)
             verify(client, password, exports)
+            def checkpoint(action, baseline=""):
+                return subprocess.run([*compose, "run", "--rm", "-T", "--no-deps", "audit", action],
+                                      cwd=ROOT, env=env, text=True, input=baseline,
+                                      capture_output=True, check=True).stdout.strip()
+            baseline = checkpoint("issue")
+            if checkpoint("compare", baseline) != "MATCH":
+                raise RuntimeError("외부 기준 대조 실패")
+            client.check("/dashboard", 200)
+            if checkpoint("compare", baseline) != "APPENDED":
+                raise RuntimeError("외부 기준 이후 정상 추가 대조 실패")
         except Exception:
             # 정리하면 컨테이너와 함께 서버 오류 기록도 사라지므로, 실패 원인을 먼저 남긴다.
             subprocess.run([*compose, "logs", "--no-color", "--tail", "200"], cwd=ROOT, env=env, check=False)

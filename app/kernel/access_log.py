@@ -107,13 +107,16 @@ class AccessLogger:
         columns = [access_logs.c[name] for name in LogRow.__dataclass_fields__]
         return [LogRow(*row) for row in connection.execute(query.with_only_columns(*columns))]
 
-    def verify(self) -> dict:
-        """처음부터 끝까지 다시 계산한다. 끊긴 곳이 있으면 그 순번을 알려준다."""
+    def verify(self, *, anchors: dict[int, str] | None = None) -> dict:
+        """한 SELECT로 전체 체인을 다시 계산하고, 지정 순번의 외부 해시도 대조한다."""
         prev, expected_seq, count, last = GENESIS, 1, 0, None
         with database_connection(self._engine) as connection:
-            for row in self._rows(connection, select(access_logs).order_by(access_logs.c.sequence_no)):
-                data = row.__dict__
-                if row.sequence_no != expected_seq or row.prev_hash != prev or row_hash(data) != row.hash:
+            columns = [access_logs.c[name] for name in LogRow.__dataclass_fields__]
+            query = select(*columns).order_by(access_logs.c.sequence_no).execution_options(yield_per=500)
+            for values in connection.execute(query):
+                row = LogRow(*values)
+                if (row.sequence_no != expected_seq or row.prev_hash != prev or row_hash(row.__dict__) != row.hash
+                        or (anchors and row.sequence_no in anchors and anchors[row.sequence_no] != row.hash)):
                     return {"ok": False, "broken_at": row.sequence_no, "count": count, "last": last}
                 prev, expected_seq, count, last = row.hash, expected_seq + 1, count + 1, row
         return {"ok": True, "broken_at": None, "count": count, "last": last}

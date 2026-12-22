@@ -839,3 +839,37 @@ def test_https_rehearsal_checks_source_before_login_and_logs_denials(parts, clea
         assert response.status_code == 303
         assert all(flag in response.headers["set-cookie"].lower() for flag in ("secure", "httponly", "samesite=strict"))
         assert logs(clean)[-1].client_ip == pc
+
+
+def test_external_checkpoint_uses_verified_prefix_without_personal_fields(clean, clock, tmp_path):
+    from app.kernel.database import transaction
+    from scripts.audit_checkpoint import compare, issue, parse, store
+
+    logger = AccessLogger(clean, clock)
+    assert compare(logger, "") == "NO_BASELINE"
+    with pytest.raises(ValueError):
+        issue(logger)
+    args = dict(actor_id=None, actor_label="합성담당", client_ip="127.0.0.1", action="VIEW",
+                target_type="test", subjects=["T-0012"])
+    logger.record(**args)
+    baseline = issue(logger)
+    assert set(parse(baseline)) == {"count", "last_hash"}
+    assert all(value not in baseline for value in ("합성담당", "127.0.0.1", "T-0012", "VIEW"))
+    target = tmp_path / "first.json"
+    store(target, baseline)
+    assert compare(logger, target.read_text()) == "MATCH"
+    with pytest.raises(FileExistsError):
+        store(target, baseline)
+    logger.record(**args)
+    assert compare(logger, baseline) == "APPENDED"
+    assert compare(logger, compare(logger, baseline, advance=True)) == "MATCH"
+    # 합성 트랜잭션에서 3번째 행까지 고정한 뒤 2행 상태로 되돌려 끝부분 누락을 재현한다.
+    with pytest.raises(RuntimeError, match="synthetic rollback"):
+        with transaction(clean):
+            logger.record(**args)
+            later = issue(logger)
+            raise RuntimeError("synthetic rollback")
+    assert compare(logger, later) == "TAIL_MISSING"
+    assert compare(logger, baseline.replace('"count": 1', '"count": 2')) == "MISMATCH"
+    for invalid in ("{}", "null", "broken", '{"count":true,"last_hash":"x"}'):
+        assert compare(logger, invalid) == "INVALID_BASELINE"

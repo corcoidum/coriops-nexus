@@ -34,6 +34,20 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
+  audit:
+    profiles: [audit]
+    image: ${COMPOSE_PROJECT_NAME}-ledger:local
+    pull_policy: never
+    environment:
+      PGHOST: ledger-db
+      PGDATABASE: coriops
+      PGUSER: nexus_backup
+      PGPASSWORD: ${CORIOPS_BACKUP_PASSWORD:?백업 암호 필요}
+    entrypoint: [python, -m, scripts.audit_checkpoint]
+    networks: [ledger-internal]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
   ledger:
     build:
       context: .
