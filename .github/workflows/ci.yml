@@ -65,7 +65,7 @@ jobs:
       - name: 합성 DB 암호화 백업·복원 리허설
         run: python scripts/verify_backup.py
 
-  # 원내 서버는 Windows다. DB 없이 도는 PDF 추출 시험만 Windows에서 돌린다(PostgreSQL 서비스 컨테이너 미지원).
+  # 원내 서버는 Windows다. DB 없이 도는 PDF 추출과 호스트 경로 시험을 Windows에서 돌린다(PostgreSQL 서비스 컨테이너 미지원).
   pdf-windows:
     runs-on: windows-latest
     timeout-minutes: 15
@@ -78,5 +78,5 @@ jobs:
           cache-dependency-path: pyproject.toml
       - name: 의존성 설치
         run: python -m pip install '.[test]'
-      - name: PDF 추출 시험 (pytest, DB 없음)
-        run: python -m pytest -q tests/pdf_worker
+      - name: PDF 추출·호스트 출력 경로 시험 (pytest, DB 없음)
+        run: python -m pytest -q tests/pdf_worker tests/host

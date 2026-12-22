@@ -42,7 +42,13 @@ def issue(logger) -> str:
     return json.dumps({"count": result["count"], "last_hash": result["last"].hash})
 
 
-def store(path: Path, raw: str) -> None:
+def store(path: Path, raw: str, approval: Path) -> None:
+    from app.kernel.export_path import local_directory
+    from scripts.ledger_start import ROOT, approved_folder
+
+    folder = local_directory(path.parent, ())
+    if folder.is_relative_to(approved_folder(approval)) or folder.is_relative_to(ROOT):
+        raise ValueError("CHECKPOINT_NOT_ISOLATED")
     payload = json.dumps(parse(raw)) + "\n"
     # 관리자가 통제하는 독립 매체에서만 새 파일로 보관한다.
     with open(path, "x", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, 0o600)) as file:
@@ -55,10 +61,12 @@ def main() -> int:
     commands.add_parser("issue")
     commands.add_parser("compare")
     commands.add_parser("advance")
-    commands.add_parser("store").add_argument("path", type=Path)
+    writer = commands.add_parser("store")
+    writer.add_argument("path", type=Path)
+    writer.add_argument("--approval", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "store":
-        store(args.path, sys.stdin.read())
+        store(args.path, sys.stdin.read(), args.approval)
         return 0
 
     from sqlalchemy import create_engine, text

@@ -138,7 +138,7 @@ def test_task_close_is_audited_atomic_and_role_checked(parts, clock, monkeypatch
 ])
 def test_audit_failure_rolls_back_business_tasks_and_outputs(parts, clean, tmp_path, monkeypatch, operation, target):
     app, auth, logger, service = parts
-    make_staff(auth, "atomicdoctor", ["DOCTOR"])
+    actor = make_staff(auth, "atomicdoctor", ["DOCTOR"])
     day = date(2026, 11, 5)
     entry_ids = []
     if operation not in {"register", "import"}:
@@ -206,6 +206,9 @@ def test_audit_failure_rolls_back_business_tasks_and_outputs(parts, clean, tmp_p
         failing = False
         retried = client.post(path, data={"csrf_token": csrf_token, **data}, follow_redirects=False)
         assert retried.status_code == 303
+        if operation.startswith("export"):
+            assert service._store.exports()[0].actor_id == actor
+            assert [r.actor_id for r in logs(clean) if r.action == "EXPORT"] == [actor]
         assert logger.verify()["ok"] and len(logs(clean)) > before_logs
         assert service.tasks.store.runs()[-1].status == "SUCCEEDED"
 
@@ -855,11 +858,17 @@ def test_external_checkpoint_uses_verified_prefix_without_personal_fields(clean,
     baseline = issue(logger)
     assert set(parse(baseline)) == {"count", "last_hash"}
     assert all(value not in baseline for value in ("합성담당", "127.0.0.1", "T-0012", "VIEW"))
+    exports = tmp_path / "exports"
+    exports.mkdir()
+    approval = tmp_path / "approved.txt"
+    approval.write_text(str(exports), encoding="utf-8")
+    with pytest.raises(ValueError, match="CHECKPOINT_NOT_ISOLATED"):
+        store(exports / "first.json", baseline, approval)
     target = tmp_path / "first.json"
-    store(target, baseline)
+    store(target, baseline, approval)
     assert compare(logger, target.read_text()) == "MATCH"
     with pytest.raises(FileExistsError):
-        store(target, baseline)
+        store(target, baseline, approval)
     logger.record(**args)
     assert compare(logger, baseline) == "APPENDED"
     assert compare(logger, compare(logger, baseline, advance=True)) == "MATCH"

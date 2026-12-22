@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import secrets
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import time
 from urllib.parse import urlencode
@@ -105,21 +106,20 @@ def verify(client: Client, password: str, export_dir: Path) -> None:
 def main() -> None:
     project = f"coriops-ledger-smoke-{uuid4().hex[:10]}"
     with TemporaryDirectory(prefix=project + "-") as temp:
-        directory = Path(temp)
+        directory = Path(temp).resolve()
         exports = directory / "exports"
         exports.mkdir(mode=0o700)
-        override = directory / "smoke.yml"
-        # Linux bind mount에 쓰는 계정을 호스트 실행자와 맞춘다. 출력 폴더 권한은 넓히지 않는다.
-        uid, gid = getattr(os, "getuid", lambda: 0)(), getattr(os, "getgid", lambda: 0)()
-        override.write_text(f'services:\n  ledger:\n    user: "{uid}:{gid}"\n', encoding="utf-8")
-        env = dict(os.environ, CORIOPS_APP_PASSWORD=secrets.token_hex(24), CORIOPS_BACKUP_PASSWORD=secrets.token_hex(24),
-               CORIOPS_DB_PASSWORD=secrets.token_hex(24), CORIOPS_EXPORT_HOST_DIR=str(exports))
+        approval = directory / "approved.txt"
+        approval.write_text(str(exports), encoding="utf-8")
+        env = dict(os.environ, COMPOSE_PROJECT_NAME=project, CORIOPS_APP_PASSWORD=secrets.token_hex(24),
+                   CORIOPS_BACKUP_PASSWORD=secrets.token_hex(24), CORIOPS_DB_PASSWORD=secrets.token_hex(24), CORIOPS_EXPORT_HOST_DIR=str(exports))
         empty_env = directory / "smoke.env"
         empty_env.touch()
         compose = ["docker", "compose", "--env-file", str(empty_env), "-p", project,
-                   "-f", "docker-compose.ledger.yml", "-f", str(override)]
+                   "-f", "docker-compose.ledger.yml"]
         try:
-            subprocess.run([*compose, "up", "--build", "-d", "--wait", "--wait-timeout", "120"],
+            subprocess.run([sys.executable, "-m", "scripts.ledger_start", "--approval", str(approval),
+                            "--env-file", str(empty_env)],
                            cwd=ROOT, env=env, check=True)
             client = Client()
             wait_for_login(client)
@@ -128,10 +128,12 @@ def main() -> None:
                             "--username", USERNAME, "--display-name", "테스트 담당자", "--roles", "DOCTOR,PRIVACY_OFFICER"],
                            cwd=ROOT, env=env, input=f"{password}\n{password}\n", text=True, check=True)
             verify(client, password, exports)
+
             def checkpoint(action, baseline=""):
                 return subprocess.run([*compose, "run", "--rm", "-T", "--no-deps", "audit", action],
                                       cwd=ROOT, env=env, text=True, input=baseline,
                                       capture_output=True, check=True).stdout.strip()
+
             baseline = checkpoint("issue")
             if checkpoint("compare", baseline) != "MATCH":
                 raise RuntimeError("외부 기준 대조 실패")

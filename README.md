@@ -26,7 +26,7 @@ docker compose -f docker-compose.prototype.yml --profile dashboard up -d --build
 
 브라우저: <http://127.0.0.1:8765/dashboard> · [대시보드 사용법](docs/manual-dashboard.md) · [내부 보안 유지 제안](docs/privacy/internal-security-proposal.md)
 
-**DB 저장 장부(A13):** 입력은 앱에서 하고 PostgreSQL이 원본이다. 기존 엑셀(Biopsy·CLO·Stool)은 가져오기·대조에, 엑셀 출력은 지정 원내 폴더에만 쓴다. `.env` 설정 후 `docker compose -f docker-compose.ledger.yml up -d --build` → <http://127.0.0.1:8766/dashboard> · [장부 앱 사용법](docs/ledger-app.md). DB 모드에서는 개인 계정 로그인·접속기록이 항상 켜진다(첫 계정: `python -m app.manage create-staff`). 원장 결재 전에는 합성 자료로만 시험한다.
+**DB 저장 장부(A13):** 입력은 앱에서 하고 PostgreSQL이 원본이다. 기존 엑셀(Biopsy·CLO·Stool)은 가져오기·대조에, 엑셀 출력은 지정 원내 폴더에만 쓴다. `.env` 설정 후 `python -m scripts.ledger_start --approval /관리경로/approved.txt` → <http://127.0.0.1:8766/dashboard> · [장부 앱 사용법](docs/ledger-app.md). DB 모드에서는 개인 계정 로그인·접속기록이 항상 켜진다(첫 계정: `python -m app.manage create-staff`). 원장 결재 전에는 합성 자료로만 시험한다.
 
 **검증 자료는 합성만 사용한다.** 메모리 시연은 재시작하면 초기화되고, DB 모드는 혈액을 포함한 장부·계정·처리·접속기록을 PostgreSQL에 저장한다. 실제 환자자료·원내 운영 전환에는 권한·보관·운영 검증이 별도로 필요하다. 아래 최초 Phase 설계 기록과 현재 구현을 구분한다. [17열 Excel 프로토타입](docs/excel-prototype.md)도 유지한다.
 
@@ -70,7 +70,7 @@ Get-Content -Encoding UTF8 .\ontology\coriops.yaml
 docker version
 ```
 
-합성 시연은 `docker-compose.prototype.yml`, DB 저장은 `docker-compose.ledger.yml`을 사용한다. DB 장부의 Alembic 0001~0005와 upgrade/downgrade 시험을 유지한다. 전체 검증 계획은 [검증 계획](docs/verification-plan.md)을 참고한다. 암호화 백업·복원은 [독립 합성 리허설](docs/backup-rehearsal.md)로 확인한다.
+합성 시연은 `docker-compose.prototype.yml`, DB 저장은 `docker-compose.ledger.yml`을 사용한다. DB 장부의 Alembic 0001~0006와 upgrade/downgrade 시험을 유지한다. 전체 검증 계획은 [검증 계획](docs/verification-plan.md)을 참고한다. 암호화 백업·복원은 [독립 합성 리허설](docs/backup-rehearsal.md)로 확인한다.
 
 ## 테스트 DB 보호
 
