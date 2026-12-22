@@ -13,6 +13,7 @@ from io import BytesIO
 from pathlib import Path
 import re
 import zipfile
+from xml.etree.ElementTree import ParseError
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
@@ -44,6 +45,13 @@ ISSUE_LABELS = {
     "IDENTITY_MISMATCH": "접수번호는 같지만 환자·검사 정보가 다름(가져오지 않음)",
     "MISSING_HEADER": "필수 열 없음(시트 전체 건너뜀)",
     "TOO_MANY_ROWS": "행 수 초과(시트 전체 건너뜀)",
+    "REVIEW_RESULT": "결과·특이소견 표기 확인 필요",
+    "OUTSIDE": "검사일이 선택 기간 밖임",
+    "UNREADABLE_CELL": "수식 또는 오류 셀 확인 필요",
+    "DUPLICATE_HEADER": "같은 항목의 열이 여러 개임",
+    "OTHER_LEDGER": "선택한 장부와 열 구성이 다름",
+    "INCOMPLETE_HEADER": "대조할 열 없음",
+    "AMBIGUOUS": "DB 후보 중복 또는 이미 대조된 건",
     "DUPLICATE_IN_FILE": "파일 안 중복 행(첫 행만 사용)",
 }
 
@@ -159,6 +167,10 @@ class RowDraft:
     def result_notation(self) -> str:
         return ", ".join(f.display() for f in self.findings) if self.findings else self.result_code
 
+    @property
+    def key(self) -> tuple:
+        return (self.report_ref,) if self.report_ref else (self.chart_no, self.exam_date, self.procedure_type)
+
     def normalized(self) -> tuple:
         """가져오기 digest용. 행 위치·시트 이름은 넣지 않는다."""
         return (self.kind, self.chart_no, self.exam_date.isoformat(), self.report_ref, self.procedure_type,
@@ -193,7 +205,7 @@ def _text(value) -> str:
     return ILLEGAL_CHARACTERS_RE.sub("", str(value)).strip()
 
 
-def _date(value) -> date | None:
+def _date(value, *, strict: bool = False) -> date | None:
     if value is None or value == "":
         return None
     if isinstance(value, datetime):
@@ -201,6 +213,9 @@ def _date(value) -> date | None:
     if isinstance(value, date):
         return value
     text = _text(value).rstrip(".")
+    # strptime은 구분자 없는 7자리도 임의로 월·일로 나눈다. 대조에서는 추정하지 않는다.
+    if strict and text.isdigit() and len(text) != 8:
+        raise ValueError
     for fmt in DATE_FORMATS:
         try:
             return datetime.strptime(text, fmt).date()
@@ -224,26 +239,35 @@ class LedgerReader:
         self.config = config
         self.codebook = codebook
 
-    def read(self, data: bytes, today: date, kind: str | None = None) -> ParsedWorkbook:
+    def read(self, data: bytes, today: date, kind: str | None = None, *,
+             period: tuple[date, date] | None = None) -> ParsedWorkbook:
         """kind를 주면 시트 이름과 관계없이 모든 시트를 그 종류로 읽는다(장부별 파일, A27).
-        그때 필수 열이 없는 시트(요약표 등)는 읽지 않은 시트로만 보고한다."""
+        기간 대조는 다른 장부로 명시된 시트를 빼고, 필수 열이 없는 시트도 오류로 보고한다."""
         try:
-            workbook = load_workbook(BytesIO(data), read_only=True, data_only=True)
-        except (zipfile.BadZipFile, KeyError, OSError, ValueError, TypeError):
+            workbook = load_workbook(BytesIO(data), read_only=True, data_only=period is None)
+        except (zipfile.BadZipFile, KeyError, OSError, ValueError, TypeError, ParseError, EOFError):
             raise WorkbookError("엑셀(.xlsx) 파일을 읽을 수 없습니다. 암호가 걸려 있으면 해제한 사본을 올려 주세요.") from None
         sheet_kinds = {name.casefold(): kind for kind, meta in self.config.kinds.items() for name in meta["sheet_names"]}
         result = ParsedWorkbook(sheets=[], issues=[], other_sheets=[])
         try:
             for worksheet in workbook.worksheets:
-                sheet_kind = kind or sheet_kinds.get(worksheet.title.strip().casefold())
+                named_kind = sheet_kinds.get(worksheet.title.strip().casefold())
+                if period and named_kind and named_kind != kind:
+                    result.other_sheets.append(worksheet.title)
+                    continue
+                sheet_kind = kind or named_kind
                 sheet = None if sheet_kind is None else self._read_sheet(
-                    worksheet, sheet_kind, today, result.issues, optional=kind is not None)
+                    worksheet, sheet_kind, today, result.issues, optional=kind is not None and not period, period=period)
                 if sheet is None:
                     result.other_sheets.append(worksheet.title)
                     continue
                 result.sheets.append(sheet)
+        except (zipfile.BadZipFile, KeyError, OSError, ValueError, TypeError, ParseError, EOFError, IndexError):
+            raise WorkbookError("시트 형식을 읽을 수 없습니다. 엑셀 파일을 확인해 주세요.") from None
         finally:
             workbook.close()
+        if period and not result.sheets:
+            raise WorkbookError("선택한 장부와 일치하는 시트가 없습니다. 장부와 파일을 확인해 주세요.")
         if not result.sheets:
             if kind:
                 raise WorkbookError("필수 열(검사일·차트번호·수진자명)이 있는 시트를 찾지 못했습니다. 첫 줄의 열 이름을 확인해 주세요.")
@@ -252,10 +276,13 @@ class LedgerReader:
         return result
 
     def _read_sheet(self, worksheet, kind: str, today: date, issues: list[Issue],
-                    optional: bool = False) -> SheetResult | None:
+                    optional: bool = False, period: tuple[date, date] | None = None) -> SheetResult | None:
         sheet = SheetResult(kind=kind, sheet=worksheet.title)
-        rows = worksheet.iter_rows(values_only=True)
-        header = next(rows, ())
+        if period:
+            # 작성 도구가 누락·축소한 시트 범위 때문에 실제 행을 놓치지 않는다.
+            worksheet.reset_dimensions()
+        rows = worksheet.iter_rows()
+        header = [cell.value for cell in next(rows, ())]
         mapping = self.config.header_to_field()
         columns: dict[int, str] = {}
         for index, raw in enumerate(header):
@@ -265,7 +292,10 @@ class LedgerReader:
             if name in self.config.ignored_headers:
                 sheet.ignored_headers.append(name)
             elif name in mapping:
-                columns.setdefault(index, mapping[name])
+                if period and mapping[name] in columns.values():
+                    issues.append(Issue(sheet.sheet, 0, "DUPLICATE_HEADER", FIELD_LABELS[mapping[name]]))
+                    sheet.skipped = True
+                columns[index] = mapping[name]
             else:
                 sheet.unknown_headers.append(name)
         present = set(columns.values())
@@ -276,6 +306,18 @@ class LedgerReader:
             issues.extend(Issue(sheet.sheet, 0, "MISSING_HEADER", label) for label in missing)
             sheet.skipped = True
             return sheet
+        if sheet.skipped:
+            return sheet
+        if period:
+            if kind == "CLO" and any(field in present for field in ("specimen_count", "sydney")):
+                issues.append(Issue(sheet.sheet, 0, "OTHER_LEDGER"))
+                sheet.skipped = True
+                return sheet
+            expected = ("sex", "result") if kind == "CLO" else (
+                "procedure_type", "report_ref", "specimen_count", "site", "entrusted_on", "registered_by",
+                "handed_by", "received_by", "reported_on", "result", "sydney")
+            issues.extend(Issue(sheet.sheet, 0, "INCOMPLETE_HEADER", FIELD_LABELS[f])
+                          for f in expected if f not in present)
         seen: set[tuple] = set()
         for row_no, values in enumerate(rows, start=2):
             if row_no - 1 > self.config.max_rows_per_sheet:
@@ -283,13 +325,18 @@ class LedgerReader:
                 sheet.rows.clear()
                 sheet.skipped = True
                 return sheet
-            cells = {name: values[index] for index, name in columns.items() if index < len(values)}
+            if period and any(values[i].data_type in ("f", "e") for i in columns if i < len(values)):
+                issues.append(Issue(sheet.sheet, row_no, "UNREADABLE_CELL"))
+                continue
+            cells = {name: values[index].value for index, name in columns.items() if index < len(values)}
             if all(_text(value) == "" for value in cells.values()):
                 continue
-            draft = self._row(kind, sheet.sheet, row_no, cells, today, issues)
+            draft = self._row(kind, sheet.sheet, row_no, cells, today, issues, period=period)
             if draft is None:
                 continue
-            key = (draft.report_ref,) if draft.report_ref else (draft.chart_no, draft.exam_date, draft.procedure_type)
+            if period and (draft.review_codes or any(not f.registered for f in draft.findings)):
+                issues.append(Issue(sheet.sheet, row_no, "REVIEW_RESULT"))
+            key = draft.key
             if key in seen:
                 issues.append(Issue(sheet.sheet, row_no, "DUPLICATE_IN_FILE"))
                 continue
@@ -297,7 +344,7 @@ class LedgerReader:
             sheet.rows.append(draft)
         return sheet
 
-    def _row(self, kind, sheet, row_no, cells, today, issues) -> RowDraft | None:
+    def _row(self, kind, sheet, row_no, cells, today, issues, *, period: tuple[date, date] | None) -> RowDraft | None:
         def bad(field_name: str, code: str = "INVALID_VALUE"):
             issues.append(Issue(sheet, row_no, code, FIELD_LABELS[field_name]))
 
@@ -305,9 +352,12 @@ class LedgerReader:
         chart_no = _text(cells.get("chart_no"))
         name = _text(cells.get("patient_name"))
         try:
-            exam_date = _date(cells.get("exam_date"))
+            exam_date = _date(cells.get("exam_date"), strict=period is not None)
         except ValueError:
             bad("exam_date", "INVALID_REQUIRED")
+            return None
+        if period and exam_date and not period[0] <= exam_date <= period[1]:
+            bad("exam_date", "OUTSIDE")
             return None
         for field_name, value in (("chart_no", chart_no), ("patient_name", name), ("exam_date", exam_date)):
             if not value:
@@ -324,7 +374,7 @@ class LedgerReader:
         # 선택 값: 형식이 틀리면 비워서 가져오고 검토 목록에 남긴다.
         for field_name in ("entrusted_on", "reported_on"):
             try:
-                setattr(draft, field_name, _date(cells.get(field_name)))
+                setattr(draft, field_name, _date(cells.get(field_name), strict=period is not None))
             except ValueError:
                 bad(field_name)
         try:
@@ -381,6 +431,9 @@ class LedgerReader:
             except NotationError:
                 draft.review_codes.append("SYDNEY_UNPARSED")
 
+        # 기간 대조는 원본의 빈 위탁일·회신일을 가져오기 규칙으로 채우지 않는다.
+        if period:
+            return draft
         # 회신날짜 열이 없는 장부(CLO 대장)는 결과가 적힌 행의 결과 날짜를 검사일로 본다(A27).
         if (draft.reported_on is None and (draft.result_code or draft.findings)
                 and self.config.kind_ledger(kind).get("result_date_default") == "exam_date"):

@@ -27,7 +27,7 @@ from app.modules.endoscopy_pathology.ledger_db import PostgresStore, database_ur
 from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
 from app.modules.screening_lab.dashboard import LabDashboardService
 from app.modules.screening_lab.store import PostgresLabStore
-from ledger_helpers import FixedClock, biopsy_row, workbook_bytes
+from ledger_helpers import FixedClock, biopsy_row, period_book, workbook_bytes
 
 ROOT = Path(__file__).resolve().parents[2]
 PASSWORD = "합성-비밀번호-0001"
@@ -1124,3 +1124,67 @@ def test_external_checkpoint_uses_verified_prefix_without_personal_fields(clean,
     assert compare(logger, baseline.replace('"count": 1', '"count": 2')) == "MISMATCH"
     for invalid in ("{}", "null", "broken", '{"count":true,"last_hash":"x"}'):
         assert compare(logger, invalid) == "INVALID_BASELINE"
+
+
+@pytest.mark.parametrize("ledger", ["tissue", "clo"])
+def test_reconcile_inclusive_range_across_months_and_audit(parts, ledger):
+    app, auth, logger, service = parts
+    make_staff(auth, "compareoffice", ["ADMIN"])
+    make_staff(auth, "comparenurse", ["NURSE"])
+    days = [date(2026, 10, 31) + timedelta(days=i) for i in range(3)]
+    rows = [biopsy_row(day, f"T80000{i}", f"T-800{i}", "합성대조", reported=day) if ledger == "tissue"
+            else [day, f"T-800{i}", "합성대조", "F", "+"] for i, day in enumerate(days)]
+    content = period_book(ledger, rows)
+    assert service.commit_import(service.preview_import(content, ledger)) == 3
+    before = service._store.entries()
+    for lost in ([0, 1, 2], [0], [1], [2], []):
+        # 경계 날짜를 포함해 하루의 전 행이 없어져도 대상 기간은 달라지지 않는다.
+        remaining = [r for i, r in enumerate(rows) if i not in lost]
+        result = service.reconcile(period_book(ledger, remaining[:1], remaining[1:]), ledger, days[0], days[2])
+        assert {item["entry"].exam_date for item in result["missing"]} == {days[i] for i in lost}
+        assert (result["db_total"], result["same_total"], result["missing_total"]) == (3, 3 - len(lost), len(lost))
+        assert result["new_total"] == result["difference_total"] == 0
+        assert not result["incomplete"]
+
+    data = {"ledger": ledger, "start": days[0].isoformat(), "end": days[0].isoformat()}
+    files = {"ledger_file": ("합성.xlsx", period_book(ledger, []))}
+    with client_for(app) as client:
+        login(client, "comparenurse")
+        assert client.post("/ledger/reconcile", data={**data, "csrf_token": csrf(client)}, files=files).status_code == 403
+    with client_for(app) as client:
+        login(client, "compareoffice")
+        data["csrf_token"] = csrf(client)
+        page = client.post("/ledger/reconcile", data=data, files=files)
+        assert page.status_code == 200 and "DB에만 1건" in page.text and "합성대조" not in page.text
+        assert '/ledger/import/commit' not in page.text and 'name="token"' not in page.text
+        entry = next(e for e in before if e.exam_date == days[0])
+        path = "/dashboard" if ledger == "tissue" else "/clo"
+        link = f"{path}?selected_id={entry.id}"
+        assert link in page.text and "합성대조" in client.get(link).text
+        assert [(log.action, log.subject_ref) for log in logs(service.engine)
+                if log.target_type == "excel_reconcile"] == [("LIST", "T-8000")]
+    assert service._store.entries() == before
+
+
+def test_blood_recovery_previous_month_duplicate_and_recheck(parts, clock):
+    _, _, _, service = parts
+    lab = LabDashboardService(clock=clock, store=PostgresLabStore(service.engine))
+    original = date(2026, 10, 31)
+    intake = dict(chart_no="T-8800", patient_name="합성보충", received_date=original,
+                  exam_kinds=["일반검진6종"], registered_by="테스트접수")
+    case_id = lab.register(**intake)
+    assert lab.register(**intake, intake_id=case_id) == case_id
+    assert not lab.paper_snapshot()["rows"]
+    report = dict(report_ref="T880001", report_date=date(2026, 11, 2), rows=[], qualitative={},
+                  no_flagged=True, entered_by="테스트입력")
+    lab.enter_result(case_id, **report)
+    from app.kernel.web import UserError
+    with pytest.raises(UserError) as error:
+        lab.enter_result(case_id, **{**report, "report_date": date(2026, 11, 3)})
+    assert error.value.status_code == 409
+    lab.check(case_id, "테스트재확인")
+    snapshot = lab.paper_snapshot(original, date(2026, 11, 5))
+    assert len(snapshot["rows"]) == 1 and len(snapshot["headers"]) == 13
+    values = snapshot["rows"][0]["values"]
+    assert (values[0], values[7], values[10]) == (original, None, report["report_date"])
+    assert snapshot["cases"][0].checked_by == "테스트재확인"

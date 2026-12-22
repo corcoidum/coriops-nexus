@@ -69,3 +69,18 @@ def standard_workbook() -> bytes:
         clo=[short_row(date(2026, 10, 20), "", "H-0002", "가져온환자이", result="+", reported=date(2026, 10, 21))],
         stool=[short_row(date(2026, 10, 21), "T9900001", "H-0006", "가져온환자육", result="-", reported=date(2026, 10, 23))],
     )
+
+
+def period_book(ledger: str, *sheets: list, headers: bool = True) -> bytes:
+    """월별 시트를 합친 단일 장부. 제목 행만 있는 시트와 완전히 빈 시트를 구분한다."""
+    book = Workbook()
+    for index, rows in enumerate(sheets):
+        sheet = book.create_sheet() if index else book.active
+        sheet.title = f"합성{index + 1}"
+        if headers:
+            sheet.append(BIOPSY_HEADERS if ledger == "tissue" else ["검사일", "차트번호", "수진자명", "성별", "CLO결과"])
+        for row in rows:
+            sheet.append(row)
+    data = BytesIO()
+    book.save(data)
+    return data.getvalue()

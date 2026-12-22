@@ -8,7 +8,7 @@ CLO는 원내 판정이라 인계가 없고, 결과를 기록하면 종결한다
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
@@ -719,7 +719,7 @@ class ManualDashboardService:
     # ---------- 엑셀 가져오기·대조
 
     @staticmethod
-    def _diff(draft: RowDraft, entry: LedgerEntry) -> list[str]:
+    def _diff(draft: RowDraft, entry: LedgerEntry, *, reconcile: bool) -> list[str]:
         pairs = [
             ("접수번호", draft.report_ref, entry.report_ref),
             ("결과보고일", draft.reported_on, entry.reported_on),
@@ -729,9 +729,19 @@ class ManualDashboardService:
             ("검사위치", draft.site, entry.site),
             ("위탁일", draft.entrusted_on, entry.entrusted_on),
         ]
+        if reconcile:
+            if draft.kind == "CLO":
+                # 원내 5열에는 회신날짜가 없다. 검사일과 실제 결과 입력일을 혼동하지 않는다.
+                pairs = [("성별", draft.sex, entry.sex), ("CLO결과", draft.result_code, entry.result_code)]
+            else:
+                pairs.extend([("검사종류", draft.procedure_type, entry.procedure_type),
+                              ("접수인", draft.registered_by, entry.registered_by),
+                              ("인계인", draft.handed_by, entry.handed_by),
+                              ("인수인", draft.received_by, entry.received_by)])
         return [label for label, left, right in pairs if (left or right) and left != right]
 
-    def _classify(self, parsed: ParsedWorkbook, existing: list[LedgerEntry]) -> tuple[dict, list[RowDraft]]:
+    def _classify(self, parsed: ParsedWorkbook, existing: list[LedgerEntry], *,
+                  reconcile: bool = False) -> tuple[dict, list[RowDraft]]:
         by_ref = {(e.kind, e.report_ref): e for e in existing if e.report_ref}
         by_natural: dict[tuple, list[LedgerEntry]] = defaultdict(list)
         for entry in existing:
@@ -739,10 +749,29 @@ class ManualDashboardService:
         names = {e.chart_no: e.patient_name for e in existing}
         sheets, differences, missing, new_rows = [], [], [], []
         issues = list(parsed.issues)
+        issue_counts = Counter((i.sheet, i.code) for i in issues)
+        # 같은 장부의 월별 시트를 합쳐 DB 한 건을 한 번만 센다.
+        matched: set[UUID] = set()
+        seen: set[tuple] = set()
         for sheet in parsed.sheets:
-            counts = {"new": 0, "same": 0, "different": 0, "invalid": 0, "missing": 0}
-            matched: set[UUID] = set()
+            counts = {
+                "new": 0, "same": 0, "different": 0,
+                "invalid": sum(issue_counts[sheet.sheet, code] for code in (
+                    "REQUIRED_MISSING", "INVALID_REQUIRED", "NAME_MISMATCH", "UNREADABLE_CELL")),
+                "errors": sum(issue_counts[sheet.sheet, code] for code in (
+                    "INVALID_REQUIRED", "INVALID_VALUE", "UNREADABLE_CELL")),
+                "duplicates": issue_counts[sheet.sheet, "DUPLICATE_IN_FILE"],
+                "outside": issue_counts[sheet.sheet, "OUTSIDE"],
+            }
+            if not reconcile:
+                matched.clear()
             for draft in sheet.rows:
+                if reconcile:
+                    if draft.key in seen:
+                        issues.append(Issue(sheet.sheet, draft.row, "DUPLICATE_IN_FILE"))
+                        counts["duplicates"] += 1
+                        continue
+                    seen.add(draft.key)
                 if draft.chart_no in names and names[draft.chart_no] != draft.patient_name:
                     issues.append(Issue(sheet.sheet, draft.row, "NAME_MISMATCH", "수진자명"))
                     counts["invalid"] += 1
@@ -755,58 +784,92 @@ class ManualDashboardService:
                     counts["invalid"] += 1
                     continue
                 if match is None:
-                    match = next((e for e in by_natural[(draft.kind, draft.chart_no, draft.exam_date)]
-                                  if e.id not in matched and (not draft.procedure_type or not e.procedure_type
-                                                              or e.procedure_type == draft.procedure_type)
-                                  and (not e.report_ref or not draft.report_ref)), None)
+                    candidates = [e for e in by_natural[(draft.kind, draft.chart_no, draft.exam_date)]
+                                  if (not draft.procedure_type or not e.procedure_type
+                                      or e.procedure_type == draft.procedure_type)
+                                  and (not e.report_ref or not draft.report_ref)]
+                    if reconcile and len(candidates) > 1:
+                        issues.append(Issue(sheet.sheet, draft.row, "AMBIGUOUS"))
+                        counts["invalid"] += 1
+                        continue
+                    match = next((e for e in candidates if reconcile or e.id not in matched), None)
+                if reconcile and match is not None and match.id in matched:
+                    issues.append(Issue(sheet.sheet, draft.row, "AMBIGUOUS"))
+                    counts["invalid"] += 1
+                    continue
                 if match is None:
                     counts["new"] += 1
                     new_rows.append(draft)
                     continue
                 matched.add(match.id)
-                fields = self._diff(draft, match)
+                fields = self._diff(draft, match, reconcile=reconcile)
                 if fields:
                     counts["different"] += 1
-                    differences.append({"sheet": sheet.sheet, "row": draft.row, "entry": match, "fields": fields})
+                    differences.append({"sheet": sheet.sheet, "row": draft.row, "entry": match,
+                                        "path": self._config.ledger_path(match.kind), "fields": fields})
                 else:
                     counts["same"] += 1
-            counts["invalid"] += sum(1 for i in parsed.issues if i.sheet == sheet.sheet and i.row and i.code in
-                                     ("REQUIRED_MISSING", "INVALID_REQUIRED", "NAME_MISMATCH"))
-            if sheet.rows:
-                first, last = min(d.exam_date for d in sheet.rows), max(d.exam_date for d in sheet.rows)
-                for entry in existing:
-                    if entry.kind == sheet.kind and entry.id not in matched and first <= entry.exam_date <= last:
-                        counts["missing"] += 1
-                        missing.append({"sheet": sheet.sheet, "entry": entry})
             sheets.append({"kind": sheet.kind, "sheet": sheet.sheet, "counts": counts, "skipped": sheet.skipped,
                            "ignored_headers": sheet.ignored_headers, "unknown_headers": sheet.unknown_headers,
-                           "review": sum(1 for d in sheet.rows if d.review_codes)})
+                           "review": sum(1 for d in sheet.rows if d.review_codes or any(not f.registered for f in d.findings))})
+        if reconcile:
+            missing = [{"entry": e, "path": self._config.ledger_path(e.kind)} for e in existing if e.id not in matched]
         summary = {
             "sheets": sheets, "other_sheets": parsed.other_sheets,
             "issues": sorted(issues, key=lambda i: (i.sheet, i.row))[:PREVIEW_LIST_MAX], "issue_total": len(issues),
             "differences": differences[:PREVIEW_LIST_MAX], "difference_total": len(differences),
             "missing": missing[:PREVIEW_LIST_MAX], "missing_total": len(missing), "new_total": len(new_rows),
         }
+        if reconcile:
+            db_keys = Counter((e.report_ref,) if e.report_ref else (e.chart_no, e.exam_date, e.procedure_type)
+                              for e in existing)
+            db_duplicates = sum(n - 1 for n in db_keys.values())
+            summary.update(
+                db_duplicates=db_duplicates, db_total=len(existing), excel_total=len(new_rows) + len(matched),
+                same_total=len(matched) - len(differences),
+                new_locations=[(d.sheet, d.row, d.exam_date) for d in new_rows[:PREVIEW_LIST_MAX]],
+                incomplete=bool(issues or db_duplicates or parsed.other_sheets or any(
+                    s["skipped"] or s["review"] or s["unknown_headers"] for s in sheets)
+                    or any(e.needs_review for e in existing)),
+                db_review=sum(e.needs_review for e in existing), limit=PREVIEW_LIST_MAX,
+            )
         return summary, new_rows
+
+    def _read_excel(self, data: bytes, ledger: str, period: tuple[date, date] | None = None) -> ParsedWorkbook:
+        kind = None
+        if ledger:
+            kinds = self._ledger_kinds(ledger)
+            if len(kinds) != 1:
+                raise DashboardError("시트 이름으로 구분해 올려 주세요.", 422)
+            kind = kinds[0]
+        if not data:
+            raise DashboardError("엑셀 파일을 선택해 주세요.", 422)
+        if len(data) > self._security.max_upload_bytes:
+            raise DashboardError("파일이 너무 큽니다. 5MB 이하로 올려 주세요.", 413)
+        try:
+            return self._reader.read(data, self._today(), kind, period=period)
+        except WorkbookError as error:
+            raise DashboardError(str(error), 422) from None
+
+    def reconcile(self, data: bytes, ledger: str, start: date | None, end: date | None) -> dict:
+        """대조는 양쪽에 같은 검사일 범위를 적용한다. 저장용 미리보기나 토큰을 만들지 않는다."""
+        if ledger not in ("tissue", "clo"):
+            raise DashboardError("대조할 조직검체 장부 또는 CLO 대장을 선택해 주세요.", 422)
+        if start is None or end is None or start > end:
+            raise DashboardError("검사 시작일과 종료일을 빠짐없이 순서대로 입력해 주세요.", 422)
+        with self._lock:
+            parsed = self._read_excel(data, ledger, (start, end))
+            kinds = self._ledger_kinds(ledger)
+            existing = [e for e in self._store.entries() if e.kind in kinds and start <= e.exam_date <= end]
+            summary, _ = self._classify(parsed, existing, reconcile=True)
+            summary.update(start=start, end=end, ledger=ledger, label=self._config.ledgers[ledger]["label"])
+            return summary
 
     def preview_import(self, data: bytes, ledger: str = "") -> str:
         """업로드 엑셀을 메모리에서 읽어 DB와 대조한다. 아무것도 저장하지 않는다.
         ledger를 고르면 시트 이름과 관계없이 그 장부 파일로 읽는다(A27)."""
         with self._lock:
-            kind = None
-            if ledger:
-                kinds = self._ledger_kinds(ledger)
-                if len(kinds) != 1:
-                    raise DashboardError("시트 이름으로 구분해 올려 주세요.", 422)
-                kind = kinds[0]
-            if not data:
-                raise DashboardError("엑셀 파일을 선택해 주세요.", 422)
-            if len(data) > self._security.max_upload_bytes:
-                raise DashboardError("파일이 너무 큽니다. 5MB 이하로 올려 주세요.", 413)
-            try:
-                parsed = self._reader.read(data, self._today(), kind)
-            except WorkbookError as error:
-                raise DashboardError(str(error), 422) from None
+            parsed = self._read_excel(data, ledger)
             summary, new_rows = self._classify(parsed, self._store.entries())
             token = secrets.token_urlsafe(24)
             # 미리보기는 1개만 메모리에 둔다. 새로 올리면 이전 것은 버린다.
