@@ -15,6 +15,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PgUUID, insert as pg_insert
 from sqlalchemy.engine import Engine
 
+from app.kernel.security_db import staff
 from app.kernel.patients import PatientConflict, ensure_patient, patients
 from app.kernel.database import connection as database_connection, transaction as database_transaction
 
@@ -66,6 +67,7 @@ exports = Table(
     "ledger_exports", metadata,
     Column("id", PgUUID(as_uuid=True), primary_key=True),
     Column("exported_at", DateTime(timezone=True), nullable=False),
+    Column("actor_id", PgUUID(as_uuid=True), ForeignKey(staff.c.id)),
     Column("file_name", Text, nullable=False),
     Column("row_count", Integer, nullable=False),
     *_timestamps(),
@@ -315,7 +317,7 @@ class PostgresStore:
                 select(*columns).order_by(import_batches.c.committed_at))]
 
     def exports(self) -> list[ExportRecord]:
-        columns = [exports.c[name] for name in ("id", "exported_at", "file_name", "row_count")]
+        columns = [exports.c[name] for name in ("id", "exported_at", "file_name", "row_count", "actor_id")]
         with database_connection(self._engine) as connection:
             return [ExportRecord(*row) for row in connection.execute(
                 select(*columns).order_by(exports.c.exported_at))]
@@ -339,7 +341,7 @@ class PostgresStore:
                         created_at=import_batch.committed_at, updated_at=import_batch.committed_at))
                 if export:
                     connection.execute(insert(exports).values(
-                        id=export.id, exported_at=export.exported_at, file_name=export.file_name,
+                        id=export.id, actor_id=export.actor_id, exported_at=export.exported_at, file_name=export.file_name,
                         row_count=export.row_count, created_at=export.exported_at, updated_at=export.exported_at))
                 for entry in inserted:
                     parts = _parts(entry)

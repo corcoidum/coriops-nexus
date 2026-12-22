@@ -1,6 +1,6 @@
 # Ontology 데이터 사전
 
-> 원천: `ontology/coriops.yaml` · SHA-256 `c65e6059f4f9086321f4652afe28af048c4c035e28e565cfc06bcee17df23933`
+> 원천: `ontology/coriops.yaml` · SHA-256 `e502a1b235c75404f8ad39a7510a0f7beec700337dcc8d6a21572c4f714f7e39`
 > `python scripts/gen_docs.py`가 만든 문서다. 직접 고치지 말고 YAML을 고친 뒤 다시 만든다.
 
 실제 운영 흐름(A04~A13)에 맞춘 정식 모델이다. `implemented`는 실제 테이블이 있고 시험(`tests/prototype/test_ontology.py`)이 열·타입·NULL·FK·UNIQUE 일치를 검사한다. `planned`는 표시된 단계에서 구현한다.
@@ -291,10 +291,11 @@
 | 필드 | 타입 | NULL | 제약 |
 |---|---|---|---|
 | exported_at | timestamptz | 금지 | — |
+| actor_id | uuid | 허용 | FK → Staff (performedBy) |
 | file_name | string | 금지 | — |
 | row_count | integer | 금지 | — |
 
-제약: CORIOPS_EXPORT_DIR 안의 새 파일만 / 링크·클라우드 동기화 경로 거부
+제약: CORIOPS_EXPORT_DIR 안의 새 파일만 / 링크·클라우드 동기화 경로 거부 / 신규 출력자 필수·기존 미상 유지 / 추가 전용
 
 ### ReportFinding
 

@@ -237,9 +237,9 @@ def import_commit(request: Request, service: Service, token: Annotated[str, Form
 @router.post("/ledger/export", dependencies=[Csrf])
 def export(request: Request, service: Service, ledger: Annotated[str, Form()] = "tissue",
            back: Annotated[str, Form()] = ""):
-    require(request, "excel.export")
+    actor = require(request, "excel.export")
     with service.transaction():
-        record = service.export(ledger)
+        record = service.export(ledger, actor_id=actor.staff_id)
         # 출력은 한 행: 건수와 함께 남기고, 파일명·시각은 출력 기록(ledger_exports)에 있다.
         audit(request, "EXPORT", "excel_export", count=record.row_count)
         if back == "ledger":
@@ -252,9 +252,10 @@ def export_followups(request: Request, service: Service, kind: Annotated[str, Fo
                      q: Annotated[str, Form()] = "", due: Annotated[str, Form()] = "",
                      due_from: Annotated[str, Form()] = "", due_to: Annotated[str, Form()] = "",
                      ledger: Annotated[str, Form()] = "tissue"):
-    require(request, "excel.export")
+    actor = require(request, "excel.export")
     with service.transaction():
-        record, subjects = service.export_followups(kind, q, due, form_date(due_from), form_date(due_to), ledger)
+        record, subjects = service.export_followups(kind, q, due, form_date(due_from), form_date(due_to), ledger,
+                                                   actor_id=actor.staff_id)
         # 대상자 목록은 이름이 그대로 들어가므로 환자별로 기록한다.
         audit(request, "EXPORT", "followup_list", subjects=subjects, count=record.row_count)
         return redirect(service.ledger_path(ledger), stage="FOLLOWUP", kind=kind, q=q, due=due, due_from=due_from, due_to=due_to,
@@ -275,9 +276,10 @@ def paper(request: Request, service: Service, form: str = "specimen", date_from:
 @router.post("/ledger/paper/export", dependencies=[Csrf])
 def paper_export(request: Request, service: Service, form: Annotated[str, Form()] = "specimen",
                  date_from: Annotated[str, Form()] = "", date_to: Annotated[str, Form()] = ""):
-    require(request, "excel.export")
+    actor = require(request, "excel.export")
     with service.transaction():
-        record, subjects = service.export_paper(form, form_date(date_from), form_date(date_to))
+        record, subjects = service.export_paper(form, form_date(date_from), form_date(date_to),
+                                               actor_id=actor.staff_id)
         # 종이 대장 양식에는 이름이 그대로 들어가므로 환자별로 기록한다.
         audit(request, "EXPORT", "paper_ledger", subjects=subjects, count=record.row_count)
         return redirect("/ledger/paper", form=form, date_from=date_from, date_to=date_to, notice="paper_exported")

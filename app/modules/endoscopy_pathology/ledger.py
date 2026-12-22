@@ -8,6 +8,7 @@ from hashlib import sha256
 from importlib.resources import files
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 from typing import Iterable, Mapping
 
@@ -17,6 +18,8 @@ from openpyxl.formatting.rule import CellIsRule
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 import yaml
+
+from app.kernel.database import on_rollback
 
 
 type RecordKey = tuple[str, str]
@@ -218,13 +221,30 @@ def merge_records(
     return MergeResult(appended, unchanged, tuple(issues), known)
 
 
-def save_new_workbook(workbook: Workbook, path: Path) -> Path:
+def save_new_workbook(workbook: Workbook, path: Path, *, create_parent: bool = True) -> Path:
     """새 파일에만 저장한다. 검증·직렬화 실패와 기존 파일 덮어쓰기를 구분한다."""
     path = Path(path)
     content = BytesIO()
     workbook.save(content)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # xb는 기존 파일·심볼릭 링크가 있으면 실패하므로 원본을 덮어쓰지 않는다.
-    with path.open("xb") as destination:
-        destination.write(content.getvalue())
+    if create_parent:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    # 기존 파일과 링크는 거부한다. 실패 시 이번에 연 파일과 동일할 때만 정리한다.
+    with open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as destination:
+        created = os.fstat(destination.fileno())
+
+        def undo() -> None:
+            try:
+                if os.path.samestat(created, path.lstat()):
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+
+        on_rollback(undo)
+        try:
+            destination.write(content.getbuffer())
+            destination.flush()
+        except OSError:
+            destination.close()
+            undo()
+            raise
     return path

@@ -33,10 +33,15 @@ def main() -> None:
             raise SystemExit("EMPTY_DB_REQUIRED")
     command.upgrade(Config("alembic.ini"), "0005_lab_cases")
     backup_seed.main()
+    with admin.begin() as db:
+        db.exec_driver_sql("""INSERT INTO ledger_exports (id, exported_at, file_name, row_count, created_at, updated_at)
+            VALUES (gen_random_uuid(), now(), 'synthetic.xlsx', 1, now(), now())""")
     before = AccessLogger(admin).verify()
     prepare_db.main()
     prepare_db.main()
     with admin.begin() as db:
+        if db.scalar(text("SELECT count(*) FROM ledger_exports WHERE actor_id IS NULL")) != 1:
+            raise RuntimeError("LEGACY_EXPORT_CHANGED")
         db.exec_driver_sql("SET LOCAL ROLE nexus_migrator")
         db.exec_driver_sql("CREATE TABLE future_table (id int)")
         db.exec_driver_sql("CREATE FUNCTION future_function() RETURNS int LANGUAGE sql AS 'SELECT 1'")
@@ -45,6 +50,15 @@ def main() -> None:
     backup = create_engine("postgresql+psycopg://", connect_args={
         "user": "nexus_backup", "password": os.environ["CORIOPS_BACKUP_PASSWORD"]})
     for engine in (app, backup):
+        with engine.connect() as db:
+            for table in prepare_db.APPEND.split(", "):
+                # 트리거 오류와 구별해 실제 ACL 자체도 확인한다.
+                privileges = db.execute(text("""
+                    SELECT has_table_privilege(:table, 'SELECT'), has_table_privilege(:table, 'INSERT'),
+                           has_table_privilege(:table, 'UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES')
+                """), {"table": table}).one()
+                if tuple(privileges) != (True, engine is app, False):
+                    raise RuntimeError("WRONG_AUDIT_ACL")
         if AccessLogger(engine).verify() != before or not before["ok"] or before["count"] != 1:
             raise RuntimeError("AUDIT_NOT_PRESERVED")
         for statement in ("SET ROLE nexus_migrator", "SET ROLE backup_demo", "CREATE SCHEMA forbidden",
@@ -61,13 +75,14 @@ def main() -> None:
     denied(app, "SET ROLE nexus_backup")
     with admin.begin() as db:
         db.exec_driver_sql("REVOKE INSERT ON access_logs FROM nexus_app")
+    updated = False
     try:
         with transaction(app) as db:
-            db.exec_driver_sql("UPDATE lab_cases SET version=version+1")
+            updated = db.exec_driver_sql("UPDATE lab_cases SET version=version+1 RETURNING version").scalar_one() == 3
             AccessLogger(app).record(actor_id=None, actor_label="합성", client_ip="local",
                                      action="UPDATE", target_type="rollback")
     except DBAPIError as error:
-        if error.orig.sqlstate != "42501":
+        if not updated or error.orig.sqlstate != "42501":
             raise
     else:
         raise RuntimeError("MISSING_AUDIT_FAILURE")

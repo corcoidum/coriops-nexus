@@ -12,6 +12,7 @@ import pytest
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 
+from app.kernel.auth import AuthService
 from app.kernel.patients import metadata as patient_metadata
 from app.modules.endoscopy_pathology.ledger_db import (
     ConcurrentUpdate, PostgresStore, database_url, metadata, replace_entry,
@@ -44,6 +45,8 @@ def engine():
 @pytest.fixture
 def store(engine):
     with engine.begin() as connection:
+        # 합성 시험 사이에만 출력 이력의 추가 전용 트리거를 우회한다.
+        connection.execute(text("SET LOCAL session_replication_role = replica"))
         connection.execute(text("TRUNCATE " + ", ".join(TABLES) + " CASCADE"))
     return PostgresStore(engine)
 
@@ -127,13 +130,18 @@ def test_service_flow_persists_across_service_instances(store, tmp_path):
     service.handoff("테스트 접수자", "테스트 인계자", "테스트 수령인", 2)
     service.receive(entry_id, "T9700100", "TA#2(L)", "합성 위치")
     service.decide(entry_id, "required", date(2029, 11, 5))
-    service.export()
+    with pytest.raises(DashboardError, match="출력자"):
+        service.export()
+    actor = AuthService(store._engine, clock).create_staff("export-test", "합성출력자", ["ADMIN"],
+        "합성-비밀번호-0012", changed_by=None, reason="합성 시험")
+    service.export(actor_id=actor)
 
     reopened = ManualDashboardService(clock=clock, store=PostgresStore(store._engine), export_dir=tmp_path)
     snapshot = reopened.snapshot()
     assert snapshot["stages"][entry_id] == "FOLLOWUP"
     assert snapshot["pickup"]["handed_today"][0].receiver_name == "테스트 수령인"
     assert len(snapshot["exports"]) == 1
+    assert snapshot["exports"][0].actor_id == actor
     assert reopened.persistent is True
 
 
@@ -157,3 +165,15 @@ def test_paper_ledger_intake_saves_two_exams_for_one_patient(store, engine):
     assert [(saved[i].kind, saved[i].sex, saved[i].age) for i in ids] == [("BIOPSY", "F", 56), ("CLO", "F", 56)]
     with engine.connect() as connection:
         assert connection.execute(text("SELECT count(*) FROM patients")).scalar_one() == 1
+
+
+def test_new_export_actor_required_even_for_direct_sql(store, engine):
+    from sqlalchemy.exc import DBAPIError
+
+    with pytest.raises(IntegrityError, match="ck_export_actor"):
+        with engine.begin() as db:
+            db.execute(text("""INSERT INTO ledger_exports (id, exported_at, file_name, row_count, created_at, updated_at)
+                VALUES (gen_random_uuid(), now(), 'synthetic.xlsx', 1, now(), now())"""))
+    with pytest.raises(DBAPIError, match="APPEND_ONLY_TABLE"):
+        with engine.begin() as db:
+            db.execute(text("TRUNCATE ledger_exports"))

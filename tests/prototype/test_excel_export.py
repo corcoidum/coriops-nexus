@@ -25,6 +25,8 @@ def test_export_writes_one_new_file_with_tissue_sheets(tmp_path):
 
     files = list(tmp_path.iterdir())
     assert [f.name for f in files] == [record.file_name]
+    if os.name == 'posix':
+        assert files[0].stat().st_mode & 0o077 == 0
     assert record.file_name == "조직검체장부_20261105_100000.xlsx"
     workbook = load_workbook(files[0])
     # 조직검체 장부 사본이라 CLO(A27)·분변잠혈(A22) 시트는 없다. 각 대장에서 따로 출력한다.
@@ -110,3 +112,12 @@ def test_retention_counts_closed_rows_past_the_policy_without_deleting():
     assert retention["expired"] == 2  # 종결 2건(재검 불필요) — 자동 삭제하지 않는다
     assert retention["status"] == "REQUIRES_OWNER_AND_LEGAL_REVIEW"
     assert sum(service.snapshot(ledger=name)["total"] for name in ("tissue", "clo", "fobt")) == 14
+
+
+@pytest.mark.parametrize("name", ["OneDrive - 합성", "GOOGLE  Drive", "Dropbox", "CloudStorage", "iCloud", "MYBOX"])
+def test_app_rejects_sync_directory(tmp_path, name):
+    folder = tmp_path / name / "exports"
+    folder.mkdir(parents=True)
+    with pytest.raises(DashboardError):
+        make_service(folder).export()
+    assert list(folder.iterdir()) == []

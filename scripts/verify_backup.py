@@ -37,7 +37,8 @@ def main() -> int:
             diagnostics = [line for line in result.stderr.strip().splitlines()
                            if "report unexpected or unhelpful errors" not in line]
             detail = diagnostics[-1] if diagnostics else "NO_DIAGNOSTIC"
-            detail = detail.replace(env["CORIOPS_BACKUP_TEST_PASSWORD"], "[redacted]")
+            for key in ("CORIOPS_BACKUP_TEST_PASSWORD", "CORIOPS_APP_PASSWORD", "CORIOPS_BACKUP_PASSWORD"):
+                detail = detail.replace(env[key], "[redacted]")
             if "AGE-SECRET-KEY" in detail:
                 detail = "KEY_DIAGNOSTIC_REDACTED"
             raise RuntimeError("BACKUP_REHEARSAL_STEP_FAILED: " + args[0] + ": " + detail[:300])
@@ -73,8 +74,7 @@ def main() -> int:
         corrupt.write_bytes(modified)
         run(*restore, "archive", "restore-test", corrupt.name, success=False, expected_error="failed to decrypt")
         run(*restore, "archive", "restore-test", filename)
-        result = json.loads(run("run", "--rm", "-e", "PGHOST=restore", "-e", "PGDATABASE=coriops_restore_test",
-                                "-e", "PGUSER=backup_demo", "-e", "PGPASSWORD", "check", "python", "-m", "scripts.backup_check").splitlines()[-1])
+        result = json.loads(run(*restore, "check", "python", "-m", "scripts.backup_check").splitlines()[-1])
         run(*restore, "archive", "restore-test", filename, success=False, expected_error="RESTORE_TARGET_NOT_EMPTY")
         result.update(role_checks=True, encrypted=True, wrong_key_rejected=True, tamper_rejected=True, nonempty_target_rejected=True,
                       explicit_restore_opt_in=True, synthetic_database_guard=True)

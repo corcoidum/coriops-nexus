@@ -65,5 +65,5 @@ import_limits:
 backup:
   encryption_proposal: age_public_recipient
   private_key_on_server: false
-  forbidden_path_components: [OneDrive, Google Drive, GoogleDrive, Dropbox, CloudStorage]
+  forbidden_path_components: [OneDrive, Google Drive, GoogleDrive, Dropbox, CloudStorage, iCloud, Mobile Documents, MYBOX]
   approved_local_directory_required: true

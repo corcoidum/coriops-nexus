@@ -177,6 +177,7 @@ class ExportRecord:
     exported_at: datetime
     file_name: str
     row_count: int
+    actor_id: UUID | None = None  # 도입 전 이력·메모리 시연만 미상
 
     @property
     def exported_time(self) -> str:

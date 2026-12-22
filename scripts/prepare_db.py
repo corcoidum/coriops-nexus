@@ -61,7 +61,7 @@ def prepare(db: Connection) -> None:
     db.exec_driver_sql("SET LOCAL search_path = public")
     actual = set(db.execute(text("SELECT tablename FROM pg_tables WHERE schemaname='public'")).scalars())
     if actual and (actual != set(TABLES.split(", ")) or
-                   db.scalar(text("SELECT version_num FROM alembic_version")) not in {"0005_lab_cases"}):
+                   db.scalar(text("SELECT version_num FROM alembic_version")) not in {"0005_lab_cases", "0006_export_actor"}):
         raise ValueError("UNSUPPORTED_LEDGER_SCHEMA")
     roles(db)
     db.exec_driver_sql(f"REVOKE ALL ON DATABASE {database} FROM PUBLIC, nexus_app, nexus_backup")
