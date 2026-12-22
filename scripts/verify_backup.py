@@ -1,5 +1,7 @@
 """전용 Compose 프로젝트의 합성 DB만 만들고 암호화·거부·복원을 검증한다."""
 
+from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -7,6 +9,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+from time import monotonic
 from uuid import uuid4
 
 
@@ -14,39 +17,56 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main() -> int:
+    started = monotonic()
+    endpoint = os.environ.get("DOCKER_HOST") or subprocess.check_output(
+        ["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], text=True).strip()
+    if not endpoint.startswith(("unix://", "npipe://")) or (
+            os.environ.get("DOCKER_HOST") and os.environ.get("DOCKER_CONTEXT")):
+        raise SystemExit("LOCAL_DOCKER_REQUIRED")
     project = "coriops-backup-check-" + uuid4().hex[:10]
-    base = (ROOT / "outputs" / "backup-rehearsal").resolve()
-    base.relative_to(ROOT.resolve())
-    base.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(dir=base)).resolve()
-    work.relative_to(base)
+    base = Path(tempfile.gettempdir()).resolve()
+    if base.is_relative_to(ROOT):
+        raise SystemExit("EXTERNAL_TEMP_DIRECTORY_REQUIRED")
+    work = Path(tempfile.mkdtemp(prefix=project, dir=base))
     keys, archive = work / "keys", work / "archives"
     keys.mkdir()
     archive.mkdir()
-    env = dict(os.environ, CORIOPS_APP_PASSWORD=secrets.token_hex(24), CORIOPS_BACKUP_PASSWORD=secrets.token_hex(24),
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CORIOPS_", "PG", "COMPOSE_"))}
+    env.update(CORIOPS_APP_PASSWORD=secrets.token_hex(24), CORIOPS_BACKUP_PASSWORD=secrets.token_hex(24),
                CORIOPS_BACKUP_TEST_PASSWORD=secrets.token_hex(24),
                CORIOPS_BACKUP_TEST_KEYS=str(keys), CORIOPS_BACKUP_TEST_DIR=str(archive),
                # Linux bind mount의 소유자와 맞춘다. Docker Desktop은 호스트 UID가 없다.
                CORIOPS_BACKUP_TEST_UID=str(getattr(os, "getuid", lambda: 0)()),
                CORIOPS_BACKUP_TEST_GID=str(getattr(os, "getgid", lambda: 0)()))
     command = ["docker", "compose", "--env-file", os.devnull, "-p", project, "-f", str(ROOT / "docker-compose.backup-test.yml")]
-    def run(*args, success=True, expected_error=None):
-        result = subprocess.run([*command, *args], cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8")
+
+    def run(*args, success=True, expected_error=None, stdin=""):
+        result = subprocess.run([*command, *args], cwd=ROOT, env=env, capture_output=True, text=True,
+                                input=stdin, encoding="utf-8")
         if success and result.returncode:
-            # 명령 인수 대신 비밀값을 가린 마지막 진단 한 줄만 남긴다.
-            diagnostics = [line for line in result.stderr.strip().splitlines()
-                           if "report unexpected or unhelpful errors" not in line]
-            detail = diagnostics[-1] if diagnostics else "NO_DIAGNOSTIC"
-            for key in ("CORIOPS_BACKUP_TEST_PASSWORD", "CORIOPS_APP_PASSWORD", "CORIOPS_BACKUP_PASSWORD"):
-                detail = detail.replace(env[key], "[redacted]")
-            if "AGE-SECRET-KEY" in detail:
-                detail = "KEY_DIAGNOSTIC_REDACTED"
-            raise RuntimeError("BACKUP_REHEARSAL_STEP_FAILED: " + args[0] + ": " + detail[:300])
+            # 컨테이너 오류 원문·인수·개인키를 호스트 로그로 전달하지 않는다.
+            step = next((v for v in args if v.startswith("scripts.") or v in ("backup", "restore-test")), args[0])
+            raise RuntimeError("BACKUP_REHEARSAL_STEP_FAILED: " + step)
         if not success and result.returncode == 0:
             raise RuntimeError("BACKUP_REHEARSAL_EXPECTED_REJECTION")
         if expected_error and expected_error not in result.stderr + result.stdout:
             raise RuntimeError("BACKUP_REHEARSAL_UNEXPECTED_REJECTION")
         return result.stdout.strip()
+
+    target = ["-e", "PGHOST=restore", "-e", "PGDATABASE=coriops_restore_test"]
+
+    def reader(*args, restored=False, stdin="", expected_error=None):
+        env["PGPASSWORD"] = env["CORIOPS_BACKUP_PASSWORD"]
+        return run("run", "--rm", "-T", *(target if restored else []), "-e", "PGUSER=nexus_backup",
+                   "-e", "PGPASSWORD", "check", "python", "-m", *args, stdin=stdin,
+                   success=expected_error is None, expected_error=expected_error)
+
+    def empty_target():
+        count = run("exec", "-T", "restore", "psql", "-U", "backup_demo", "-d", "coriops_restore_test",
+                    "-Atqc", "SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace")
+        if count != "0":
+            raise RuntimeError("TARGET_CHANGED")
+
     try:
         run("build", "keys", "check")
         run("up", "-d", "--wait", "source", "restore")
@@ -54,39 +74,82 @@ def main() -> int:
         run("run", "--rm", "keys", "age-keygen", "-o", "/keys/wrong.key")
         env["CORIOPS_BACKUP_TEST_RECIPIENT"] = run("run", "--rm", "keys", "age-keygen", "-y", "/keys/identity.key")
         run("run", "--rm", "prepare", "python", "-m", "scripts.role_smoke")
+        run("run", "--rm", "check", "python", "-m", "scripts.backup_seed")
+        # 쓰기를 멈춘 합성 원본에서 서로 다른 연결로 수집하고 호스트 메모리에만 둔다.
+        baseline = json.loads(reader("scripts.backup_check", "snapshot"))
+        anchor = reader("scripts.audit_checkpoint", "issue")
+        cutoff = datetime.now(timezone.utc).isoformat()
+        backup_start = monotonic()
         filename = run("run", "--rm", "archive", "backup").splitlines()[-1]
+        backup_seconds = round(monotonic() - backup_start, 2)
         sealed = archive / filename
         if sealed.parent != archive or sealed.suffix != ".age" or not sealed.is_file():
             raise RuntimeError("BACKUP_REHEARSAL_OUTPUT_INVALID")
         data = sealed.read_bytes()
-        if not data.startswith(b"age-encryption.org/v1\n") or b"T-BACKUP0001" in data:
+        if (not data.startswith(b"age-encryption.org/v1\n") or b"T-BACKUP0001" in data
+                or sha256(data).hexdigest() != (archive / (filename + ".sha256")).read_text().split()[0]):
             raise RuntimeError("BACKUP_REHEARSAL_NOT_ENCRYPTED")
         env["PGPASSWORD"] = env["CORIOPS_BACKUP_TEST_PASSWORD"]
-        restore = ["run", "--rm", "-e", "PGUSER=backup_demo", "-e", "PGPASSWORD", "-e", "PGHOST=restore", "-e", "PGDATABASE=coriops_restore_test"]
+        restore = ["run", "--rm", *target, "-e", "PGUSER=backup_demo", "-e", "PGPASSWORD",
+                   "-v", f"{keys}:/keys:ro"]
+        empty_target()
         run(*restore, "-e", "CORIOPS_ALLOW_SYNTHETIC_RESTORE=0", "archive", "restore-test", filename,
             success=False, expected_error="RESTORE_NOT_ALLOWED")
         run("run", "--rm", "archive", "restore-test", filename, success=False, expected_error="RESTORE_TEST_DB_REQUIRED")
         run(*restore, "-e", "AGE_IDENTITY_PATH=/keys/wrong.key", "archive", "restore-test", filename,
             success=False, expected_error="no identity matched")
+        empty_target()
         corrupt = archive / "coriops_corrupt.age"
         modified = bytearray(data)
         modified[len(modified) // 2] ^= 1
         corrupt.write_bytes(modified)
         run(*restore, "archive", "restore-test", corrupt.name, success=False, expected_error="failed to decrypt")
+        empty_target()
+        restore_start = monotonic()
         run(*restore, "archive", "restore-test", filename)
-        result = json.loads(run(*restore, "check", "python", "-m", "scripts.backup_check").splitlines()[-1])
+        restore_seconds = round(monotonic() - restore_start, 2)
+        run("run", "--rm", *target, "prepare", "python", "-m", "scripts.role_smoke", "restore")
+
+        def verify_copy(restored):
+            if json.loads(reader("scripts.backup_check", "snapshot", restored=restored)) != baseline:
+                raise RuntimeError("DATABASE_BASELINE_MISMATCH")
+            if reader("scripts.audit_checkpoint", "compare", restored=restored, stdin=anchor) != "MATCH":
+                raise RuntimeError("EXTERNAL_ANCHOR_MISMATCH")
+
+        verify_copy(True)
+        run("run", "--rm", *target, "check", "python", "-m", "scripts.backup_check", "app")
+        verified_seconds = round(monotonic() - restore_start, 2)
+        wrong_anchor = dict(json.loads(anchor), last_hash="0" * 64)
+        reader("scripts.audit_checkpoint", "compare", restored=True, stdin=json.dumps(wrong_anchor),
+               expected_error="MISMATCH")
+        env["PGPASSWORD"] = env["CORIOPS_BACKUP_TEST_PASSWORD"]
         run(*restore, "archive", "restore-test", filename, success=False, expected_error="RESTORE_TARGET_NOT_EMPTY")
+        verify_copy(True)
+        verify_copy(False)
+        if run("run", "--rm", *target, "check", "python", "-m", "scripts.backup_recovery") != "SUPPLEMENTED":
+            raise RuntimeError("SUPPLEMENT_FAILED")
+        if reader("scripts.backup_recovery", restored=True) != "HOLD_EXCEL":
+            raise RuntimeError("RECOVERY_RECHECK_FAILED")
+        if reader("scripts.audit_checkpoint", "compare", restored=True, stdin=anchor) != "APPENDED":
+            raise RuntimeError("RECOVERY_AUDIT_MISSING")
+        result = dict(counts=baseline["counts"], lab_rows=baseline["counts"]["LAB"], business_preserved=True,
+                      access_chain_ok=True, wrong_anchor_rejected=True, export_rows=baseline["tables"]["ledger_exports"][0],
+                      access_rows=json.loads(anchor)["count"], legacy_export_preserved=True, external_anchor="MATCH",
+                      recovery_point_utc=cutoff, backup_seconds=backup_seconds, restore_seconds=restore_seconds,
+                      restore_and_verify_seconds=verified_seconds, recovery="HOLD_EXCEL")
         result.update(role_checks=True, encrypted=True, wrong_key_rejected=True, tamper_rejected=True, nonempty_target_rejected=True,
                       explicit_restore_opt_in=True, synthetic_database_guard=True)
-        print(json.dumps(result))
-        return 0
     finally:
         try:
             run("down", "--timeout", "5")
         finally:
             # 삭제 직전 실제 절대 경로가 이번 리허설 디렉터리 안인지 다시 확인한다.
-            work.resolve().relative_to(base)
+            if work.resolve().parent != base or work.is_symlink():
+                raise RuntimeError("TEMP_PATH_CHANGED")
             shutil.rmtree(work)
+    result["rehearsal_seconds"] = round(monotonic() - started, 2)
+    print(json.dumps(result))
+    return 0
 
 
 if __name__ == "__main__":

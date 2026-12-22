@@ -62,7 +62,7 @@ jobs:
         run: python scripts/ledger_smoke.py
       - name: 격리 HTTPS 장부 허용·거부 PC 리허설
         run: python scripts/https_smoke.py
-      - name: 합성 DB 암호화 백업·복원 리허설
+      - name: 격리 PostgreSQL 16 세 장부 암호화 복원·외부 감사 기준·장애 후 보류 검증
         run: python scripts/verify_backup.py
 
   # 원내 서버는 Windows다. DB 없이 도는 PDF 추출과 호스트 경로 시험을 Windows에서 돌린다(PostgreSQL 서비스 컨테이너 미지원).

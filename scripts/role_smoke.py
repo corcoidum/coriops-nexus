@@ -1,6 +1,7 @@
 """백업 시험 전용 tmpfs DB에서 기존 0005 이관과 실제 로그인 권한을 검증한다."""
 
 import os
+import sys
 
 from alembic import command
 from alembic.config import Config
@@ -32,11 +33,13 @@ def main() -> None:
         if db.scalar(text("SELECT to_regclass('public.alembic_version')")) is not None:
             raise SystemExit("EMPTY_DB_REQUIRED")
     command.upgrade(Config("alembic.ini"), "0005_lab_cases")
-    backup_seed.main()
+    backup_seed.seed_legacy()
     with admin.begin() as db:
         db.exec_driver_sql("""INSERT INTO ledger_exports (id, exported_at, file_name, row_count, created_at, updated_at)
             VALUES (gen_random_uuid(), now(), 'synthetic.xlsx', 1, now(), now())""")
     before = AccessLogger(admin).verify()
+    if before["count"] != 1:
+        raise RuntimeError("UNEXPECTED_SEED_LOG_COUNT")
     prepare_db.main()
     prepare_db.main()
     with admin.begin() as db:
@@ -45,12 +48,24 @@ def main() -> None:
         db.exec_driver_sql("SET LOCAL ROLE nexus_migrator")
         db.exec_driver_sql("CREATE TABLE future_table (id int)")
         db.exec_driver_sql("CREATE FUNCTION future_function() RETURNS int LANGUAGE sql AS 'SELECT 1'")
+    app = check_roles(before)
+    check_rollback(admin, app)
+    print("ROLE_CHECKS_OK")
+
+
+def check_roles(before):
     app = create_engine("postgresql+psycopg://", connect_args={
         "user": "nexus_app", "password": os.environ["CORIOPS_APP_PASSWORD"]})
     backup = create_engine("postgresql+psycopg://", connect_args={
         "user": "nexus_backup", "password": os.environ["CORIOPS_BACKUP_PASSWORD"]})
     for engine in (app, backup):
         with engine.connect() as db:
+            if engine is backup:
+                for table in prepare_db.TABLES.split(", "):
+                    if db.scalar(text("""SELECT NOT has_table_privilege(:table, 'SELECT')
+                        OR has_table_privilege(:table, 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES')"""),
+                                 {"table": table}):
+                        raise RuntimeError("WRONG_BACKUP_ACL")
             for table in prepare_db.APPEND.split(", "):
                 # 트리거 오류와 구별해 실제 ACL 자체도 확인한다.
                 privileges = db.execute(text("""
@@ -59,7 +74,7 @@ def main() -> None:
                 """), {"table": table}).one()
                 if tuple(privileges) != (True, engine is app, False):
                     raise RuntimeError("WRONG_AUDIT_ACL")
-        if AccessLogger(engine).verify() != before or not before["ok"] or before["count"] != 1:
+        if AccessLogger(engine).verify() != before or not before["ok"] or not before["count"]:
             raise RuntimeError("AUDIT_NOT_PRESERVED")
         for statement in ("SET ROLE nexus_migrator", "SET ROLE backup_demo", "CREATE SCHEMA forbidden",
                           "CREATE TABLE forbidden (id int)", "CREATE TEMP TABLE forbidden (id int)",
@@ -73,6 +88,10 @@ def main() -> None:
     denied(backup, "UPDATE lab_cases SET id=id")
     denied(backup, "INSERT INTO access_logs DEFAULT VALUES")
     denied(app, "SET ROLE nexus_backup")
+    return app
+
+
+def check_rollback(admin, app):
     with admin.begin() as db:
         db.exec_driver_sql("REVOKE INSERT ON access_logs FROM nexus_app")
     updated = False
@@ -94,8 +113,35 @@ def main() -> None:
             raise RuntimeError("BUSINESS_ROLLBACK_FAILED")
     AccessLogger(app).record(actor_id=None, actor_label="합성", client_ip="local",
                              action="VIEW", target_type="role_check")
-    print("ROLE_CHECKS_OK")
+
+
+def restore_roles() -> None:
+    # pg_dump --no-privileges에는 로그인과 ACL이 없다. 합성 복원본에만 재설정한다.
+    if (os.environ.get("CORIOPS_BACKUP_REHEARSAL"), os.environ.get("PGHOST"),
+            os.environ.get("PGDATABASE")) != ("1", "restore", "coriops_restore_test"):
+        raise SystemExit("SYNTHETIC_RESTORE_DB_REQUIRED")
+    admin = create_engine("postgresql+psycopg://", hide_parameters=True)
+    with admin.begin() as db:
+        db.exec_driver_sql("SET LOCAL search_path = public")
+        tables = set(db.exec_driver_sql("SELECT tablename FROM pg_tables WHERE schemaname='public'").scalars())
+        if (db.exec_driver_sql("SELECT current_database()").scalar_one() != "coriops_restore_test"
+                or db.exec_driver_sql("SELECT count(*) FROM pg_database WHERE datname NOT IN "
+                                      "(current_database(),'postgres','template0','template1')").scalar_one()
+                or tables != set(prepare_db.TABLES.split(", ")) | {"future_table"}
+                or db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() != "0006_export_actor"):
+            raise SystemExit("UNEXPECTED_RESTORE_SCHEMA")
+        # 스키마 이관을 실행하지 않고 소유자와 권한만 적용한다.
+        prepare_db._configure_owners(db, "coriops_restore_test", tables)
+        db.exec_driver_sql("RESET ROLE")
+        db.exec_driver_sql("ALTER FUNCTION public.future_function() OWNER TO nexus_migrator")
+        db.exec_driver_sql("SET LOCAL ROLE nexus_migrator")
+        prepare_db._grant_permissions(db)
+    check_roles(AccessLogger(admin).verify())
+    print("RESTORE_ROLES_OK")
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["restore"]:
+        restore_roles()
+    else:
+        main()

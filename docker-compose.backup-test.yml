@@ -51,7 +51,6 @@ services:
     command: [backup]
     volumes:
       - '${CORIOPS_BACKUP_TEST_DIR:?암호문 경로 필요}:/backups'
-      - '${CORIOPS_BACKUP_TEST_KEYS:?키 경로 필요}:/keys:ro'
     read_only: true
     tmpfs: [/tmp]
     networks: [private]
@@ -88,7 +87,7 @@ services:
       PGPASSWORD: ${CORIOPS_APP_PASSWORD:?시험 비밀번호 필요}
       CORIOPS_BACKUP_REHEARSAL: '1'
     command: [python, -m, scripts.backup_seed]
-    volumes: ['./scripts:/workspace/scripts:ro']
+    tmpfs: [/tmp]
     read_only: true
     networks: [private]
     cap_drop: [ALL]
