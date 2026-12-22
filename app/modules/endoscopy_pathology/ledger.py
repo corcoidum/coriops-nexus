@@ -288,7 +288,7 @@ def publish_workbook(content: bytes, path: Path, *, export_id: UUID | None = Non
         raise OSError("SAFE_PUBLICATION_UNAVAILABLE")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     stage = f".coriops-{export_id or uuid4()}-{uuid4().hex}"
-    linked = False
+    publication_possible = False
     try:
         with ExitStack() as stack:
             root = os.open(path.parent, flags)
@@ -324,23 +324,32 @@ def publish_workbook(content: bytes, path: Path, *, export_id: UUID | None = Non
                     or not os.path.samestat(parent, path.parent.lstat())
                     or path.parent.resolve(strict=True) != path.parent.absolute()):
                 raise OSError("OUTPUT_CHANGED")
-            # Linux에서는 파일명 교체와 무관하게 방금 쓴 열린 파일을 연결한다.
+            # 링크 응답·상태 조회·ExitStack 정리가 연달아 실패해도 게시 가능성을 잊지 않는다.
+            publication_possible = True
             try:
+                # Linux에서는 파일명 교체와 무관하게 방금 쓴 열린 파일을 연결한다.
                 if sys.platform == "linux":
                     os.link(f"/proc/self/fd/{fd}", path.name, dst_dir_fd=root)
                 else:
                     os.link("pending", path.name, src_dir_fd=private, dst_dir_fd=root, follow_symlinks=False)
-            except OSError:
-                # 연결은 됐지만 성공 응답만 유실된 경우도 실패로 확정하지 않는다.
-                if os.fstat(fd).st_nlink != 1:
+            except OSError as error:
+                # 유일한 링크가 여전히 임시 이름이고 최종명 상태도 오류와 일치해야 미게시다.
+                if os.fstat(fd).st_nlink != 1 or not _same_entry(private, "pending", created):
                     raise PublicationUnknown() from None
+                try:
+                    same_file = _same_entry(root, path.name, created)
+                except FileNotFoundError:
+                    if not isinstance(error, FileExistsError):
+                        publication_possible = False
+                else:
+                    if isinstance(error, FileExistsError) and not same_file:
+                        publication_possible = False
                 raise
-            linked = True
             if not _same_entry(root, path.name, created) or not os.path.samestat(parent, path.parent.lstat()):
                 raise OSError("OUTPUT_CHANGED")
             os.fsync(root)
     except Exception:
-        if linked:
+        if publication_possible:
             raise PublicationUnknown() from None
         raise
     return path

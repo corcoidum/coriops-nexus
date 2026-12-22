@@ -658,6 +658,71 @@ def test_export_publication_after_commit_preserves_evidence(parts, clean, tmp_pa
     assert logger.verify()["ok"]
 
 
+@pytest.mark.parametrize("case", ["tissue", "followups", "paper"])
+@pytest.mark.parametrize("fault", ["fstat", "cleanup_lock"])
+def test_link_error_with_secondary_failure_stays_unconfirmed(parts, clean, clock, tmp_path, monkeypatch, case, fault):
+    """실제 링크 생성 후 응답 유실에 이어 링크 수 검사나 ExitStack 정리까지 실패한다."""
+    app, auth, logger, service = parts
+    actor = make_staff(auth, "linkdoctor", ["DOCTOR"])
+    path, data = _export_case(service, case)
+    request_id = UUID(data["request_id"])
+    link, fstat, unlink = os.link, os.fstat, os.unlink
+    observed = []
+
+    def lose_response(*args, **kwargs):
+        link(*args, **kwargs)
+        observed.append("linked")
+        raise OSError("SYNTHETIC_RESPONSE_LOST")
+
+    def check_links(fd):
+        info = fstat(fd)
+        if observed == ["linked"] and info.st_nlink == 2:
+            observed.append("two_links")
+            if fault == "fstat":
+                raise OSError("SYNTHETIC_FSTAT_FAILED")
+        return info
+
+    def locked(name, **kwargs):
+        if name == "pending" and fault == "cleanup_lock":
+            observed.append("locked")
+            raise PermissionError("SYNTHETIC_FILE_LOCKED")
+        return unlink(name, **kwargs)
+
+    with client_for(app) as client:
+        login(client, "linkdoctor")
+        data["csrf_token"] = csrf(client)
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "link", lose_response)
+            patch.setattr(os, "fstat", check_links)
+            patch.setattr(os, "unlink", locked)
+            response = client.post(path, data=data, follow_redirects=False)
+        assert observed == ["linked", "two_links"] + (["locked"] if fault == "cleanup_lock" else [])
+        assert response.status_code == 503 and "SYNTHETIC_" not in response.text and str(tmp_path) not in response.text
+        record, = service._store.exports()
+        assert (record.id, record.actor_id, record.row_count) == (request_id, actor, 2)
+        target = tmp_path / record.file_name
+        original = target.read_bytes()
+        book = load_workbook(target, read_only=True)
+        try:
+            assert len(list(book.active.values)) == (3 if case == "tissue" else 5)
+        finally:
+            book.close()
+        if fault == "cleanup_lock":
+            pending, = tmp_path.glob(f".coriops-{request_id}-*/pending")
+            assert pending.samefile(target) and pending.stat().st_mode & 0o077 == 0
+        audit = [row for row in logs(clean) if row.action.startswith("EXPORT")]
+        page = client.get("/ledger/excel").text
+        clock.moment += timedelta(seconds=5)
+        retries = [client.post(path, data={**data, "request_id": key}, follow_redirects=False).status_code
+                   for key in (str(request_id), str(uuid4()))]
+        assert (record.publication, [row.outcome for row in audit], retries, len(list(tmp_path.glob("*.xlsx")))) == (
+            None, [f"PREPARED:{request_id}"] * 2, [409, 409], 1)
+        assert "게시 미확인 전체 · 1건" in page and str(request_id) in page and record.file_name in page
+        assert service.unconfirmed_exports() == [record] and service._store.exports() == [record]
+        assert target.read_bytes() == original and logger.verify()["ok"]
+        assert [row for row in logs(clean) if row.action.startswith("EXPORT")] == audit
+
+
 def test_empty_and_denied_copy_leave_no_success_or_file(parts, clean, tmp_path):
     app, auth, logger, service = parts
     for username, role, expected in [("emptydoctor", "DOCTOR", 422), ("deniednurse", "NURSE", 403)]:
