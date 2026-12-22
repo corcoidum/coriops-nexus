@@ -6,6 +6,7 @@ outputs/
 *.age
 *.gpg
 *.xlsx
+**/.coriops-*-*/
 *.xls
 *.csv
 *.tsv

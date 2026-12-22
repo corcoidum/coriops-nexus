@@ -8,6 +8,7 @@
         {% if chain.ok %}<p class="alert-chip">✓ 정상 · 전체 {{ chain.count }}행 해시 체인 일치</p>
         {% else %}<p class="alert-chip danger">✗ {{ chain.broken_at }}번째 기록부터 체인이 맞지 않습니다. 사고 대응 절차를 시작하세요.</p>{% endif %}
         {% if chain.last %}<p class="field-help">마지막 순번 {{ chain.last.sequence_no }} · 해시 {{ chain.last.hash[:16] }}… 이 값을 점검 기록에 고정합니다.</p>{% endif %}
+        <p><a href="/privacy/unconfirmed-exports">엑셀 게시 미확인 전체 대조</a></p>
         <h3>대량 조회 경고</h3>
         <p class="field-help">{{ policy.bulk_window_minutes }}분 안에 서로 다른 환자 {{ policy.bulk_threshold }}명 초과 상세 조회·변경 [가정 Q13]</p>
         {% for alert in alerts %}<p class="alert-chip warn">{{ alert.actor_label }} · 최대 {{ alert.distinct }}명 · {{ alert.from.astimezone(kst).strftime('%m.%d %H:%M') }}부터</p>{% else %}<p class="field-help">이 기간에 경고 없음</p>{% endfor %}
