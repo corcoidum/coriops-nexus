@@ -17,14 +17,14 @@ from scripts.prepare_db import TABLES
 
 
 # 접수 순서와 이월·회신을 먼저 정한 대조용 원본. seed·DB·출력 파일로부터 만들지 않는다.
-# 장부, 합성 차트, 원검사/접수일, 단계, 위탁일, 회신일
+# 장부, 합성 차트, 원검사/접수일, 단계, 위탁일, 회신일, 조직검체 병 수
 ORIGINAL = (
-    ("BIOPSY", "T-1001", "2026-10-31", "RESULT_PENDING", "2026-11-05", None),
-    ("BIOPSY", "T-1002", "2026-11-05", "HANDOFF_PENDING", None, None),
-    ("CLO", "T-2001", "2026-10-31", "RESULT_PENDING", None, None),
-    ("CLO", "T-2002", "2026-11-05", "CLOSED", None, "2026-11-05"),
-    ("LAB", "T-3001", "2026-10-31", "RESULT_PENDING", None, None),
-    ("LAB", "T-BACKUP0001", "2026-11-05", "CHECK_PENDING", None, "2026-11-05"),
+    ("BIOPSY", "T-1001", "2026-10-31", "RESULT_PENDING", "2026-11-05", None, 2),
+    ("BIOPSY", "T-1002", "2026-11-05", "HANDOFF_PENDING", None, None, 1),
+    ("CLO", "T-2001", "2026-10-31", "RESULT_PENDING", None, None, None),
+    ("CLO", "T-2002", "2026-11-05", "CLOSED", None, "2026-11-05", None),
+    ("LAB", "T-3001", "2026-10-31", "RESULT_PENDING", None, None, None),
+    ("LAB", "T-BACKUP0001", "2026-11-05", "CHECK_PENDING", None, "2026-11-05", None),
 )
 
 
@@ -33,14 +33,24 @@ def check_rows(rows, expected=ORIGINAL):
         raise ValueError("INTAKE_MISMATCH")
 
 
+def check_handoffs(rows):
+    # 원인계표에 1건·2병. 대기 1병은 제외하고 인계표와 연결된 검체의 합계도 따로 맞춘다.
+    if list(rows) != [(1, 2, 1, 2)]:
+        raise ValueError("HANDOFF_TOTAL_MISMATCH")
+
+
 def database_rows(db):
+    check_handoffs(db.exec_driver_sql("""
+        SELECT h.case_count, h.specimen_count, count(s.exam_id), sum(s.specimen_count)
+        FROM ledger_handoffs h LEFT JOIN specimens s ON s.handoff_id=h.id GROUP BY h.id
+    """))
     # 합성 사례의 단계 근거를 원표에서 직접 읽는다. 앱의 단계 함수와 공유하지 않는다.
     return db.exec_driver_sql("""
         SELECT e.kind, p.chart_no, e.exam_date::text,
           CASE WHEN e.kind='BIOPSY' AND s.handoff_id IS NULL THEN 'HANDOFF_PENDING'
                WHEN r.id IS NULL THEN 'RESULT_PENDING'
                WHEN e.kind='CLO' AND r.result_code='+' THEN 'CLOSED' END,
-          s.entrusted_on::text, r.reported_on::text
+          s.entrusted_on::text, r.reported_on::text, CASE WHEN e.kind='BIOPSY' THEN s.specimen_count END
         FROM exams e LEFT JOIN patients p ON e.patient_id=p.id LEFT JOIN specimens s ON s.exam_id=e.id
         LEFT JOIN exam_results r ON r.exam_id=e.id
         UNION ALL
@@ -49,7 +59,7 @@ def database_rows(db):
                WHEN l.checked_at IS NULL AND l.result_entered_by='backup-check'
                  AND ((l.items->0->>'value'='52' AND l.report_ref='TEST-BACKUP-0001') OR
                       (l.result_received AND l.items='[]' AND l.report_ref='TEST-RECOVERY-02')) THEN 'CHECK_PENDING' END,
-          l.entrusted_date::text, l.report_date::text
+          l.entrusted_date::text, l.report_date::text, NULL
         FROM lab_cases l LEFT JOIN patients p ON l.patient_id=p.id
     """).tuples().all()
 
@@ -62,11 +72,12 @@ def app_rows(engine, clock=None):
         view = service.snapshot(ledger=ledger)
         for item in view["cases"]:
             rows.append((item.kind, item.chart_no, str(item.exam_date), view["stages"][item.id],
-                         item.entrusted_on and str(item.entrusted_on), item.reported_on and str(item.reported_on)))
+                         item.entrusted_on and str(item.entrusted_on), item.reported_on and str(item.reported_on),
+                         item.specimen_count if item.kind == "BIOPSY" else None))
     for case in lab.snapshot()["cases"]:
         item = case.record
         rows.append(("LAB", item.chart_no, str(item.received_date), case.stage,
-                     item.entrusted_date and str(item.entrusted_date), item.report_date and str(item.report_date)))
+                     item.entrusted_date and str(item.entrusted_date), item.report_date and str(item.report_date), None))
         if item.chart_no == "T-BACKUP0001" and (case.result_entered_by != "backup-check" or item.items[0].value != "52"):
             raise ValueError("LAB_RESULT_CHANGED")
     if Counter(row.publication for row in view["exports"]) != Counter([None, "PUBLISHED"]):

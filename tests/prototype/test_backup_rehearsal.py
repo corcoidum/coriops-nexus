@@ -1,14 +1,16 @@
 """세 장부 독립 대조와 장애 후 재개 조건의 합성 대조군."""
 
-from datetime import date
+from datetime import date, datetime
 from types import SimpleNamespace
 
 import pytest
 
 from app.modules.endoscopy_pathology.ledger_db import MemoryStore
 from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
-from scripts.backup_check import ORIGINAL, check_rows
-from scripts.backup_recovery import RecoveryClock, can_resume, confirm_supplement, review_clo
+from scripts.backup_check import ORIGINAL, check_handoffs, check_rows
+from scripts.backup_recovery import (
+    RecoveryClock, can_resume, check_supplement_audit, confirm_supplement, coverage_holds, rehearse_cutover, review_clo,
+)
 from scripts import backup_recovery, role_smoke
 from ledger_helpers import period_book
 
@@ -35,6 +37,66 @@ def test_same_count_wrong_key_date_or_state_fails(column, changed):
 def test_duplicate_cannot_replace_missing_row():
     with pytest.raises(ValueError, match="INTAKE_MISMATCH"):
         check_rows([ORIGINAL[1], *ORIGINAL[1:]])
+
+
+@pytest.mark.parametrize("counts", [(3, 1), (2, 2), (1, 2)])
+def test_identical_copies_with_wrong_bottle_counts_fail_even_when_total_matches(counts):
+    before = [(*ORIGINAL[i][:-1], count) for i, count in enumerate(counts)] + list(ORIGINAL[2:])
+    restored = list(before)
+    check_rows(restored, before)
+    with pytest.raises(ValueError, match="INTAKE_MISMATCH"):
+        check_rows(restored)
+
+
+@pytest.mark.parametrize("totals", [(1, 3, 1, 2), (1, 2, 1, 3), (1, 3, 1, 3), (2, 2, 1, 2)])
+def test_handoff_header_and_linked_totals_must_match_original(totals):
+    check_handoffs([(1, 2, 1, 2)])
+    with pytest.raises(ValueError, match="HANDOFF_TOTAL_MISMATCH"):
+        check_handoffs([totals])
+
+
+def test_cutover_holds_normal_save_before_last_check_and_late_excel_row():
+    rehearse_cutover()
+
+
+@pytest.mark.parametrize("restore_first", [True, False])
+def test_reconcile_earlier_boundary_and_cutover_sequence(restore_first):
+    early, later, outage = (datetime(2026, 11, 5, hour) for hour in (9, 10, 11))
+    bounds = dict(restored_at=early if restore_first else later, confirmed_at=later if restore_first else early,
+                  outage_at=outage, final_sequence=4)
+    before = [(1, early, "접수", "T-4001"), (2, later, "미확정", "T-4002")]
+    after = [(3, outage, "회신", "T-4001"), (4, outage, "정정", "T-4001")]
+    events = before + after
+    assert not coverage_holds(events, before, after, **bounds)
+    for i in range(len(events)):
+        reviewed = events[:i] + events[i + 1:]
+        holds = coverage_holds(events, [e for e in reviewed if e[1] < outage],
+                              [e for e in reviewed if e[1] >= outage], **bounds)
+        assert not can_resume(unresolved=holds, operator="합성입력", reviewer="합성검토", rechecked=True, approved=True)
+    # 원기록과 대조표가 함께 3번까지만 보아도 독립적으로 확정한 마감 순번에서 걸린다.
+    assert coverage_holds(events[:-1], before, after[:-1], **bounds)
+    assert coverage_holds(events, before, [after[0], (4, outage, "취소", "T-4001")], **bounds)
+
+
+AUDIT_ROW = (11, "synthetic_supplement", "T-3002", "CREATE", "합성직원ID", "backup-check", 1, "OK")
+
+
+@pytest.mark.parametrize("column, wrong", [
+    (0, 12), (1, "other"), (2, "T-3001"), (3, "VIEW"), (4, "합성다른직원ID"),
+    (5, "other"), (6, 2), (6, None), (7, "FAILED"),
+])
+def test_appended_audit_must_describe_the_supplement(column, wrong):
+    check_supplement_audit([AUDIT_ROW], 10, "합성직원ID")
+    row = list(AUDIT_ROW)
+    row[column] = wrong
+    with pytest.raises(ValueError, match="SUPPLEMENT_AUDIT_MISMATCH"):
+        check_supplement_audit([tuple(row)], 10, "합성직원ID")
+
+
+@pytest.mark.parametrize("rows", [[], [AUDIT_ROW, (12, *AUDIT_ROW[1:])]])
+def test_supplement_audit_requires_exactly_one_new_record(rows):
+    with pytest.raises(ValueError, match="SUPPLEMENT_AUDIT_MISMATCH"):
+        check_supplement_audit(rows, 10, "합성직원ID")
 
 
 def test_matching_clo_excel_and_app_can_both_omit_october_carryover():

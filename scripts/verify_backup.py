@@ -128,12 +128,13 @@ def main() -> int:
         verify_copy(False)
         if run("run", "--rm", *target, "check", "python", "-m", "scripts.backup_recovery") != "SUPPLEMENTED":
             raise RuntimeError("SUPPLEMENT_FAILED")
-        if reader("scripts.backup_recovery", restored=True) != "HOLD_EXCEL":
+        if reader("scripts.backup_recovery", restored=True, stdin=anchor) != "HOLD_EXCEL":
             raise RuntimeError("RECOVERY_RECHECK_FAILED")
         if reader("scripts.audit_checkpoint", "compare", restored=True, stdin=anchor) != "APPENDED":
             raise RuntimeError("RECOVERY_AUDIT_MISSING")
         result = dict(counts=baseline["counts"], lab_rows=baseline["counts"]["LAB"], business_preserved=True,
-                      access_chain_ok=True, wrong_anchor_rejected=True, export_rows=baseline["tables"]["ledger_exports"][0],
+                      access_chain_ok=True, supplement_audit_ok=True, wrong_anchor_rejected=True,
+                      export_rows=baseline["tables"]["ledger_exports"][0],
                       access_rows=json.loads(anchor)["count"], legacy_export_preserved=True, external_anchor="MATCH",
                       recovery_point_utc=cutoff, backup_seconds=backup_seconds, restore_seconds=restore_seconds,
                       restore_and_verify_seconds=verified_seconds, recovery="HOLD_EXCEL")
