@@ -1,5 +1,6 @@
 """전용 Compose 프로젝트의 합성 DB만 만들고 암호화·거부·복원을 검증한다."""
 
+from collections import Counter
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -133,6 +134,7 @@ def main() -> int:
         if reader("scripts.audit_checkpoint", "compare", restored=True, stdin=anchor) != "APPENDED":
             raise RuntimeError("RECOVERY_AUDIT_MISSING")
         result = dict(counts=baseline["counts"], lab_rows=baseline["counts"]["LAB"], business_preserved=True,
+                      verified_owners=dict(Counter(row[0] for row in baseline["owners"])),
                       access_chain_ok=True, supplement_audit_ok=True, wrong_anchor_rejected=True,
                       export_rows=baseline["tables"]["ledger_exports"][0],
                       access_rows=json.loads(anchor)["count"], legacy_export_preserved=True, external_anchor="MATCH",

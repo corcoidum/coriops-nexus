@@ -85,6 +85,20 @@ def app_rows(engine, clock=None):
     return rows
 
 
+def check_owners(rows):
+    """원본·복원본이 같은 잘못된 소유자를 가져도 실패한다."""
+    inventory = [tuple(row) for row in rows]
+    expected_tables = set(TABLES.split(", ")) | {"future_table"}
+    if (any(owner != "nexus_migrator" for _, _, owner in inventory)
+            or {name for kind, name, _ in inventory if kind == "r"} != expected_tables
+            or not any(kind == "i" for kind, _, _ in inventory)
+            or {name for kind, name, _ in inventory if kind == "S"} != {"future_table_id_seq"}
+            or {name for kind, name, _ in inventory if kind == "function"}
+            != {"coriops_append_only()", "future_function()"}):
+        raise ValueError("PUBLIC_OBJECT_OWNER_MISMATCH")
+    return inventory
+
+
 def snapshot(db):
     db.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
     db.exec_driver_sql("SET LOCAL TIME ZONE 'UTC'")
@@ -92,6 +106,14 @@ def snapshot(db):
         raise ValueError("BACKUP_READER_REQUIRED")
     rows = database_rows(db)
     check_rows(rows)
+    owners = check_owners(db.exec_driver_sql("""
+        SELECT relkind::text, relname::text, pg_get_userbyid(relowner)
+        FROM pg_class WHERE relnamespace='public'::regnamespace AND relkind IN ('r','p','i','I','S')
+        UNION ALL
+        SELECT 'function', proname || '(' || pg_get_function_identity_arguments(oid) || ')', pg_get_userbyid(proowner)
+        FROM pg_proc WHERE pronamespace='public'::regnamespace AND prokind='f'
+        ORDER BY 1,2
+    """))
     # 복원 때 FK 생성·검증이 끝나야 한다. 정의도 전후 비교해 제약 자체가 사라진 경우를 잡는다.
     foreign_keys = db.exec_driver_sql("""
         SELECT conrelid::regclass::text, conname, pg_get_constraintdef(oid), convalidated
@@ -128,7 +150,7 @@ def snapshot(db):
     """).all()
     if set(grants) != {(table, "nexus_backup", "SELECT", "NO") for table in tables}:
         raise ValueError("BACKUP_GRANT_MISMATCH")
-    return {"counts": dict(Counter(row[0] for row in rows)), "tables": tables,
+    return {"counts": dict(Counter(row[0] for row in rows)), "tables": tables, "owners": owners,
             "fk": [tuple(row) for row in foreign_keys]}
 
 

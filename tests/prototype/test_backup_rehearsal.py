@@ -7,7 +7,8 @@ import pytest
 
 from app.modules.endoscopy_pathology.ledger_db import MemoryStore
 from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
-from scripts.backup_check import ORIGINAL, check_handoffs, check_rows
+from scripts.backup_check import ORIGINAL, check_handoffs, check_owners, check_rows
+from scripts.prepare_db import TABLES
 from scripts.backup_recovery import (
     RecoveryClock, can_resume, check_supplement_audit, confirm_supplement, coverage_holds, rehearse_cutover, review_clo,
 )
@@ -22,6 +23,17 @@ def test_same_omission_in_both_copies_still_fails(index):
     check_rows(restored, before)
     with pytest.raises(ValueError, match="INTAKE_MISMATCH"):
         check_rows(restored)
+
+
+@pytest.mark.parametrize("changed", ["r", "i", "S", "function"])
+def test_same_wrong_owner_in_both_copies_is_not_accepted(changed):
+    objects = [("r", table) for table in TABLES.split(", ") + ["future_table"]]
+    objects.extend([("i", "ix_access_logs_at"), ("S", "future_table_id_seq"),
+                    ("function", "coriops_append_only()"), ("function", "future_function()")])
+    check_owners([(kind, name, "nexus_migrator") for kind, name in objects])
+    wrong = [(kind, name, "backup_demo" if kind == changed else "nexus_migrator") for kind, name in objects]
+    with pytest.raises(ValueError, match="PUBLIC_OBJECT_OWNER_MISMATCH"):
+        check_owners(wrong)
 
 
 @pytest.mark.parametrize("column, changed", [

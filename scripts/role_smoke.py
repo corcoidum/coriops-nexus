@@ -46,7 +46,8 @@ def main() -> None:
         if db.scalar(text("SELECT count(*) FROM ledger_exports WHERE actor_id IS NULL")) != 1:
             raise RuntimeError("LEGACY_EXPORT_CHANGED")
         db.exec_driver_sql("SET LOCAL ROLE nexus_migrator")
-        db.exec_driver_sql("CREATE TABLE future_table (id int)")
+        # 업무 표는 UUID를 쓴다. 소유 시퀀스도 실제 덤프·복원하도록 시험 표에만 둔다.
+        db.exec_driver_sql("CREATE TABLE future_table (id int GENERATED ALWAYS AS IDENTITY)")
         db.exec_driver_sql("CREATE FUNCTION future_function() RETURNS int LANGUAGE sql AS 'SELECT 1'")
     app = check_roles(before)
     check_rollback(admin, app)
@@ -109,6 +110,7 @@ def check_rollback(admin, app):
         db.exec_driver_sql("GRANT INSERT ON access_logs TO nexus_app")
         # 기본 권한 거부를 확인한 후에만 이 합성 표도 덤프 대상에 포함한다.
         db.exec_driver_sql("GRANT SELECT ON future_table TO nexus_backup")
+        db.exec_driver_sql("GRANT SELECT ON SEQUENCE future_table_id_seq TO nexus_backup")
         if db.scalar(text("SELECT version FROM lab_cases")) != 2:
             raise RuntimeError("BUSINESS_ROLLBACK_FAILED")
     AccessLogger(app).record(actor_id=None, actor_label="합성", client_ip="local",
