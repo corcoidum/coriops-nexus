@@ -804,3 +804,38 @@ def test_office_pc_address_is_recorded_in_access_log(parts, clean):
     with client_for(app) as client:
         assert login(client, "admin1").status_code == 303
     assert logs(clean)[-1].client_ip == OFFICE_PC[0]
+
+
+def test_https_rehearsal_checks_source_before_login_and_logs_denials(parts, clean, monkeypatch):
+    _, auth, logger, service = parts
+    make_staff(auth, "admin1", ["ADMIN"])
+    monkeypatch.setenv("CORIOPS_NETWORK_MODE", "https-rehearsal")
+    with pytest.raises(ValueError):
+        create_app(ManualDashboardService())
+    app = create_app(service, auth=auth, access_log=logger)
+    proxy, pc = "198.51.100.2", "192.0.2.20"
+    headers = {"X-Forwarded-For": pc, "X-Forwarded-Host": "nexus.test", "X-Forwarded-Proto": "https",
+               "Origin": "https://nexus.test"}
+    denied = []
+    for peer, changes, recorded in [
+        (pc, {}, pc), ("192.0.2.42", {}, "192.0.2.42"),
+        (proxy, {"X-Forwarded-For": "192.0.2.42"}, "192.0.2.42"),
+        (proxy, {"X-Forwarded-For": "bad"}, proxy), (proxy, {"X-Forwarded-For": f"192.0.2.42, {pc}"}, proxy),
+        (proxy, {"X-Forwarded-For": proxy}, proxy), (proxy, {"X-Forwarded-Proto": "http"}, pc),
+        (proxy, {"Host": "localhost"}, pc), (proxy, {"Host": "nexus.test:8000"}, pc),
+        (proxy, {"X-Forwarded-Host": "other.test"}, pc), (proxy, {"Origin": "null"}, pc),
+        (proxy, {"Origin": "http://nexus.test"}, pc), (proxy, {"Origin": "https://other.test"}, pc),
+        (proxy, {"Forwarded": "for=192.0.2.42"}, pc), (proxy, {"X-Real-IP": "192.0.2.42"}, pc),
+    ]:
+        with TestClient(app, base_url="http://nexus.test", client=(peer, 50000), headers=headers | changes) as client:
+            response = login(client, "admin1")
+            assert response.status_code == 403 and "set-cookie" not in response.headers
+            assert response.headers["cache-control"] == "no-store"
+        denied.append(recorded)
+    assert [(r.action, r.target_type, r.client_ip) for r in logs(clean)] == [
+        ("DENIED", "network", address) for address in denied]
+    with TestClient(app, base_url="http://nexus.test", client=(proxy, 50000), headers=headers) as client:
+        response = login(client, "admin1")
+        assert response.status_code == 303
+        assert all(flag in response.headers["set-cookie"].lower() for flag in ("secure", "httponly", "samesite=strict"))
+        assert logs(clean)[-1].client_ip == pc

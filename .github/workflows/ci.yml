@@ -60,6 +60,8 @@ jobs:
         run: python -m pytest -q
       - name: 합성 장부 컨테이너 스모크 테스트
         run: python scripts/ledger_smoke.py
+      - name: 격리 HTTPS 장부 허용·거부 PC 리허설
+        run: python scripts/https_smoke.py
       - name: 합성 DB 암호화 백업·복원 리허설
         run: |
           docker build -f Dockerfile.prototype -t coriops-nexus-prototype:local .

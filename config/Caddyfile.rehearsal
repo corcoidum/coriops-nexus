@@ -1,0 +1,31 @@
+{
+	admin off
+	skip_install_trust
+	auto_https disable_redirects
+	servers {
+		strict_sni_host on
+	}
+	# 프록시 오류에도 요청 URI·쿼리가 들어갈 수 있다. 접속기록은 앱에서만 남긴다.
+	log default {
+		output discard
+	}
+}
+
+http:// {
+	@expected host nexus.test
+	redir @expected https://nexus.test{uri} 308
+	respond 403
+}
+
+https://nexus.test {
+	tls internal
+	# 앱과 같은 Host만 허용한다. 임시 CA를 쓰는 합성 시험의 HSTS는 5분으로 제한한다.
+	@canonical expression `{http.request.hostport} == 'nexus.test'`
+	header @canonical Strict-Transport-Security "max-age=300"
+	# 전달받은 출처를 지우고 Caddy가 현재 연결에서 X-Forwarded-For/Proto/Host를 다시 만든다.
+	request_header -X-Forwarded-*
+	reverse_proxy ledger:8000 {
+		header_up -Forwarded
+		header_up -X-Real-IP
+	}
+}

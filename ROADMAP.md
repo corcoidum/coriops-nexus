@@ -135,7 +135,7 @@
 
 [내부 보안 유지 제안](docs/privacy/internal-security-proposal.md)의 3단계는 위 Stage와 별도로 실데이터 운영 전에 끝낸다. 남은 일은 다음과 같다.
 
-- 원내 HTTPS(Caddy)와 업무 PC IP 허용 대역
+- [격리 HTTPS 리허설](docs/https-rehearsal.md)은 합성 PC 두 대로 검증한다. 원내 HTTPS 배포와 실제 업무 PC 허용 대역 적용은 미구현이며 주소 확정(Q10)과 현장 확인이 남았다.
 - 접속기록 외부 체크포인트, DB 계정 분리(app·migrator·backup)
 - 암호화 백업·복원 합성 리허설 구현(A37). 실제 원내 백업 경로·최소 권한 계정·키 담당·복원 시간은 OPS 확인이 남음
 - 원장 결재: 엑셀 출력 허용(P12 개정, D10), 보관기간(Q06), 권한표(Q01)
@@ -168,7 +168,7 @@
 | Unit | Rule, 파서(결과 표기·엑셀), 상태 전이, 진료일 계산 | ✅ 결과 표기·진료일·상태 / 🔴 Rule·Task(Stage B) |
 | Integration | PostgreSQL, Alembic up/down/up, 화면·권한·CSRF, 엑셀 가져오기 | ✅ |
 | Scenario | 가상 환자: 접수 → 인계 → 결과 → 원장 지시 → 재검 도래 | ✅ 브라우저 확인 / 🟡 자동 시나리오 시험은 Stage B에서 고정 시계 E2E로 |
-| CI | PR마다 pyflakes + Compose 구성 + pytest(PostgreSQL 16) + 합성 장부 컨테이너 스모크 테스트(`scripts/ledger_smoke.py`) | ✅ |
+| CI | PR마다 pyflakes·생성 문서·Compose 구성·pytest(PostgreSQL 16), 루프백 장부(`scripts/ledger_smoke.py`), 격리 HTTPS·HSTS와 PC 허용·거부(`scripts/https_smoke.py`), 합성 백업·복원, Windows PDF 추출 | ✅ 합성 TECH 검증 / 원내 HTTPS 배포 미구현 |
 
 ## 8. 오래 남을 질문 — 지금 답할 수 있는가
 

@@ -8,7 +8,7 @@
 
 | 항목 | 요구·설계 | 원문 대응 조항 / 확인점 | 계획 테스트 | Phase·증거 유형 | 현재 |
 |---|---|---|---|---|---|
-| P1 | Caddy internal TLS, redirect, secure cookie, CSRF | 제7조①. CSRF·쿠키 상세는 내부 통제 | test_http_redirects_to_https, test_session_cookie_flags, test_csrf_rejected | 4/5 TECH + PC OPS | 미구현 |
+| P1 | Caddy internal TLS, redirect, secure cookie, CSRF | 제7조①. CSRF·쿠키 상세는 내부 통제 | scripts/https_smoke.py | 4/5 TECH + PC OPS | [격리 합성 시험](../https-rehearsal.md) 구현. 브라우저·원내 신뢰 OPS 미확인 |
 | P2 | argon2id, 최소 10자 | 제7조①. 알고리즘·10자는 설계 요구 | test_argon2id_hash_and_minimum_length | 4 TECH | 미구현 |
 | P3 | 개인 계정, 복수 역할 최소 권한 | 제5조①④. 역할·자기승인은 Q01 | test_role_action_matrix, test_shared_bootstrap_disabled | 4 TECH + OPS | 미확정 |
 | P4 | 5회 실패, 30분 잠금·해제 Audit | 제5조⑥. 횟수·시간은 설정 | test_five_failures_lock_and_log, test_unlock_logged | 4 TECH | 미구현 |

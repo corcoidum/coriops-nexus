@@ -34,6 +34,11 @@ network:
   trusted_proxy_cidrs: []
   deny_egress: true
   allow_internal_database: true
+# Stage P 격리 리허설 전용. 문서용 주소만 사용하며 위 로컬 허용 목록과 합치지 않는다.
+https_rehearsal:
+  host: nexus.test
+  trusted_proxy_cidrs: ['198.51.100.2/32']
+  allowed_client_cidrs: ['192.0.2.16/28']
 retention:
   approval_status: REQUIRES_OWNER_AND_LEGAL_REVIEW
   closed_business_years: 5
@@ -43,7 +48,7 @@ retention:
   audit_business_years_proposal: 5
   backup_maximum_days: 30
   deletion_ledger_days_after_last_affected_backup_proposal: 30
-  live_data_enabled: false
+  live_data_enabled: false  # 운영 승인 상태 표시. 입력이 합성 자료인지 판별하지 않는다.
 access_review:
   interval: monthly
   bulk_distinct_patients_threshold: 50
