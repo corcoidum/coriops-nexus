@@ -719,7 +719,7 @@ class ManualDashboardService:
     # ---------- 엑셀 가져오기·대조
 
     @staticmethod
-    def _diff(draft: RowDraft, entry: LedgerEntry, *, reconcile: bool) -> list[str]:
+    def _diff(draft: RowDraft, entry: LedgerEntry | RowDraft, *, reconcile: bool) -> list[str]:
         pairs = [
             ("접수번호", draft.report_ref, entry.report_ref),
             ("결과보고일", draft.reported_on, entry.reported_on),
@@ -734,11 +734,32 @@ class ManualDashboardService:
                 # 원내 5열에는 회신날짜가 없다. 검사일과 실제 결과 입력일을 혼동하지 않는다.
                 pairs = [("성별", draft.sex, entry.sex), ("CLO결과", draft.result_code, entry.result_code)]
             else:
-                pairs.extend([("검사종류", draft.procedure_type, entry.procedure_type),
+                pairs.extend([("나이", draft.age, entry.age), ("성별", draft.sex, entry.sex),
+                              ("검사종류", draft.procedure_type, entry.procedure_type),
                               ("접수인", draft.registered_by, entry.registered_by),
                               ("인계인", draft.handed_by, entry.handed_by),
                               ("인수인", draft.received_by, entry.received_by)])
-        return [label for label, left, right in pairs if (left or right) and left != right]
+        return [label for label, left, right in pairs if (reconcile or left or right) and left != right]
+
+    def _duplicate_fields(self, parsed: ParsedWorkbook) -> dict[tuple, str]:
+        """중복 키마다 서로 다른 항목명만 남긴다. 첫 행을 채택하거나 원문을 표시하지 않는다."""
+        groups: dict[tuple, list[RowDraft]] = defaultdict(list)
+        for sheet in parsed.sheets:
+            for draft in sheet.rows:
+                groups[draft.key].append(draft)
+        conflicts = {}
+        for key, rows in groups.items():
+            if len(rows) < 2:
+                continue
+            fields = set()
+            first = rows[0]
+            for row in rows[1:]:
+                fields.update(self._diff(row, first, reconcile=True))
+                for field, label in (("chart_no", "차트번호"), ("patient_name", "수진자명"), ("exam_date", "검사일")):
+                    if getattr(row, field) != getattr(first, field):
+                        fields.add(label)
+            conflicts[key] = ", ".join(sorted(fields))
+        return conflicts
 
     def _classify(self, parsed: ParsedWorkbook, existing: list[LedgerEntry], *,
                   reconcile: bool = False) -> tuple[dict, list[RowDraft]]:
@@ -752,26 +773,32 @@ class ManualDashboardService:
         issue_counts = Counter((i.sheet, i.code) for i in issues)
         # 같은 장부의 월별 시트를 합쳐 DB 한 건을 한 번만 센다.
         matched: set[UUID] = set()
-        seen: set[tuple] = set()
+        pending: set[UUID] = set()
+        duplicates = self._duplicate_fields(parsed) if reconcile else {}
+        review_rows = {(i.sheet, i.row) for i in issues if i.row}
+        name_conflicts = {(i.sheet, i.row) for i in issues if i.code == "NAME_MISMATCH"}
+        result_reviews = {(i.sheet, i.row) for i in issues if i.code in ("REVIEW_SYDNEY", "REVIEW_RESULT")}
         for sheet in parsed.sheets:
             counts = {
                 "new": 0, "same": 0, "different": 0,
                 "invalid": sum(issue_counts[sheet.sheet, code] for code in (
                     "REQUIRED_MISSING", "INVALID_REQUIRED", "NAME_MISMATCH", "UNREADABLE_CELL")),
                 "errors": sum(issue_counts[sheet.sheet, code] for code in (
-                    "INVALID_REQUIRED", "INVALID_VALUE", "UNREADABLE_CELL")),
+                    "INVALID_REQUIRED", "INVALID_VALUE", "UNREADABLE_CELL", "UNNAMED_COLUMN")),
                 "duplicates": issue_counts[sheet.sheet, "DUPLICATE_IN_FILE"],
                 "outside": issue_counts[sheet.sheet, "OUTSIDE"],
             }
             if not reconcile:
                 matched.clear()
             for draft in sheet.rows:
-                if reconcile:
-                    if draft.key in seen:
-                        issues.append(Issue(sheet.sheet, draft.row, "DUPLICATE_IN_FILE"))
-                        counts["duplicates"] += 1
-                        continue
-                    seen.add(draft.key)
+                # 중복은 첫 행도 보류한다. 연결된 DB 건을 엑셀 누락으로 중복 집계하지 않는다.
+                duplicate = draft.key in duplicates
+                if duplicate:
+                    issues.append(Issue(sheet.sheet, draft.row, "DUPLICATE_REVIEW", duplicates[draft.key]))
+                    counts["duplicates"] += 1
+                review = reconcile and (duplicate or (sheet.sheet, draft.row) in review_rows)
+                if (sheet.sheet, draft.row) in name_conflicts:
+                    continue
                 if draft.chart_no in names and names[draft.chart_no] != draft.patient_name:
                     issues.append(Issue(sheet.sheet, draft.row, "NAME_MISMATCH", "수진자명"))
                     counts["invalid"] += 1
@@ -797,6 +824,10 @@ class ManualDashboardService:
                     issues.append(Issue(sheet.sheet, draft.row, "AMBIGUOUS"))
                     counts["invalid"] += 1
                     continue
+                if review:
+                    if match is not None:
+                        pending.add(match.id)
+                    continue
                 if match is None:
                     counts["new"] += 1
                     new_rows.append(draft)
@@ -809,14 +840,21 @@ class ManualDashboardService:
                                         "path": self._config.ledger_path(match.kind), "fields": fields})
                 else:
                     counts["same"] += 1
+            if reconcile:
+                review_count = sum((sheet.sheet, d.row) in result_reviews for d in sheet.rows)
+            else:
+                review_count = sum(1 for d in sheet.rows if d.review_codes or any(not f.registered for f in d.findings))
             sheets.append({"kind": sheet.kind, "sheet": sheet.sheet, "counts": counts, "skipped": sheet.skipped,
                            "ignored_headers": sheet.ignored_headers, "unknown_headers": sheet.unknown_headers,
-                           "review": sum(1 for d in sheet.rows if d.review_codes or any(not f.registered for f in d.findings))})
+                           "review": review_count})
         if reconcile:
-            missing = [{"entry": e, "path": self._config.ledger_path(e.kind)} for e in existing if e.id not in matched]
+            pending -= matched
+            missing = [{"entry": e, "path": self._config.ledger_path(e.kind)}
+                       for e in existing if e.id not in matched and e.id not in pending]
+        sheet_order = {s.sheet: index for index, s in enumerate(parsed.sheets)}
         summary = {
             "sheets": sheets, "other_sheets": parsed.other_sheets,
-            "issues": sorted(issues, key=lambda i: (i.sheet, i.row))[:PREVIEW_LIST_MAX], "issue_total": len(issues),
+            "issues": sorted(issues, key=lambda i: (sheet_order[i.sheet], i.row))[:PREVIEW_LIST_MAX], "issue_total": len(issues),
             "differences": differences[:PREVIEW_LIST_MAX], "difference_total": len(differences),
             "missing": missing[:PREVIEW_LIST_MAX], "missing_total": len(missing), "new_total": len(new_rows),
         }
@@ -825,7 +863,8 @@ class ManualDashboardService:
                               for e in existing)
             db_duplicates = sum(n - 1 for n in db_keys.values())
             summary.update(
-                db_duplicates=db_duplicates, db_total=len(existing), excel_total=len(new_rows) + len(matched),
+                pending_total=len(pending), db_duplicates=db_duplicates, db_total=len(existing),
+                excel_total=len(new_rows) + len(matched),
                 same_total=len(matched) - len(differences),
                 new_locations=[(d.sheet, d.row, d.exam_date) for d in new_rows[:PREVIEW_LIST_MAX]],
                 incomplete=bool(issues or db_duplicates or parsed.other_sheets or any(

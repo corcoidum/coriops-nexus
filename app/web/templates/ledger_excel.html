@@ -66,17 +66,17 @@
       {% elif not preview.db_total and not preview.excel_total %}<p class="alert-text warn">양쪽 모두 빈 기간입니다. 원접수 기록에도 접수가 없는지 확인하세요.</p>
       {% elif preview.new_total or preview.missing_total or preview.difference_total %}<p class="alert-text danger" role="alert">누락 또는 차이가 있습니다. 원접수 기록과 양쪽 장부를 확인하세요.</p>
       {% else %}<p class="notice">비교 항목 일치 · 원접수 기록과 양쪽에서 함께 빠진 건이 없는지 확인하세요.</p>{% endif %}
-      <p>동일 {{ preview.same_total }}건 · 차이 {{ preview.difference_total }}건 · DB에만 {{ preview.missing_total }}건 · 엑셀에만 {{ preview.new_total }}건 · DB 중복 의심 {{ preview.db_duplicates }}건 · DB 결과 검토 {{ preview.db_review }}건</p>
-      <p class="form-intro">엑셀은 시트·행 번호로, DB는 대상 링크로 확인하세요. 상세는 항목별 최대 {{ preview.limit }}건입니다. 초과 시 기간을 나눠 확인하세요. 원기록에서 이전 미결·회신·정정과 {% if preview.ledger == "clo" %}결과 종결 여부를{% else %}인계·병 수·원장 지시를{% endif %} 따로 확인하세요.</p>
+      <p>동일 {{ preview.same_total }}건 · 차이 {{ preview.difference_total }}건 · DB에만 {{ preview.missing_total }}건 · 엑셀에만 {{ preview.new_total }}건 · DB 대조 보류 {{ preview.pending_total }}건 · DB 중복 의심 {{ preview.db_duplicates }}건 · DB 결과 검토 {{ preview.db_review }}건</p>
+      <p class="form-intro">엑셀은 파일 순서대로 매긴 시트 번호와 행·열로, DB는 대상 링크로 확인하세요. 상세는 항목별 최대 {{ preview.limit }}건입니다. 한도 초과·범위 밖 행이 있으면 원본을 보존하고 기간별 사본으로 다시 대조하세요. 하루도 한도를 넘으면 전체 행을 수동 확인하세요. 원기록에서 이전 미결·회신·정정과 {% if preview.ledger == "clo" %}결과 종결 여부를{% else %}인계·병 수·원장 지시를{% endif %} 따로 확인하세요.</p>
       </div>
       {% if preview.new_locations %}<h3 class="preview-sub">엑셀에만 있는 행 {{ preview.new_total }}건</h3>
       <ul>{% for sheet, row, day in preview.new_locations %}<li>{{ sheet }} {{ row }}행 · {{ day }}</li>{% endfor %}</ul>{% endif %}
       {% else %}
-      <div class="panel-header"><div><h2 id="preview-title">가져오기 미리보기</h2><p>신규 행만 저장합니다. 차이 행은 덮어쓰지 않으니 장부를 확인해 바로잡으세요.</p></div>
+      <div class="panel-header"><div><h2 id="preview-title">가져오기 미리보기</h2><p>시트 번호는 파일의 워크시트 순서입니다. 신규 행만 저장합니다. 차이 행은 덮어쓰지 않으니 장부를 확인해 바로잡으세요.</p></div>
         {% if preview.new_total %}<form action="/ledger/import/commit" method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="token" value="{{ token }}"><button class="button primary" type="submit">신규 {{ preview.new_total }}건 DB에 저장</button></form>{% else %}<span class="alert-chip">새로 저장할 행 없음</span>{% endif %}
       </div>
       {% endif %}
-      <div class="table-scroll"><table><thead><tr><th>시트</th><th>{{ "엑셀에만" if reconciling else "신규" }}</th><th>동일</th><th>차이</th><th>중복</th><th>제외</th>{% if reconciling %}<th>범위 밖</th><th>형식 오류(항목)</th>{% endif %}<th>결과 검토</th><th>저장하지 않는 열</th></tr></thead><tbody>
+      <div class="table-scroll"><table><thead><tr><th>시트</th><th>{{ "엑셀에만" if reconciling else "신규" }}</th><th>동일</th><th>차이</th><th>{{ "중복(첫 행 포함)" if reconciling else "중복" }}</th><th>제외</th>{% if reconciling %}<th>범위 밖</th><th>형식 오류(항목)</th>{% endif %}<th>결과 검토</th><th>저장하지 않는 열</th></tr></thead><tbody>
         {% for sheet in preview.sheets %}<tr><td>{{ sheet.sheet }}{% if sheet.skipped %} <span class="alert-chip danger">건너뜀</span>{% endif %}</td><td>{{ sheet.counts.new }}</td><td>{{ sheet.counts.same }}</td><td>{{ sheet.counts.different }}</td><td>{{ sheet.counts.duplicates }}</td><td>{{ sheet.counts.invalid }}</td>{% if reconciling %}<td>{{ sheet.counts.outside }}</td><td>{{ sheet.counts.errors }}</td>{% endif %}<td>{{ sheet.review }}</td><td class="cell-sub">{% if reconciling %}무시 {{ sheet.ignored_headers|length }}열 · 미확인 {{ sheet.unknown_headers|length }}열{% else %}{{ (sheet.ignored_headers + sheet.unknown_headers)|join(', ') or '—' }}{% endif %}</td></tr>{% endfor %}
       </tbody></table></div>
       {% if preview.other_sheets %}<p class="table-footer">읽지 않은 시트: {{ preview.other_sheets|join(', ') }}</p>{% endif %}
@@ -92,7 +92,7 @@
       </tbody></table></div>{% endif %}
 
       {% if preview.issues %}<h3 class="preview-sub">확인할 항목 {{ preview.issue_total }}건</h3>
-      <div class="table-scroll"><table><thead><tr><th>시트·행</th><th>열</th><th>내용</th></tr></thead><tbody>
+      <div class="table-scroll"><table><thead><tr><th>시트·행</th><th>열·충돌 항목</th><th>내용</th></tr></thead><tbody>
         {% for issue in preview.issues %}<tr><td>{{ issue.sheet }} {% if issue.row %}{{ issue.row }}행{% else %}전체{% endif %}</td><td>{{ issue.column or '—' }}</td><td>{{ issue.label.split('(')[0] if reconciling else issue.label }}</td></tr>{% endfor %}
       </tbody></table></div>{% endif %}
     </section>

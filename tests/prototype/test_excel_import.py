@@ -11,7 +11,9 @@ from starlette.formparsers import MultiPartParser
 from app.main import create_app
 from app.modules.endoscopy_pathology.ledger_db import MemoryStore
 from app.modules.endoscopy_pathology.manual_dashboard import DashboardError, ManualDashboardService
-from ledger_helpers import SENTINEL, FixedClock, biopsy_row, period_book, short_row, standard_workbook, workbook_bytes
+from ledger_helpers import (
+    BIOPSY_HEADERS, SENTINEL, FixedClock, biopsy_row, period_book, short_row, standard_workbook, workbook_bytes,
+)
 
 
 @pytest.fixture
@@ -38,9 +40,9 @@ def test_preview_reads_three_sheets_and_saves_nothing(service):
     token = service.preview_import(standard_workbook())
     summary = service.preview(token)
 
-    assert [s["sheet"] for s in summary["sheets"]] == ["Biopsy", "CLO", "Stool"]
-    assert {s["sheet"]: s["counts"]["new"] for s in summary["sheets"]} == {"Biopsy": 5, "CLO": 1, "Stool": 1}
-    assert summary["other_sheets"] == ["분석 대시보드"]
+    assert [s["sheet"] for s in summary["sheets"]] == ["시트 1", "시트 2", "시트 3"]
+    assert {s["kind"]: s["counts"]["new"] for s in summary["sheets"]} == {"BIOPSY": 5, "CLO": 1, "STOOL": 1}
+    assert summary["other_sheets"] == ["시트 4"]
     assert summary["sheets"][0]["ignored_headers"] == ["비고란"]
     assert service._store.entries() == []
 
@@ -339,10 +341,12 @@ def test_reconcile_across_sheets_excludes_outside_before_matching_and_marks_erro
     later = [DAY + timedelta(days=1), *row[1:]]
     book = period_book("clo", [earlier, row, row, ["오류"], [None, "T-8200"]], [later, row])
     result = service.reconcile(book, "clo", DAY, DAY)
-    assert result["incomplete"] and result["excel_total"] == result["new_total"] == 1
-    assert result["new_locations"] == [("합성1", 3, DAY)]
+    assert result["incomplete"] and result["excel_total"] == result["new_total"] == 0
+    assert result["new_locations"] == []
+    assert [(i.sheet, i.row) for i in result["issues"] if i.code == "DUPLICATE_REVIEW"] == [
+        ("시트 1", 3), ("시트 1", 4), ("시트 2", 3)]
     counts = [sheet["counts"] for sheet in result["sheets"]]
-    assert [(c["duplicates"], c["invalid"], c["errors"], c["outside"]) for c in counts] == [(1, 2, 1, 1), (1, 0, 0, 1)]
+    assert [(c["duplicates"], c["invalid"], c["errors"], c["outside"]) for c in counts] == [(2, 2, 1, 1), (1, 0, 0, 1)]
     assert service._preview is None and not service._store.entries()
 
 
@@ -404,3 +408,86 @@ def test_reconcile_rejects_wrong_ledger_and_keeps_import_separate(service):
     assert result["issues"][0].code == "OTHER_LEDGER" and result["new_total"] == 0
     assert not service._store.entries() and service.preview(token)["new_total"] == 1
     assert service.commit_import(token) == 1 and service._store.entries()[0].kind == "CLO"
+
+
+@pytest.mark.parametrize("ledger", ["tissue", "clo"])
+def test_other_ledgers_result_column_cannot_confirm_a_match(service, ledger):
+    if ledger == "clo":
+        headers = ["검사일", "차트번호", "수진자명", "성별", "조직검사결과"]
+        row = CLO_ROW
+    else:
+        headers = ["CLO결과" if name == "조직검사결과" else name for name in BIOPSY_HEADERS]
+        row = biopsy_row(DAY, "T810002", "T-8102", "합성검토", reported=DAY)
+    service.commit_import(service.preview_import(period_book(ledger, [row]), ledger))
+    before = service._store.entries()
+    book = period_book(ledger, [headers, row], headers=False)
+    app = create_app(service)
+    with TestClient(app) as client:
+        page = compare(client, app, book, ledger=ledger).text
+        assert "선택한 장부의 결과 열이 아님" in page and "대조 미완료" in page
+        assert "동일 0건" in page and "비교 항목 일치" not in page and "건너뜀" in page
+        assert row[3 if ledger == "tissue" else 2] not in page and "/ledger/import/commit" not in page
+    assert service._store.entries() == before and service._preview is None
+
+
+@pytest.mark.parametrize("kind, original, corrected", [
+    ("colon", "", "합성수동확인"), ("colon", "", "HP+"), ("stomach", "HP-", "합성미지원"),
+])
+def test_noncomparable_findings_are_held_for_manual_check(service, kind, original, corrected):
+    row = biopsy_row(DAY, "T810002", "T-8102", "합성검토", reported=DAY, kind=kind, sydney=original)
+    service.commit_import(service.preview_import(period_book("tissue", [row]), "tissue"))
+    before = service._store.entries()
+    row[15] = corrected
+    book = period_book("tissue", [row])
+    result = service.reconcile(book, "tissue", DAY, DAY)
+    assert result["incomplete"] and result["pending_total"] == 1
+    assert result["same_total"] == result["difference_total"] == result["missing_total"] == 0
+    assert result["issues"][0].row == 2 and result["sheets"][0]["review"] == 1
+    app = create_app(service)
+    with TestClient(app) as client:
+        page = compare(client, app, book, ledger="tissue").text
+        assert "대조 미완료" in page and "특이소견" in page and "확인 필요" in page
+        assert "비교 항목 일치" not in page and corrected not in page and "합성검토" not in page
+    assert service._store.entries() == before
+
+
+def test_tissue_compares_mapped_sex_age_and_supported_sydney_fields(service):
+    row = biopsy_row(DAY, "T810003", "T-8103", "합성비교", reported=DAY, sydney="HP-/Neu++")
+    row[4] = None
+    service.commit_import(service.preview_import(period_book("tissue", [row]), "tissue"))
+    row[15] = "Neu++/HP-"
+    same = service.reconcile(period_book("tissue", [row]), "tissue", DAY, DAY)
+    assert same["same_total"] == 1 and not same["incomplete"]
+    row[4], row[5], row[15] = 0, "F", "HP-/Neu+"
+    changed = service.reconcile(period_book("tissue", [row]), "tissue", DAY, DAY)
+    assert changed["same_total"] == 0 and changed["difference_total"] == 1
+    assert set(changed["differences"][0]["fields"]) == {"성별", "나이", "특이소견"}
+
+
+@pytest.mark.parametrize("ledger", ["tissue", "clo"])
+@pytest.mark.parametrize("insert_at", [1, None])
+def test_unnamed_column_reports_location_only_and_blank_padding_is_allowed(service, ledger, insert_at):
+    if ledger == "clo":
+        headers = ["검사일", "차트번호", "수진자명", "성별", "CLO결과"]
+        row = CLO_ROW.copy()
+    else:
+        headers = BIOPSY_HEADERS.copy()
+        row = biopsy_row(DAY, "T810004", "T-8104", "합성수기", reported=DAY)
+    service.commit_import(service.preview_import(period_book(ledger, [row]), ledger))
+    before = service._store.entries()
+    index = len(row) if insert_at is None else insert_at
+    if insert_at is not None:
+        headers.insert(index, None)
+    row.insert(index, "  ")
+    blank = period_book(ledger, [headers, row], headers=False)
+    summary = service.reconcile(blank, ledger, DAY, DAY)
+    assert not summary["incomplete"] and summary["same_total"] == 1
+    row[index] = "합성숨김표식"
+    book = period_book(ledger, [headers, row], headers=False)
+    app = create_app(service)
+    with TestClient(app) as client:
+        page = compare(client, app, book, ledger=ledger).text
+        assert "시트 1 2행" in page and f"{chr(65 + index)}열" in page
+        assert "머리글 없는 열" in page and "대조 미완료" in page and "동일 0건" in page
+        assert "합성숨김표식" not in page and "비교 항목 일치" not in page
+    assert service._store.entries() == before

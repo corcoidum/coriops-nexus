@@ -51,7 +51,7 @@ def service(tmp_path):
 def test_clo_file_is_read_as_clo_whatever_the_sheet_names(service):
     token = service.preview_import(clo_file(("2025", ROWS_2025), ("2026", ROWS_2026), ("요약", None)), ledger="clo")
     preview = service.preview(token)
-    assert preview["new_total"] == 4 and preview["other_sheets"] == ["요약"]
+    assert preview["new_total"] == 4 and preview["other_sheets"] == ["시트 3"]
     assert service.commit_import(token) == 4
     entries = {e.chart_no: e for e in service._store.entries()}
     assert {e.kind for e in entries.values()} == {"CLO"}
