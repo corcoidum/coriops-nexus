@@ -23,7 +23,7 @@ enums:
   ExamKind: [BIOPSY, CLO, STOOL]
   ProcedureType: [stomach, colon]
   EntrySource: [MANUAL, IMPORT, SEED]
-  AccessAction: [LOGIN, LOGOUT, LOGIN_FAIL, DENIED, LIST, VIEW, CREATE, UPDATE, IMPORT, EXPORT, ACCOUNT, LOG_VIEW,
+  AccessAction: [LOGIN, LOGOUT, LOGIN_FAIL, DENIED, LIST, VIEW, CREATE, UPDATE, IMPORT, EXPORT, EXPORT_FILE, ACCOUNT, LOG_VIEW,
                  LOG_REVIEW]
   ExamStage: [HANDOFF_PENDING, RESULT_PENDING, DOCTOR_PENDING, FOLLOWUP, CLOSED]
   ResultCodeScope: [UPPER_GI, LOWER_GI, ANY]
@@ -251,13 +251,13 @@ classes:
     table: ledger_exports
     layer: endoscopy_pathology
     fhir: null
-    description: 지정 원내 폴더로의 엑셀 출력 1회
+    description: 엑셀 출력 준비 이력 1건(게시 결과는 출력 UUID로 접속기록과 대조)
     fields:
       exported_at: {type: timestamptz}
       actor_id: {type: uuid, references: Staff, relation: performedBy, nullable: true}
       file_name: {type: string}
       row_count: {type: integer}
-    constraints: [CORIOPS_EXPORT_DIR 안의 새 파일만, 링크·클라우드 동기화 경로 거부, 신규 출력자 필수·기존 미상 유지, 추가 전용]
+    constraints: [환자별 출력 준비 기록과 이력 커밋 후에만 게시·결과 별도 추가, CORIOPS_EXPORT_DIR 안의 새 파일만, 링크·클라우드 동기화 경로 거부, 신규 출력자 필수·기존 미상 유지, 추가 전용]
   # ---------- 결과 표기 구성 요소: 테이블이 아니라 ExamResult의 JSONB 안에 들어간다
   ReportFinding:
     status: implemented

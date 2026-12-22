@@ -10,12 +10,12 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import (
     CheckConstraint, Column, Date, DateTime, ForeignKey, Integer, MetaData, Table, Text,
-    UniqueConstraint, create_engine, delete, insert, select, update,
+    UniqueConstraint, cast, create_engine, delete, insert, select, update,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PgUUID, insert as pg_insert
 from sqlalchemy.engine import Engine
 
-from app.kernel.security_db import staff
+from app.kernel.security_db import access_logs, staff
 from app.kernel.patients import PatientConflict, ensure_patient, patients
 from app.kernel.database import connection as database_connection, transaction as database_transaction
 
@@ -318,9 +318,13 @@ class PostgresStore:
 
     def exports(self) -> list[ExportRecord]:
         columns = [exports.c[name] for name in ("id", "exported_at", "file_name", "row_count", "actor_id")]
+        # 파일명은 충돌할 수 있다. 출력 UUID와 출력자가 모두 일치하는 결과만 연결한다.
+        results = select(access_logs.c.target_type, access_logs.c.actor_id, access_logs.c.outcome).where(
+            access_logs.c.action == "EXPORT_FILE").subquery()
+        query = select(*columns, results.c.outcome).outerjoin(
+            results, (results.c.target_type == cast(exports.c.id, Text)) & (results.c.actor_id == exports.c.actor_id))
         with database_connection(self._engine) as connection:
-            return [ExportRecord(*row) for row in connection.execute(
-                select(*columns).order_by(exports.c.exported_at))]
+            return [ExportRecord(*row) for row in connection.execute(query.order_by(exports.c.exported_at))]
 
     def write(self, *, inserted=(), updated=(), handoff=None, import_batch=None, export=None) -> None:
         from sqlalchemy.exc import IntegrityError

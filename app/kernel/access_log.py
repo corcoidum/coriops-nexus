@@ -31,7 +31,7 @@ PAGE_SIZE = 100
 ACTION_LABELS = {
     "LOGIN": "로그인", "LOGOUT": "로그아웃", "LOGIN_FAIL": "로그인 실패", "DENIED": "권한 거부",
     "LIST": "목록 조회", "VIEW": "상세 조회", "CREATE": "등록", "UPDATE": "변경", "IMPORT": "엑셀 가져오기",
-    "EXPORT": "엑셀 출력", "ACCOUNT": "계정 관리", "LOG_VIEW": "접속기록 조회", "LOG_REVIEW": "접속기록 점검",
+    "EXPORT": "엑셀 출력", "EXPORT_FILE": "파일 게시", "ACCOUNT": "계정 관리", "LOG_VIEW": "접속기록 조회", "LOG_REVIEW": "접속기록 점검",
 }
 BULK_ACTIONS = ("VIEW", "CREATE", "UPDATE")
 

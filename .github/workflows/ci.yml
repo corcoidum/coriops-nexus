@@ -56,9 +56,9 @@ jobs:
           docker compose -f docker-compose.prototype.yml config --quiet
           CORIOPS_DB_PASSWORD=ci-only-synthetic CORIOPS_APP_PASSWORD=ci-app CORIOPS_BACKUP_PASSWORD=ci-reader CORIOPS_EXPORT_HOST_DIR=/tmp/coriops-exports \
             docker compose -f docker-compose.ledger.yml config --quiet
-      - name: 시험 (pytest)
+      - name: PostgreSQL 시험 (출력 감사 INSERT·커밋 지연 중 폴더 관찰 포함)
         run: python -m pytest -q
-      - name: 합성 장부 컨테이너 스모크 테스트
+      - name: 합성 장부 컨테이너 스모크 테스트 (게시 결과와 감사 UUID 대조)
         run: python scripts/ledger_smoke.py
       - name: 격리 HTTPS 장부 허용·거부 PC 리허설
         run: python scripts/https_smoke.py

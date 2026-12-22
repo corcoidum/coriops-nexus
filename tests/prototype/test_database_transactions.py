@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.exc import DBAPIError
 
-from app.kernel.database import connection, on_rollback, transaction
+from app.kernel.database import after_commit, connection, on_rollback, transaction
 from app.modules.endoscopy_pathology.ledger_db import database_url
 
 
@@ -69,6 +69,30 @@ def test_rollback_actions_follow_their_savepoint_and_outer_transaction(engine):
     assert undone == ["inner", "outer"]
 
 
+def test_after_commit_skips_failed_savepoint_and_never_undoes_committed_work(engine):
+    events = []
+    with pytest.raises(RuntimeError, match="TRANSACTION_REQUIRED"):
+        after_commit(engine, lambda: events.append("outside"))
+
+    def publish():
+        with transaction(engine) as new:
+            assert new is not outer
+        events.append("publish")
+        raise ValueError("SYNTHETIC_PUBLISH_FAILURE")
+
+    with pytest.raises(ValueError, match="SYNTHETIC_PUBLISH_FAILURE"):
+        with transaction(engine) as outer:
+            on_rollback(lambda: events.append("undo"))
+            with pytest.raises(ValueError):
+                with transaction(engine):
+                    after_commit(engine, lambda: events.append("discarded"))
+                    raise ValueError()
+            with transaction(engine):
+                after_commit(engine, publish)
+            assert not events
+    assert events == ["publish"]
+
+
 def test_commit_failure_runs_cleanup_and_releases_the_context(engine):
     undone = []
 
@@ -80,6 +104,7 @@ def test_commit_failure_runs_cleanup_and_releases_the_context(engine):
         with pytest.raises(RuntimeError, match="SYNTHETIC_COMMIT_FAILURE"):
             with transaction(engine):
                 on_rollback(lambda: undone.append("cleanup"))
+                after_commit(engine, lambda: undone.append("unexpected"))
     finally:
         event.remove(engine, "commit", fail_commit)
     assert undone == ["cleanup"]

@@ -21,11 +21,13 @@ import secrets
 from threading import RLock
 from uuid import UUID, uuid4
 
+from openpyxl import Workbook
 import yaml
 
+from app.kernel.access_log import AccessLogger
 from app.kernel.calendar import ClinicCalendar
 from app.kernel.clock import Clock, SystemClock
-from app.kernel.database import transaction as database_transaction
+from app.kernel.database import after_commit, transaction as database_transaction
 from app.kernel.export_path import local_directory
 from app.kernel.tasks import MemoryTaskStore, PostgresTaskStore, RuleBook, TaskEngine, TaskStore
 from app.kernel.recall import RecallItem
@@ -35,7 +37,7 @@ from .excel_io import (
     EXPORT_COLUMNS, PAPER_FORMS, Issue, LedgerAppConfig, LedgerReader, ParsedWorkbook, RowDraft, WorkbookError,
     build_followup_workbook, build_paper_workbook, build_workbook, format_sex_age,
 )
-from .ledger import save_new_workbook
+from .ledger import publish_workbook, workbook_bytes
 from .ledger_db import ConcurrentUpdate, LedgerStore, MemoryStore, replace_entry
 from .ledger_model import (
     KINDS, KST, PROCEDURE_LABELS, STAGE_ACTIONS, STAGE_LABELS, ExportRecord, Handoff, ImportBatch, LedgerEntry,
@@ -123,6 +125,13 @@ def _years_after(day: date, years: int) -> date:
         return day.replace(year=day.year + years)
     except ValueError:  # 2월 29일
         return day.replace(year=day.year + years, day=28)
+
+
+@dataclass(frozen=True)
+class ExportAudit:
+    logger: AccessLogger
+    actor_label: str
+    client_ip: str
 
 
 class ManualDashboardService:
@@ -870,13 +879,67 @@ class ManualDashboardService:
             raise DashboardError("출력 대상자를 확인할 수 없습니다.", 409)
         return str(entry.patient_id)
 
-    def export(self, ledger: str = "tissue", *, actor_id: UUID | None = None) -> ExportRecord:
+    def _prepare_export(self, workbook: Workbook, folder: Path, name: str, now: datetime, subjects: list[str],
+                        target: str, actor_id: UUID | None, source: ExportAudit | None) -> ExportRecord:
+        """환자별 준비 기록과 출력 이력을 먼저 확정한다. 게시 결과는 별도 추가 기록이다."""
+        if Path(name).name != name:
+            raise DashboardError("출력 파일 이름이 잘못되었습니다.", 409)
+        directory = folder.stat()
+        content = workbook_bytes(workbook)
+        record = ExportRecord(uuid4(), now, name, len(subjects), actor_id)
+
+        def publish() -> None:
+            # 커밋 대기 중 폴더가 교체되거나 링크로 바뀌었으면 쓰지 않는다.
+            checked = self._export_folder()
+            if checked != folder or not os.path.samestat(directory, checked.stat()):
+                raise DashboardError("출력 폴더가 변경되었습니다.", 409)
+            publish_workbook(content, folder / name)
+
+        if not self.persistent:
+            try:
+                publish()
+            except FileExistsError:
+                raise DashboardError("같은 이름의 파일이 있습니다. 잠시 뒤 다시 출력해 주세요.", 409) from None
+            record = replace(record, publication="PUBLISHED")
+            self._write(export=record)
+            return record
+
+        # 직접 서비스 호출에도 동일한 감사를 적용한다. HTTP에서는 인증한 계정과 접속지를 넘긴다.
+        audit = source or ExportAudit(AccessLogger(self.engine, self._clock), str(actor_id), "local")
+        self._write(export=record)
+        audit.logger.record(actor_id=actor_id, actor_label=audit.actor_label, client_ip=audit.client_ip,
+                            action="EXPORT", target_type=target, subjects=subjects, detail_count=record.row_count,
+                            outcome=f"PREPARED:{record.id}")
+
+        def finish(outcome: str) -> None:
+            try:
+                audit.logger.record(actor_id=actor_id, actor_label=audit.actor_label, client_ip=audit.client_ip,
+                                    action="EXPORT_FILE", target_type=str(record.id), detail_count=record.row_count,
+                                    outcome=outcome)
+            except Exception:
+                raise DashboardError("게시 결과를 확인할 수 없습니다. 재출력 전에 관리자에게 확인해 주세요.", 503) from None
+
+        def publish_committed() -> None:
+            try:
+                publish()
+            except FileExistsError:
+                finish("CONFLICT")
+                raise DashboardError("같은 이름의 파일이 있어 게시하지 않았습니다. 기존 파일을 확인해 주세요.", 409) from None
+            except Exception:
+                finish("FAILED")
+                raise DashboardError("파일 게시에 실패했습니다. 재출력 전에 관리자에게 확인해 주세요.", 503) from None
+            finish("PUBLISHED")
+
+        after_commit(self.engine, publish_committed)
+        return record
+
+    def export(self, ledger: str = "tissue", *, actor_id: UUID | None = None, source: ExportAudit | None = None) -> ExportRecord:
         """기존 서비스 호출에서는 출력 기록만 반환한다."""
-        record, _ = self.export_with_subjects(ledger, actor_id=actor_id)
+        record, _ = self.export_with_subjects(ledger, actor_id=actor_id, source=source)
         return record
 
     def export_with_subjects(self, ledger: str = "tissue", *,
-                             actor_id: UUID | None = None) -> tuple[ExportRecord, list[str]]:
+                             actor_id: UUID | None = None, source: ExportAudit | None = None) -> tuple[ExportRecord, list[str]]:
         """실제 사본에 쓰는 행에서 감사 대상도 얻는다. 쓰기 후 장부를 다시 조회하지 않는다."""
         with self.transaction():
             kinds = self._ledger_kinds(ledger)
@@ -893,17 +956,12 @@ class ManualDashboardService:
             workbook = build_workbook([(e, self._stage(e)) for e in stored], self._config, self._codebook, kinds)
             now = self._clock.now()
             name = f"{prefix}_{now.astimezone(KST):%Y%m%d_%H%M%S}.xlsx"
-            try:
-                save_new_workbook(workbook, folder / name, create_parent=False)  # 같은 이름이 있으면 덮어쓰지 않고 실패
-            except FileExistsError:
-                raise DashboardError("같은 이름의 파일이 있습니다. 잠시 뒤 다시 출력해 주세요.", 409) from None
-            record = ExportRecord(uuid4(), now, name, len(stored), actor_id)
-            self._write(export=record)
+            record = self._prepare_export(workbook, folder, name, now, subjects, "excel_export", actor_id, source)
             return record, subjects
 
     def export_followups(self, kind: str = "ALL", query: str = "", due: str = "", due_from: date | None = None,
                          due_to: date | None = None, ledger: str = "tissue", *,
-                         actor_id: UUID | None = None) -> tuple[ExportRecord, list[str]]:
+                         actor_id: UUID | None = None, source: ExportAudit | None = None) -> tuple[ExportRecord, list[str]]:
         """화면의 재검 대상 조건 그대로 대상자 목록만 지정 폴더에 저장한다. (기록, 감사 대상들)"""
         with self.transaction():
             kinds = self._ledger_kinds(ledger)
@@ -929,13 +987,9 @@ class ManualDashboardService:
             workbook = build_followup_workbook(
                 [(e, self._alert(e, "FOLLOWUP", today, pickup).text) for e in rows], title, labels)
             name = f"재검대상_{now.astimezone(KST):%Y%m%d_%H%M%S}.xlsx"
-            try:
-                save_new_workbook(workbook, folder / name, create_parent=False)
-            except FileExistsError:
-                raise DashboardError("같은 이름의 파일이 있습니다. 잠시 뒤 다시 출력해 주세요.", 409) from None
-            record = ExportRecord(uuid4(), now, name, len(rows), actor_id)
-            self._write(export=record)
-            return record, [self._export_subject(e) for e in rows]
+            subjects = [self._export_subject(e) for e in rows]
+            record = self._prepare_export(workbook, folder, name, now, subjects, "followup_list", actor_id, source)
+            return record, subjects
 
     # ---------- 종이 대장 대조 (A15)
 
@@ -1004,7 +1058,7 @@ class ManualDashboardService:
                 "rows": rows, "start": start, "end": end, "summary": summary}
 
     def export_paper(self, form: str, start: date | None = None, end: date | None = None, *,
-                     actor_id: UUID | None = None) -> tuple[ExportRecord, list[str]]:
+                     actor_id: UUID | None = None, source: ExportAudit | None = None) -> tuple[ExportRecord, list[str]]:
         """종이 대장과 같은 양식으로 지정 폴더에 저장한다. (기록, 감사 대상들)"""
         with self.transaction():
             if self.persistent and actor_id is None:
@@ -1018,13 +1072,9 @@ class ManualDashboardService:
                                             data["summary"])
             name = (f"{PAPER_FORMS[form]['file_prefix']}_{data['start']:%Y%m%d}-{data['end']:%Y%m%d}"
                     f"_{now.astimezone(KST):%H%M%S}.xlsx")
-            try:
-                save_new_workbook(workbook, folder / name, create_parent=False)
-            except FileExistsError:
-                raise DashboardError("같은 이름의 파일이 있습니다. 잠시 뒤 다시 출력해 주세요.", 409) from None
-            record = ExportRecord(uuid4(), now, name, len(data["rows"]), actor_id)
-            self._write(export=record)
-            return record, [row["subject_ref"] for row in data["rows"]]
+            subjects = [row["subject_ref"] for row in data["rows"]]
+            record = self._prepare_export(workbook, folder, name, now, subjects, "paper_ledger", actor_id, source)
+            return record, subjects
 
     # ---------- 시연 초기화
 

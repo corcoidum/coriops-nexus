@@ -1,6 +1,6 @@
 # ERD
 
-> 원천: `ontology/coriops.yaml` · SHA-256 `5b08a2e359fae0cd4f0ebaf29fc0494f68b6a2ef9b1a6335ba97836953caffba`
+> 원천: `ontology/coriops.yaml` · SHA-256 `c1a7424eab7f7b9a879f7f3cb92cee27db7a6b3adaa90ad3ee0144c99daed9e8`
 > `python scripts/gen_docs.py`가 만든 문서다. 직접 고치지 말고 YAML을 고친 뒤 다시 만든다.
 
 공통 필드(id·created_at·updated_at)는 모든 테이블에 있다. 관계는 각 클래스의 `references` 필드에서 만든다. JSONB 안에 들어가는 구성 요소(ReportFinding·SydneyGrading)와 config 등록값(ResultCode)은 그림에서 뺐다.

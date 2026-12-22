@@ -26,7 +26,7 @@
         {% elif export_ready %}
         {% for key, label in choices.export.items() %}<form action="/ledger/export" method="post" class="export-choice"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="ledger" value="{{ key }}"><button class="button {% if loop.first %}primary{% else %}secondary{% endif %} full" type="submit">{{ label }} 엑셀 저장</button></form>{% endfor %}
         {% else %}<p class="alert-chip warn">출력 폴더가 설정되지 않았습니다(CORIOPS_EXPORT_DIR).</p>{% endif %}
-        {% if exports %}<ul class="plain-list">{% for item in exports %}<li>{{ item.exported_time }} · {{ item.file_name }} · {{ item.row_count }}건</li>{% endfor %}</ul>{% endif %}
+        {% if exports %}<ul class="plain-list">{% for item in exports %}<li>{{ item.exported_time }} · {{ item.file_name }} · {{ item.row_count }}건 · {{ item.publication_label }}</li>{% endfor %}</ul>{% endif %}
         <h3>보관기간</h3>
         <p class="form-intro">종결 후 <strong>{{ retention.years }}년</strong> 보관(개인정보 보유·파기 정책 초안, 상태 {{ retention.status }}). {% if retention.expired %}<span class="alert-chip warn">보관기간 경과 후보 {{ retention.expired }}건</span> 자동 삭제하지 않으며 원장 승인 절차로 파기합니다.{% else %}경과한 기록은 없습니다.{% endif %}</p>
       </section>

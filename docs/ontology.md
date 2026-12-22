@@ -1,6 +1,6 @@
 # Ontology 데이터 사전
 
-> 원천: `ontology/coriops.yaml` · SHA-256 `5b08a2e359fae0cd4f0ebaf29fc0494f68b6a2ef9b1a6335ba97836953caffba`
+> 원천: `ontology/coriops.yaml` · SHA-256 `c1a7424eab7f7b9a879f7f3cb92cee27db7a6b3adaa90ad3ee0144c99daed9e8`
 > `python scripts/gen_docs.py`가 만든 문서다. 직접 고치지 말고 YAML을 고친 뒤 다시 만든다.
 
 실제 운영 흐름(A04~A13)에 맞춘 정식 모델이다. `implemented`는 실제 테이블이 있고 시험(`tests/prototype/test_ontology.py`)이 열·타입·NULL·FK·UNIQUE 일치를 검사한다. `planned`는 표시된 단계에서 구현한다.
@@ -23,7 +23,7 @@
 | [FollowUp](#followup) | endoscopy_pathology | 구현됨 | 테이블 `followups` | 원장이 정한 재검 계획 1건. Stage C에서 Recall로 일반화한다 |
 | [Handoff](#handoff) | endoscopy_pathology | 구현됨 | 테이블 `ledger_handoffs` | 하루 한 번 이상의 검체 인계. 병 수 대조 결과를 남긴다 |
 | [ImportBatch](#importbatch) | endoscopy_pathology | 구현됨 | 테이블 `ledger_import_batches` | 엑셀 가져오기 1회 |
-| [LedgerExport](#ledgerexport) | endoscopy_pathology | 구현됨 | 테이블 `ledger_exports` | 지정 원내 폴더로의 엑셀 출력 1회 |
+| [LedgerExport](#ledgerexport) | endoscopy_pathology | 구현됨 | 테이블 `ledger_exports` | 엑셀 출력 준비 이력 1건(게시 결과는 출력 UUID로 접속기록과 대조) |
 | [ReportFinding](#reportfinding) | endoscopy_pathology | 구현됨 | `ExamResult.findings` 안의 JSONB | 결과 코드 1개. 예 TA#2(L) = code TA, lesion_count 2, modifiers [L] |
 | [SydneyGrading](#sydneygrading) | endoscopy_pathology | 구현됨 | `ExamResult.sydney` 안의 JSONB | Sydney 표기 HP-/Neu++/Mon++/Atr+/IM-의 구조화 |
 | [ResultCode](#resultcode) | endoscopy_pathology | 구현됨 | 등록값 `config/result_codes.yaml` | 등록 결과 코드. 화면에서 편집하지 않는다 |
@@ -284,7 +284,7 @@
 
 ### LedgerExport
 
-지정 원내 폴더로의 엑셀 출력 1회
+엑셀 출력 준비 이력 1건(게시 결과는 출력 UUID로 접속기록과 대조)
 
 위치 `endoscopy_pathology` · 구현됨 · 테이블 `ledger_exports` · FHIR `직접 대응 없음`
 
@@ -295,7 +295,7 @@
 | file_name | string | 금지 | — |
 | row_count | integer | 금지 | — |
 
-제약: CORIOPS_EXPORT_DIR 안의 새 파일만 / 링크·클라우드 동기화 경로 거부 / 신규 출력자 필수·기존 미상 유지 / 추가 전용
+제약: 환자별 출력 준비 기록과 이력 커밋 후에만 게시·결과 별도 추가 / CORIOPS_EXPORT_DIR 안의 새 파일만 / 링크·클라우드 동기화 경로 거부 / 신규 출력자 필수·기존 미상 유지 / 추가 전용
 
 ### ReportFinding
 
@@ -444,7 +444,7 @@ Sydney 표기 HP-/Neu++/Mon++/Atr+/IM-의 구조화
 | ExamKind | BIOPSY, CLO, STOOL |
 | ProcedureType | stomach, colon |
 | EntrySource | MANUAL, IMPORT, SEED |
-| AccessAction | LOGIN, LOGOUT, LOGIN_FAIL, DENIED, LIST, VIEW, CREATE, UPDATE, IMPORT, EXPORT, ACCOUNT, LOG_VIEW, LOG_REVIEW |
+| AccessAction | LOGIN, LOGOUT, LOGIN_FAIL, DENIED, LIST, VIEW, CREATE, UPDATE, IMPORT, EXPORT, EXPORT_FILE, ACCOUNT, LOG_VIEW, LOG_REVIEW |
 | ExamStage | HANDOFF_PENDING, RESULT_PENDING, DOCTOR_PENDING, FOLLOWUP, CLOSED |
 | ResultCodeScope | UPPER_GI, LOWER_GI, ANY |
 | ResultSeverityTier | ROUTINE, ATTENTION, CRITICAL |

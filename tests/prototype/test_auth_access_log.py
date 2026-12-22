@@ -12,6 +12,7 @@ from alembic.config import Config
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 import pytest
+import time
 from sqlalchemy import create_engine, event, inspect, select, text
 from sqlalchemy.exc import DBAPIError
 
@@ -21,7 +22,8 @@ from app.kernel.patients import patients
 from app.kernel.security_db import access_logs, metadata as kernel_metadata, permission_history, staff
 from app.main import create_app
 from app.manage import main as manage_main
-from app.modules.endoscopy_pathology.ledger_db import PostgresStore, database_url
+from app.modules.endoscopy_pathology import ledger, manual_dashboard
+from app.modules.endoscopy_pathology.ledger_db import PostgresStore, database_url, exports
 from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
 from app.modules.screening_lab.dashboard import LabDashboardService
 from app.modules.screening_lab.store import PostgresLabStore
@@ -464,13 +466,161 @@ def test_copy_uses_written_rows_once_and_rolls_back_partial_audit(
     assert sorted(written) == ["T-801", "T-801", "T-802"]
     exported = [r for r in logs(clean) if r.action == "EXPORT"]
     assert len(exported) == 2 and {r.subject_ref for r in exported} == {refs[chart] for chart in written}
-    assert all((r.actor_id, r.target_type, r.detail_count, r.outcome) == (actor, "excel_export", 3, "OK")
+    assert all((r.actor_id, r.target_type, r.detail_count, r.outcome) == (actor, "excel_export", 3, f"PREPARED:{record.id}")
                for r in exported)
+    result_row, = [r for r in logs(clean) if r.action == "EXPORT_FILE"]
+    assert (result_row.target_type, result_row.outcome, result_row.subject_ref) == (str(record.id), "PUBLISHED", None)
+    assert record.publication == "PUBLISHED"
     private = (*refs, "합성대상", "합성위치", "T908010", result, record.file_name, str(tmp_path))
-    assert not any(value in repr(exported) for value in private)
+    assert not any(value in repr([*exported, result_row]) for value in private)
     found, total = logger.search(clock.now() - timedelta(days=1), clock.now() + timedelta(days=1),
                                  subject="T-801", action="EXPORT")
     assert total == 1 and found[0].subject_ref == refs["T-801"]
+    assert logger.verify()["ok"]
+
+
+def _export_case(service, case):
+    day = date(2026, 11, 5)
+    ids = [service.register("CLO" if case == "clo" else "BIOPSY", f"T-77{n}", f"합성출력{n}", day,
+                            procedure_type="stomach", specimen_count="1") for n in (1, 2)]
+    if case == "followups":
+        service.handoff("테스트접수", "테스트인계", "테스트수령", 2)
+        for n, entry_id in enumerate(ids):
+            service.receive(entry_id, f"T77000{n}", "H#1", "합성위치")
+            service.decide(entry_id, "required", day + timedelta(days=5))
+        return "/ledger/export/followups", {}
+    if case == "paper":
+        return "/ledger/paper/export", {}
+    return "/ledger/export", {"ledger": case}
+
+
+@pytest.mark.parametrize("case", ["tissue", "clo", "followups", "paper"])
+@pytest.mark.parametrize("timing", ["IMMEDIATE", "DEFERRED"])
+def test_no_public_file_during_second_export_insert_or_commit(parts, clean, tmp_path, case, timing):
+    """별도 DB 연결이 두 번째 감사 행을 대기시킨 사이 호스트 관찰자가 출력 폴더 전체를 확인한다."""
+    app, auth, logger, service = parts
+    make_staff(auth, "waitdoctor", ["DOCTOR"])
+    path, data = _export_case(service, case)
+    with TestClient(app, base_url="https://testserver", client=OFFICE_PC, raise_server_exceptions=False) as client:
+        login(client, "waitdoctor")
+        data["csrf_token"] = csrf(client)
+        before = logs(clean)
+        with clean.begin() as db:
+            db.exec_driver_sql("""
+                CREATE FUNCTION block_second_export() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF (SELECT count(*) FROM access_logs WHERE action='EXPORT'
+                        AND sequence_no <= NEW.sequence_no) = 2 THEN
+                        PERFORM pg_advisory_xact_lock(771120);
+                        RAISE EXCEPTION 'SYNTHETIC_SECOND_EXPORT_FAILURE';
+                    END IF;
+                    RETURN NEW;
+                END $$""")
+            db.exec_driver_sql(f"""
+                CREATE CONSTRAINT TRIGGER block_export AFTER INSERT ON access_logs
+                DEFERRABLE INITIALLY {timing} FOR EACH ROW WHEN (NEW.action = 'EXPORT')
+                EXECUTE FUNCTION block_second_export()""")
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with clean.begin() as observer:
+                    observer.exec_driver_sql("SELECT pg_advisory_xact_lock(771120)")
+                    future = pool.submit(client.post, path, data=data, follow_redirects=False)
+                    deadline = time.monotonic() + 10
+                    while not observer.scalar(text("""SELECT EXISTS (SELECT FROM pg_locks
+                            WHERE locktype='advisory' AND objid=771120 AND NOT granted
+                            AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))""")):
+                        assert not future.done() and time.monotonic() < deadline
+                        time.sleep(0.02)
+                    assert not list(tmp_path.iterdir())
+                    assert not observer.execute(select(exports)).first()
+                    assert logs(clean) == before
+                assert future.result(timeout=10).status_code == 500
+        finally:
+            with clean.begin() as db:
+                db.exec_driver_sql("DROP TRIGGER block_export ON access_logs")
+                db.exec_driver_sql("DROP FUNCTION block_second_export()")
+        assert not list(tmp_path.iterdir()) and not service._store.exports()
+        assert logs(clean) == before and logger.verify()["ok"]
+        assert client.post(path, data=data, follow_redirects=False).status_code == 303
+        record, = service._store.exports()
+        assert record.publication == "PUBLISHED" and (tmp_path / record.file_name).is_file()
+        prepared = [row for row in logs(clean) if row.action == "EXPORT"]
+        assert len(prepared) == 2 and all(row.outcome == f"PREPARED:{record.id}" for row in prepared)
+        assert {row.subject_ref for row in prepared} == {str(e.patient_id) for e in service._store.entries()}
+        assert logger.verify()["ok"]
+
+
+@pytest.mark.parametrize("mode,status,expected", [
+    ("success", 303, "PUBLISHED"), ("collision", 409, "CONFLICT"), ("write", 503, "FAILED"),
+    ("result_lost", 503, None), ("replaced_folder", 503, "FAILED"),
+])
+def test_export_publication_after_commit_preserves_evidence(parts, clean, tmp_path, monkeypatch, mode, status, expected):
+    app, auth, logger, service = parts
+    actor = make_staff(auth, "publishdoctor", ["DOCTOR"])
+    path, data = _export_case(service, "tissue")
+    original = manual_dashboard.publish_workbook
+    original_log = logger.record
+    existing = b"SYNTHETIC_EXISTING"
+    sentinel = tmp_path / "keep.xlsx"
+    sentinel.write_bytes(existing)
+    observed = []
+
+    def publish(content, target):
+        # 타 연결에서 환자별 감사와 파일 이력이 모두 보이는 시점에만 파일을 연다.
+        with clean.connect() as reader:
+            record = reader.execute(select(exports)).one()
+            assert record.actor_id == actor and record.file_name == target.name and record.row_count == 2
+            prepared = reader.execute(select(access_logs).where(access_logs.c.action == "EXPORT")).all()
+            assert len(prepared) == 2 and all(r.outcome == f"PREPARED:{record.id}" for r in prepared)
+        observed.append(record.id)
+        if mode == "collision":
+            target.write_bytes(existing)
+        if mode == "write":
+            def fail_sync(fd):
+                assert target.stat().st_size == len(content)
+                raise OSError("SYNTHETIC_PRIVATE_PATH")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(ledger.os, "fsync", fail_sync)
+                return original(content, target)
+        return original(content, target)
+
+    def record_event(**kwargs):
+        if kwargs["action"] == "EXPORT_FILE" and mode == "result_lost":
+            raise RuntimeError("SYNTHETIC_RESULT_FAILURE")
+        original_log(**kwargs)
+        if kwargs["action"] == "EXPORT" and mode == "replaced_folder":
+            tmp_path.rename(tmp_path.with_name(tmp_path.name + "_original"))
+            tmp_path.mkdir()
+
+    monkeypatch.setattr(manual_dashboard, "publish_workbook", publish)
+    monkeypatch.setattr(logger, "record", record_event)
+    with client_for(app) as client:
+        login(client, "publishdoctor")
+        response = client.post(path, data={**data, "csrf_token": csrf(client)}, follow_redirects=False)
+        assert response.status_code == status and "SYNTHETIC_" not in response.text
+        assert str(tmp_path) not in response.text
+        record, = service._store.exports()
+        assert record.publication == expected and record.actor_id == actor
+        assert record.publication_label in client.get("/ledger/excel").text
+    if mode == "replaced_folder":
+        assert not observed and not list(tmp_path.iterdir())
+        sentinel = tmp_path.with_name(tmp_path.name + "_original") / sentinel.name
+    else:
+        assert observed == [record.id]
+    assert sentinel.read_bytes() == existing
+    target = tmp_path / record.file_name
+    if mode == "collision":
+        assert target.read_bytes() == existing
+    elif mode in {"success", "result_lost"}:
+        book = load_workbook(target, read_only=True)
+        assert book.active.max_row == 3
+        book.close()
+    else:
+        assert not target.exists()
+    rows = [row for row in logs(clean) if row.action in {"EXPORT", "EXPORT_FILE"}]
+    assert [r.outcome for r in rows] == [f"PREPARED:{record.id}"] * 2 + ([expected] if expected else [])
+    assert not any(value in repr(rows) for value in ("합성출력", "T-77", str(tmp_path), record.file_name, "SYNTHETIC_"))
     assert logger.verify()["ok"]
 
 

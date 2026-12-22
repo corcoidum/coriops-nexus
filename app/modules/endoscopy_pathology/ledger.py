@@ -19,8 +19,6 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 import yaml
 
-from app.kernel.database import on_rollback
-
 
 type RecordKey = tuple[str, str]
 EXCEL_CELL_TEXT_LIMIT = 32767
@@ -223,28 +221,37 @@ def merge_records(
 
 def save_new_workbook(workbook: Workbook, path: Path, *, create_parent: bool = True) -> Path:
     """새 파일에만 저장한다. 검증·직렬화 실패와 기존 파일 덮어쓰기를 구분한다."""
+    content = workbook_bytes(workbook)
     path = Path(path)
-    content = BytesIO()
-    workbook.save(content)
     if create_parent:
         path.parent.mkdir(parents=True, exist_ok=True)
+    return publish_workbook(content, path)
+
+
+def workbook_bytes(workbook: Workbook) -> bytes:
+    content = BytesIO()
+    workbook.save(content)
+    return content.getvalue()
+
+
+def publish_workbook(content: bytes, path: Path) -> Path:
+    """직렬화된 내용만 새 파일로 게시한다. 장부 DB 모드에서는 커밋 이후에만 호출한다."""
     # 기존 파일과 링크는 거부한다. 실패 시 이번에 연 파일과 동일할 때만 정리한다.
-    with open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as destination:
-        created = os.fstat(destination.fileno())
-
-        def undo() -> None:
-            try:
-                if os.path.samestat(created, path.lstat()):
-                    path.unlink()
-            except FileNotFoundError:
-                pass
-
-        on_rollback(undo)
-        try:
-            destination.write(content.getbuffer())
+    created = None
+    try:
+        with open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as destination:
+            created = os.fstat(destination.fileno())
+            if destination.write(content) != len(content):
+                raise OSError("INCOMPLETE_WORKBOOK")
             destination.flush()
-        except OSError:
-            destination.close()
-            undo()
-            raise
+            os.fsync(destination.fileno())
+        if not os.path.samestat(created, path.lstat()):
+            raise OSError("OUTPUT_CHANGED")
+    except OSError:
+        try:
+            if created is not None and os.path.samestat(created, path.lstat()):
+                path.unlink()
+        except FileNotFoundError:
+            pass
+        raise
     return path

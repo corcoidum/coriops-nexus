@@ -98,8 +98,13 @@ def verify(client: Client, password: str, export_dir: Path) -> None:
     rows = re.findall(r"<tr><td>\d+</td>(.*?)</tr>", page, re.S)
     cells = [re.findall(r"<td[^>]*>(.*?)</td>", row, re.S) for row in rows]
     actions = {(row[3], row[4]) for row in cells if len(row) == 8 and row[1] == USERNAME and row[7] == "OK"}
-    recorded_actions = {action for action, _ in actions}
-    if "해시 체인 일치" not in page or ("등록", CHART) not in actions or not {"로그인", "엑셀 출력"} <= recorded_actions:
+    prepared = [row[7].removeprefix("PREPARED:") for row in cells if len(row) == 8 and row[1] == USERNAME
+                and row[3] == "엑셀 출력" and row[4] != CHART and row[7].startswith("PREPARED:")]
+    published = [row[5] for row in cells if len(row) == 8 and row[1] == USERNAME
+                 and row[3] == "파일 게시" and row[7] == "PUBLISHED"]
+    _, history = client.check("/ledger/excel", 200)
+    if (len(prepared) != 1 or prepared != published or "게시 완료" not in history
+            or "해시 체인 일치" not in page or ("등록", CHART) not in actions or ("로그인", "—") not in actions):
         raise RuntimeError("합성 계정의 로그인·접수·출력 기록 또는 해시 체인을 확인하지 못했습니다.")
 
 
