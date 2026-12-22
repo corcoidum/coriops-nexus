@@ -63,14 +63,48 @@ def main() -> int:
                    success=expected_error is None, expected_error=expected_error)
 
     def empty_target():
-        count = run("exec", "-T", "restore", "psql", "-U", "backup_demo", "-d", "coriops_restore_test",
-                    "-Atqc", "SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace")
-        if count != "0":
+        if run(*restore, "archive", "check-empty") != "RESTORE_TARGET_EMPTY":
             raise RuntimeError("TARGET_CHANGED")
+
+    def verify_copy(restored):
+        if json.loads(reader("scripts.backup_check", "snapshot", restored=restored)) != baseline:
+            raise RuntimeError("DATABASE_BASELINE_MISMATCH")
+        if reader("scripts.audit_checkpoint", "compare", restored=restored, stdin=anchor) != "MATCH":
+            raise RuntimeError("EXTERNAL_ANCHOR_MISMATCH")
+
+    def reject_existing_objects():
+        # 각 대상은 별도 서버의 새 DB다. 기존 객체를 치우고 같은 DB에 다시 복원하지 않는다.
+        for kind, ddl in (
+            ("function", "CREATE FUNCTION marker() RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+            ("type", "CREATE TYPE marker AS ENUM ('synthetic')"),
+            ("schema", "CREATE SCHEMA marker"),
+        ):
+            database = f"{kind}_restore_test"
+            run("exec", "-T", "refuse", "createdb", "-U", "backup_demo", database)
+            env["PGPASSWORD"] = env["CORIOPS_BACKUP_TEST_PASSWORD"]
+            refused = ["run", "--rm", "-e", "PGHOST=refuse", "-e", f"PGDATABASE={database}",
+                       "-e", "PGUSER=backup_demo", "-e", "PGPASSWORD", "-v", f"{keys}:/keys:ro", "archive"]
+            run(*refused, "check-empty")
+            run("exec", "-T", "refuse", "psql", "-X", "-U", "backup_demo", "-d", database,
+                "-v", "ON_ERROR_STOP=1", "-c", ddl)
+
+            def fingerprint():
+                # 덤프는 파이프 안에서만 처리하고 매번 달라지는 psql 제한 키 줄은 제외한다.
+                return run("exec", "-T", "refuse", "sh", "-ec",
+                           r"""set -o pipefail
+                           pg_dump -U backup_demo -d "$1" --schema-only |
+                               sed '/^\\restrict /d; /^\\unrestrict /d' | sha256sum""", "sh", database)
+
+            before = fingerprint()
+            for args in (["check-empty"], ["restore-test", filename]):
+                run(*refused, *args, success=False, expected_error="RESTORE_TARGET_NOT_EMPTY")
+            if fingerprint() != before:
+                raise RuntimeError("REJECTED_TARGET_CHANGED")
+            verify_copy(False)
 
     try:
         run("build", "keys", "check")
-        run("up", "-d", "--wait", "source", "restore")
+        run("up", "-d", "--wait", "source", "restore", "refuse")
         run("run", "--rm", "keys")
         run("run", "--rm", "keys", "age-keygen", "-o", "/keys/wrong.key")
         env["CORIOPS_BACKUP_TEST_RECIPIENT"] = run("run", "--rm", "keys", "age-keygen", "-y", "/keys/identity.key")
@@ -90,6 +124,7 @@ def main() -> int:
         if (not data.startswith(b"age-encryption.org/v1\n") or b"T-BACKUP0001" in data
                 or sha256(data).hexdigest() != (archive / (filename + ".sha256")).read_text().split()[0]):
             raise RuntimeError("BACKUP_REHEARSAL_NOT_ENCRYPTED")
+        reject_existing_objects()
         env["PGPASSWORD"] = env["CORIOPS_BACKUP_TEST_PASSWORD"]
         restore = ["run", "--rm", *target, "-e", "PGUSER=backup_demo", "-e", "PGPASSWORD",
                    "-v", f"{keys}:/keys:ro"]
@@ -110,12 +145,6 @@ def main() -> int:
         run(*restore, "archive", "restore-test", filename)
         restore_seconds = round(monotonic() - restore_start, 2)
         run("run", "--rm", *target, "prepare", "python", "-m", "scripts.role_smoke", "restore")
-
-        def verify_copy(restored):
-            if json.loads(reader("scripts.backup_check", "snapshot", restored=restored)) != baseline:
-                raise RuntimeError("DATABASE_BASELINE_MISMATCH")
-            if reader("scripts.audit_checkpoint", "compare", restored=restored, stdin=anchor) != "MATCH":
-                raise RuntimeError("EXTERNAL_ANCHOR_MISMATCH")
 
         verify_copy(True)
         if run("run", "--rm", *target, "prepare", "python", "-m", "scripts.role_smoke",
@@ -140,6 +169,7 @@ def main() -> int:
         result = dict(counts=baseline["counts"], lab_rows=baseline["counts"]["LAB"], business_preserved=True,
                       verified_owners=dict(Counter(row[0] for row in baseline["owners"])),
                       append_only_triggers_ok=True, owner_trigger_rollback_ok=True,
+                      function_type_schema_rejected=True, function_acl_ok=True,
                       access_chain_ok=True, supplement_audit_ok=True, wrong_anchor_rejected=True,
                       export_rows=baseline["tables"]["ledger_exports"][0],
                       access_rows=json.loads(anchor)["count"], legacy_export_preserved=True, external_anchor="MATCH",

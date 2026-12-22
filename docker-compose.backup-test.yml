@@ -13,7 +13,7 @@ services:
       timeout: 3s
       retries: 30
     networks: [private]
-  restore:
+  restore: &restore
     image: postgres:16.14-alpine
     environment:
       POSTGRES_DB: coriops_restore_test
@@ -26,6 +26,8 @@ services:
       timeout: 3s
       retries: 30
     networks: [private]
+  # 기존 객체가 있는 거부 대조군은 복원 전용 클러스터와 분리한다.
+  refuse: *restore
   keys:
     build: {context: ., dockerfile: Dockerfile.backup}
     image: ${COMPOSE_PROJECT_NAME}-backup:local

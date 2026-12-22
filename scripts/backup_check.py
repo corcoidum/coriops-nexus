@@ -146,6 +146,13 @@ def snapshot(db):
         FROM pg_proc WHERE pronamespace='public'::regnamespace AND prokind='f'
         ORDER BY 1,2
     """))
+    functions = db.exec_driver_sql("""
+        SELECT proname, has_function_privilege('nexus_app', oid, 'EXECUTE'),
+               has_function_privilege('nexus_backup', oid, 'EXECUTE')
+        FROM pg_proc WHERE pronamespace='public'::regnamespace ORDER BY proname
+    """).all()
+    if functions != [("coriops_append_only", False, False), ("future_function", False, False)]:
+        raise ValueError("FUNCTION_EXECUTE_MISMATCH")
     # 복원 때 FK 생성·검증이 끝나야 한다. 정의도 전후 비교해 제약 자체가 사라진 경우를 잡는다.
     foreign_keys = db.exec_driver_sql("""
         SELECT conrelid::regclass::text, conname, pg_get_constraintdef(oid), convalidated
