@@ -1,0 +1,28 @@
+{
+	admin off
+	skip_install_trust
+	auto_https disable_redirects
+	servers {
+		strict_sni_host on
+	}
+	# 프록시 오류에도 요청 URI·쿼리가 들어갈 수 있다. 접속기록은 앱에서만 남긴다.
+	log default {
+		output discard
+	}
+}
+
+http:// {
+	@expected host nexus.test
+	redir @expected https://nexus.test{uri} 308
+	respond 403
+}
+
+https://nexus.test {
+	tls internal
+	# 전달받은 출처를 지우고 Caddy가 현재 연결에서 X-Forwarded-For/Proto/Host를 다시 만든다.
+	request_header -X-Forwarded-*
+	reverse_proxy ledger:8000 {
+		header_up -Forwarded
+		header_up -X-Real-IP
+	}
+}

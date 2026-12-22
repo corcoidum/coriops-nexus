@@ -1,0 +1,98 @@
+# 합성 리허설 전용. scripts/https_smoke.py가 임의 프로젝트 이름과 일회용 비밀번호로 실행한다.
+# 호스트에 게시하는 포트가 없다. PC·프록시 뒤·DB를 각각 다른 내부망에 둔다.
+x-client: &client
+  image: ${COMPOSE_PROJECT_NAME}-https:local
+  pull_policy: never
+  command: [sleep, infinity]
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+
+services:
+  db:
+    image: postgres:16.14-alpine
+    environment:
+      POSTGRES_DB: rehearsal
+      POSTGRES_USER: rehearsal
+      POSTGRES_PASSWORD: ${REHEARSAL_PASSWORD:?합성 시험 암호가 필요합니다}
+    tmpfs: [/var/lib/postgresql/data]
+    networks: [database]
+    healthcheck:
+      test: [CMD, pg_isready, -U, rehearsal, -d, rehearsal]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  ledger:
+    build:
+      context: .
+      dockerfile: Dockerfile.prototype
+    image: ${COMPOSE_PROJECT_NAME}-https:local
+    depends_on:
+      db:
+        condition: service_healthy
+    command: [python, -m, app.ledger_server]
+    healthcheck:
+      test: [CMD, python, -c, "import socket; socket.create_connection(('127.0.0.1', 8000), 2).close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    environment:
+      CORIOPS_NETWORK_MODE: https-rehearsal
+      CORIOPS_DATABASE_URL: postgresql+psycopg://
+      PGHOST: db
+      PGPORT: '5432'
+      PGDATABASE: rehearsal
+      PGUSER: rehearsal
+      PGPASSWORD: ${REHEARSAL_PASSWORD:?합성 시험 암호가 필요합니다}
+      CORIOPS_EXPORT_DIR: /tmp
+    networks:
+      backend:
+        ipv4_address: 198.51.100.3
+      database: {}
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777,noexec,nosuid
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+  caddy:
+    image: caddy:2.11.9-alpine
+    depends_on:
+      ledger:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, test, -s, /data/caddy/pki/authorities/local/root.crt]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - ./config/Caddyfile.rehearsal:/etc/caddy/Caddyfile:ro
+    tmpfs: [/data, /config, /tmp]
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    networks:
+      backend:
+        ipv4_address: 198.51.100.2
+      clients:
+        ipv4_address: 192.0.2.2
+        aliases: [nexus.test]
+  allowed:
+    <<: *client
+    networks:
+      clients:
+        ipv4_address: 192.0.2.20
+  denied:
+    <<: *client
+    networks:
+      clients:
+        ipv4_address: 192.0.2.42
+networks:
+  clients:
+    internal: true
+    ipam:
+      config: [{subnet: 192.0.2.0/24}]
+  backend:
+    internal: true
+    ipam:
+      config: [{subnet: 198.51.100.0/24}]
+  database:
+    internal: true
