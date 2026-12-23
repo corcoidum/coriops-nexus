@@ -441,3 +441,66 @@ def test_imported_entrustment_is_not_a_pending_or_verified_app_handoff(logged):
     assert send(a, intake.HANDOFF, intake.handoff(a, "1")).status_code == 303
     linked = a.get(path).text
     assert "앱 인계표 연결" in linked and "전체 인계가 중지" not in linked and "인계 오류" in linked
+
+
+@pytest.mark.parametrize(("kind", "ledger"), [("CLO", "/clo"), ("STOOL", "/fobt")])
+def test_old_result_tab_returns_only_to_exact_repeat(logged, clock, parts, kind, ledger):
+    a, service = logged
+    auth.make_staff(parts[1], "observer", ["NURSE"])
+    assert send(a, intake.REGISTER, intake.intake(a, "BIOPSY", "T-9807")).status_code == 303
+    assert send(a, intake.REGISTER, intake.intake(a, kind)).status_code == 303
+    second = intake.intake(a, kind)
+    second["confirm_repeat"] = intake.confirmation(send(a, intake.REGISTER, second))
+    location = send(a, intake.REGISTER, second).headers["location"]
+    key = re.search(r"selected_id=([a-f0-9-]{36})", location).group(1)
+    original = f"{ledger}?selected_id={key}"
+    path, work = f"/corrections/exam/{key}", f"/ledger/cases/{key}/receive"
+    with intake.another(clock, "secondshift") as b, intake.another(clock, "observer") as observer:
+        assert f'action="{work}"' in b.get(original).text
+        assert send(a, path, form(a, path, action="CANCEL")).status_code == 303
+        saved = intake.state(service)
+        response = send(b, work, dict(result_notation="+", kind="BIOPSY", next="/dashboard"))
+        assert response.status_code == 409 and 'href="/dashboard"' not in response.text
+        assert re.findall(r'<a [^>]*href="([^"]+)"', response.text) == [original]
+        html = b.get(original).text
+        assert f"회차 {key}" in html and f'href="{path}"' in html and f'action="{work}"' not in html
+        for reply in (send(observer, work, dict(result_notation="+")),
+                      b.post(work, data={"csrf_token": "wrong"}),
+                      send(b, f"/ledger/cases/{uuid4()}/receive", dict(result_notation="+"))):
+            assert reply.status_code in (403, 404) and key not in reply.text and "<a " not in reply.text
+        with auth.client_for(a.app) as expired:
+            denied = expired.post(work, data={"result_notation": "+"})
+            assert denied.status_code == 401 and key not in denied.text and "<a " not in denied.text
+        assert intake.state(service) == saved and len(events(service)) == 1
+
+
+def test_held_completed_biopsy_preserves_readonly_details_after_takeover(logged, parts, clock):
+    a, service = logged
+    auth.make_staff(parts[1], "readbiopsy", ["NURSE"])
+    assert send(a, intake.REGISTER, intake.intake(a, "BIOPSY")).status_code == 303
+    assert send(a, intake.HANDOFF, intake.handoff(a)).status_code == 303
+    key = intake.state(service)[0][0][0]["id"]
+    base, path = f"/ledger/cases/{key}/", f"/corrections/exam/{key}"
+    assert send(a, base + "receive", dict(report_ref="TEST-7878", result_notation="H#1",
+                                          sydney_notation="HP-/IM+", site_summary="합성위치")).status_code == 303
+    assert send(a, base + "decide", dict(mode="not_required", reason="합성기존지시")).status_code == 303
+    original = f"/dashboard?selected_id={key}"
+
+    def verify(client):
+        html = client.get(original).text
+        assert all(text in html for text in ("H#1", "HP-/IM+", "합성기존지시", "기록: firstshift"))
+        assert f'action="{base}' not in html
+
+    def source():
+        with service.engine.connect() as db:
+            return [db.exec_driver_sql(f"SELECT to_jsonb(t) FROM {name} t").all()
+                    for name in ("exam_results", "doctor_reviews", "specimens")]
+
+    verify(a)
+    snapshot = source()
+    assert send(a, path, form(a, path, reason="REPLY")).status_code == 303
+    with intake.another(clock, "secondshift") as b, intake.another(clock, "readbiopsy") as nurse:
+        assert send(b, path, form(b, path, action="TAKEOVER")).status_code == 303
+        for client in (a, b, nurse):
+            verify(client)
+        assert source() == snapshot and len(events(service)) == 2

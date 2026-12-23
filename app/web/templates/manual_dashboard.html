@@ -11,6 +11,15 @@
 {%- set p = positive if positive is not none else current.positive -%}
 {{ current.path }}?stage={{ s }}&amp;kind={{ k }}{% if text %}&amp;q={{ text|urlencode }}{% endif %}{% if page > 1 %}&amp;page={{ page }}{% endif %}{% if selected_id %}&amp;selected_id={{ selected_id }}{% endif %}{% if new %}&amp;new=1{% endif %}{% if p %}&amp;positive=1{% endif %}{% if d and s == 'FOLLOWUP' %}&amp;due={{ d }}{% if d == 'range' %}&amp;due_from={{ current.due_from }}&amp;due_to={{ current.due_to }}{% endif %}{% endif %}
 {%- endmacro %}
+{% macro result_preview() %}
+<dl class="result-preview">
+  {% if selected.report_ref %}<div><dt>접수번호</dt><dd>{{ selected.report_ref }}</dd></div>{% endif %}
+  <div><dt>결과</dt><dd>{% for finding in selected.findings %}<span class="finding-chip {% if not finding.registered %}unregistered{% endif %}">{{ finding.display() }}</span>{% else %}{{ selected.result_code or '—' }}{% endfor %}</dd></div>
+  {% if sydney_text %}<div><dt>Sydney</dt><dd>{{ sydney_text }}</dd></div>{% endif %}
+  {% if selected.site %}<div><dt>부위</dt><dd>{{ selected.site }}</dd></div>{% endif %}
+  {% if selected.reported_on %}<div><dt>회신날짜</dt><dd>{{ selected.reported_on.strftime('%Y.%m.%d') }}</dd></div>{% endif %}
+</dl>
+{% endmacro %}
 {% block content %}
     {% if ledger == 'fobt' %}
     <div class="page-heading"><div><span class="eyebrow">FOBT LEDGER</span><h1>분변잠혈 대장</h1><p>당일 제출 대상자를 접수하고, 다음날 결과 대기 목록에서 결과를 입력합니다. 이후 원장 확인을 기록하며 종이 대장 ③ 양식으로 출력합니다.</p></div>
@@ -204,12 +213,12 @@
           {% if selected.kind == 'BIOPSY' and selected.specimen_count is none %}<strong>병 수 미상 · 원자료 대조 필요</strong>{% endif %}
           {% if selected.correction_pending %}
           <p class="notice" role="alert">정정·취소 미결 · 처리 중지. 교대 이력을 확인하세요.</p>
-          <dl class="result-preview">
-            {% if selected.report_ref %}<div><dt>기존 접수번호</dt><dd>{{ selected.report_ref }}</dd></div>{% endif %}
-            {% if selected.reported_on %}<div><dt>기존 결과</dt><dd>{{ selected.result_notation or '—' }} · {{ selected.reported_on }}</dd></div>{% endif %}
-            {% if selected.site %}<div><dt>부위</dt><dd>{{ selected.site }}</dd></div>{% endif %}
-            {% if selected.decided_at %}<div><dt>기존 지시</dt><dd>{{ selected.followup_due or selected.no_followup_reason or '기록 있음' }}</dd></div>{% endif %}
-          </dl>
+          {{ result_preview() }}
+          {% if selected.decided_at %}
+          <div class="decision-box"><span>기존 지시</span><strong>{{ selected.followup_due or selected.no_followup_reason or '기록 있음' }}</strong>
+            {% if selected.decided_by %}<p class="recorded-by">기록: {{ selected.decided_by }}</p>{% endif %}
+          </div>
+          {% endif %}
           {% elif sel_stage == 'HANDOFF_PENDING' %}
           {% if handoff_blocked and pickup.pending_specimens is not none %}
           <p class="form-intro">정정·취소 미결 검체가 있어 전체 인계를 중지했습니다.</p>
@@ -232,13 +241,7 @@
             <button class="button primary full" type="submit">결과 입력 완료 <span aria-hidden="true">→</span></button>
           </form>
           {% else %}
-          <dl class="result-preview">
-            {% if selected.report_ref %}<div><dt>접수번호</dt><dd>{{ selected.report_ref }}</dd></div>{% endif %}
-            <div><dt>결과</dt><dd>{% for finding in selected.findings %}<span class="finding-chip {% if not finding.registered %}unregistered{% endif %}">{{ finding.display() }}</span>{% else %}{{ selected.result_code or '—' }}{% endfor %}</dd></div>
-            {% if sydney_text %}<div><dt>Sydney</dt><dd>{{ sydney_text }}</dd></div>{% endif %}
-            {% if selected.site %}<div><dt>부위</dt><dd>{{ selected.site }}</dd></div>{% endif %}
-            {% if selected.reported_on %}<div><dt>회신날짜</dt><dd>{{ selected.reported_on.strftime('%Y.%m.%d') }}</dd></div>{% endif %}
-          </dl>
+          {{ result_preview() }}
           {% if sel_stage == 'DOCTOR_PENDING' and not has_followup %}
           <p class="form-intro">원장이 결과를 확인했음을 기록합니다. 재검 예정일은 두지 않습니다.{% if alert.level == 'warn' and positive_label %} 양성 표기 결과라 {{ positive_label }}자 수에 들어갑니다.{% endif %}</p>
           <form action="/ledger/cases/{{ selected.id }}/decide" method="post">

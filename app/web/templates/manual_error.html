@@ -8,6 +8,9 @@
 {% if request.state.correction_failure %}
 <p>처리를 중지하고 수기 중지대장과 교대 인수를 유지하세요. 응답이 없어도 자동 재전송하지 마세요. 원본·최신 버전·요청 번호와 권한자의 감사를 대조하고 미저장이 확인된 경우에만 다시 요청하세요.</p>
 {% if request.state.correction_path %}<a class="button primary" href="{{ request.state.correction_path }}">같은 원접수의 미결·이력 재조회</a>{% endif %}
+{% elif request.method == "POST" and request.url.path.startswith("/ledger/cases/") %}
+<p>업무를 중지하고 원접수와 수기 중지대장을 담당자와 대조하세요. 자동 재전송하지 마세요.</p>
+{% if request.state.entry_path %}<a class="button primary" href="{{ request.state.entry_path }}">같은 장부·원회차의 최신 상태 조회</a>{% endif %}
 {% elif receipt or request.state.lab_failure %}
 {% if request.state.lab_failure != 500 %}<p>종결을 중지하세요. 자동 재전송하지 말고 담당자와 최신 회차·버전·이력 및 원본을 대조하세요.</p>{% endif %}
 {% if receipt %}<a class="button primary" href="/lab?selected_id={{ receipt }}">같은 혈액 회차의 최신 상태 조회</a>{% endif %}

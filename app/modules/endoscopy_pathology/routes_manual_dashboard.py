@@ -4,6 +4,7 @@
 목록은 LIST(이름 가림), 상세는 VIEW(전체 이름), 변경은 CREATE/UPDATE로 차트번호마다 한 행씩 기록한다.
 """
 
+from contextlib import contextmanager
 from typing import Annotated
 from urllib.parse import urlencode
 from uuid import UUID, uuid4
@@ -13,7 +14,7 @@ from fastapi.responses import RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from app.kernel.form_requests import conflict, digest, submitted_fields
-from app.kernel.web import audit, check_csrf, client_ip, render, require
+from app.kernel.web import UserError, audit, current_actor, check_csrf, client_ip, render, require
 
 from .excel_io import PAPER_FORMS
 from .ledger_model import KINDS, KST, PROCEDURE_LABELS, STAGE_LABELS
@@ -60,6 +61,27 @@ def case_redirect(service: ManualDashboardService, entry_id: UUID, stage: str, k
     keep = not stage or service.stage_of(entry_id) == stage
     return redirect(service.ledger_path_of(entry_id), stage=stage, kind=kind,
                     selected_id=entry_id if keep else None)
+
+
+@contextmanager
+def edit_case(request: Request, service: ManualDashboardService, entry_id: UUID):
+    try:
+        with service.edit_transaction([entry_id]):
+            yield
+        return
+    except UserError as error:
+        if error.status_code not in (409, 500):
+            raise
+        failure = error
+    except Exception:
+        failure = DashboardError("저장 여부를 확인할 수 없습니다.", 500)
+    # 쓰기 종료 뒤 서버의 원접수로만 복귀한다. 제출된 종류·검색 조건·이동 주소를 쓰지 않는다.
+    if current_actor(request).can("ledger.view"):
+        try:
+            request.state.entry_path = f"{service.ledger_path_of(entry_id)}?selected_id={entry_id}"
+        except Exception:
+            pass
+    raise failure from None
 
 
 def _export_forms(context: dict, actor, service: ManualDashboardService) -> None:
@@ -212,7 +234,7 @@ def receive(request: Request, entry_id: UUID, service: Service, report_ref: Anno
             sydney_notation: Annotated[str, Form()] = "",
             return_stage: ReturnStage = "", return_kind: ReturnKind = ""):
     require(request, "ledger.result")
-    with service.edit_transaction([entry_id]):
+    with edit_case(request, service, entry_id):
         service.receive(entry_id, report_ref, result_notation, site_summary, sydney_notation)
         audit(request, "UPDATE", "ledger_result", subjects=[service.subject_of(entry_id)])
         return case_redirect(service, entry_id, return_stage, return_kind)
@@ -223,7 +245,7 @@ def decide(request: Request, entry_id: UUID, service: Service, mode: Annotated[s
            due_date: Annotated[str, Form()] = "", reason: Annotated[str, Form()] = "",
            return_stage: ReturnStage = "", return_kind: ReturnKind = ""):
     actor = require(request, "ledger.decide")
-    with service.edit_transaction([entry_id]):
+    with edit_case(request, service, entry_id):
         service.decide(entry_id, mode, form_date(due_date), reason, actor=actor.label)
         audit(request, "UPDATE", "ledger_decision", subjects=[service.subject_of(entry_id)])
         return case_redirect(service, entry_id, return_stage, return_kind)
@@ -243,7 +265,7 @@ def bulk_decide(request: Request, service: Service, entry_ids: Annotated[list[UU
 def followup_done(request: Request, entry_id: UUID, service: Service, done_on: Annotated[str, Form()] = "",
                   return_stage: ReturnStage = "", return_kind: ReturnKind = ""):
     actor = require(request, "ledger.followup")
-    with service.edit_transaction([entry_id]):
+    with edit_case(request, service, entry_id):
         service.complete_followup(entry_id, form_date(done_on), actor=actor.label)
         audit(request, "UPDATE", "ledger_followup", subjects=[service.subject_of(entry_id)])
         return case_redirect(service, entry_id, return_stage, return_kind)
