@@ -396,3 +396,79 @@ def test_same_chart_same_date_confirmation_shows_original_encounter_evidence(log
     assert [(e.report_ref, e.procedure_type) for e in service._store.entries()] == [("T-9102", "colon")]
     saved = state(service)
     assert len(saved[0]) == len(saved[2]) == len(saved[-1]) == 1
+
+
+@pytest.mark.parametrize("index,value", [
+    (0, None), (0, "=DATE(2026,11,5)"), (0, "#VALUE!"), (0, 2026112), (0, "2026112"),
+    (6, "#N/A"), (13, "#N/A"), (13, "=TODAY()"), (4, "#REF!"), (10, "=2+2"),
+    (2, None), (3, None), (2, "잘못된차트"), (4, "형식오류"),
+])
+def test_invalid_numbered_row_never_hands_its_db_candidate_to_a_blank_row(logged, index, value):
+    client, service = logged
+    original = row("X001")
+    seed = period_book("tissue", [original, row("X099", "T-2099")])
+    service.commit_import(service.preview_import(seed, "tissue"))
+    with service.engine.connect() as db:
+        ids = dict(db.exec_driver_sql("SELECT report_ref, id FROM exams").all())
+    before = state(service)
+    invalid = row("X001", kind="colon")
+    invalid[index] = value
+    new, blank = row("X055", "T-2055"), row(count=8)
+    for first in ([invalid, new], [new, invalid]):
+        for sheets in ([first, [blank]], [[blank], first]):
+            content = period_book("tissue", *sheets)
+            for path in ("/ledger/reconcile", INSPECT, PREVIEW):
+                period = dict(start="2026-11-04", end=str(DAY)) if path == "/ledger/reconcile" else {}
+                page = upload(client, content, "tissue", path, **period)
+                summary = page.context["preview"]
+                assert page.status_code == 200 and summary["blocked"]
+                assert summary["difference_total"] == 0 and summary["new_total"] == 1
+                assert summary["pending_total"] == 1
+                assert sum(s["counts"]["invalid"] for s in summary["sheets"]) == 2
+                assert sum(s["counts"]["same"] for s in summary["sheets"]) == 0
+                assert str(ids["X001"]) not in page.text and "접수번호, 검체수량" not in page.text
+                assert not page.context.get("token") and COMMIT not in page.text
+                if period:
+                    assert summary["pending_total"] == summary["missing_total"] == 1
+                    assert page.text.count("selected_id=") == 1 and f'selected_id={ids["X099"]}' in page.text
+                assert not service._previews and state(service) == before
+
+
+@pytest.mark.parametrize("index,value,held", [
+    (0, None, 1), (0, "=TODAY()", 1), (0, "#N/A", 1), (2, None, 1), (3, None, 1),
+    (1, '="X001"', 0), (1, "#VALUE!", 0), (0, DAY.replace(day=1), 0),
+])
+def test_four_repeats_preserve_exact_matches_and_respect_unreadable_number_or_outside(logged, index, value, held):
+    client, service = logged
+    records = [row("X001", kind="colon"), row("Y101", count=3), row("Y102"), row("X099", "T-2099")]
+    seed = period_book("tissue", records)
+    service.commit_import(service.preview_import(seed, "tissue"))
+    before = state(service)
+    assert compare(client, seed).context["preview"]["same_total"] == 4
+    records[0][index] = value
+    for order in (records, records[::-1]):
+        page = compare(client, period_book("tissue", *[[entry] for entry in order]))
+        summary = page.context["preview"]
+        assert summary["same_total"] == 3 and summary["difference_total"] == summary["new_total"] == 0
+        assert summary["pending_total"] == held and summary["missing_total"] == 1 - held
+        assert page.text.count("selected_id=") == 1 - held
+    assert state(service) == before
+
+
+def test_other_ledger_and_outside_error_do_not_claim_number(logged):
+    client, service = logged
+    service.commit_import(service.preview_import(period_book("tissue", [row("X001")]), "tissue"))
+    before = state(service)
+    old = row("X001")
+    old[0], old[6] = DAY.replace(day=1), "#N/A"
+    stool = short_row(DAY, "X001", "T-2001", "합성대조")
+    stool[0] = "#VALUE!"
+    content = excel(("Biopsy", BIOPSY_HEADERS, [old]), ("Stool", SHORT_HEADERS, [stool]))
+    summary = compare(client, content).context["preview"]
+    assert summary["pending_total"] == 0 and summary["missing_total"] == 1
+    mixed = excel(("Biopsy", BIOPSY_HEADERS, [row("X001")]), ("Stool", SHORT_HEADERS, [stool]))
+    for path in (INSPECT, PREVIEW):
+        page = upload(client, mixed, "", path)
+        assert page.context["preview"]["sheets"][0]["counts"]["same"] == 1
+        assert COMMIT not in page.text
+    assert state(service) == before

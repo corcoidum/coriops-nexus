@@ -893,7 +893,7 @@ class ManualDashboardService:
         duplicates = self._duplicate_fields(parsed)
         mixed = self._mixed_keys(parsed)
         review_rows = {(i.sheet, i.row) for i in issues if i.row}
-        invalid_dates = {(i.sheet, i.row) for i in issues if i.code == "INVALID_DATE"}
+        invalid_rows = {(i.sheet, i.row) for i in issues if i.code in ("INVALID_DATE", "INVALID_VALUE", "UNNAMED_COLUMN")}
         name_conflicts = {(i.sheet, i.row) for i in issues if i.code == "NAME_MISMATCH"}
         result_reviews = {(i.sheet, i.row) for i in issues if i.code in ("REVIEW_SYDNEY", "REVIEW_RESULT")}
         for sheet in parsed.sheets:
@@ -910,20 +910,20 @@ class ManualDashboardService:
                 if duplicate:
                     issues.append(Issue(sheet.sheet, draft.row, "DUPLICATE_REVIEW", duplicates[draft.key]))
                     counts["duplicates"] += 1
+                location = (sheet.sheet, draft.row)
+                match = by_ref.get((draft.kind, draft.report_ref)) if draft.report_ref else None
                 if not reconcile and draft.key in mixed:
                     issues.append(Issue(sheet.sheet, draft.row, "MIXED_IDENTITY"))
+                    if match:
+                        pending.add(match.id)
                     continue
-                location = (sheet.sheet, draft.row)
-                review = duplicate or location in invalid_dates or (reconcile and location in review_rows)
+                review = duplicate or location in invalid_rows or (reconcile and location in review_rows)
                 name_conflict = (sheet.sheet, draft.row) in name_conflicts
                 if not name_conflict and draft.chart_no in names and names[draft.chart_no] != draft.patient_name:
                     issues.append(Issue(sheet.sheet, draft.row, "NAME_MISMATCH", "수진자명"))
                     name_conflict = True
                 if name_conflict:
-                    if not reconcile:
-                        continue
                     review = True
-                match = by_ref.get((draft.kind, draft.report_ref)) if draft.report_ref else None
                 if match is not None and (match.chart_no != draft.chart_no or match.exam_date != draft.exam_date
                                           or (match.procedure_type and draft.procedure_type
                                               and match.procedure_type != draft.procedure_type)):
@@ -971,10 +971,11 @@ class ManualDashboardService:
             # 다회차의 나머지 후보는 소거법으로 배정하지 않는다.
             pending.difference_update(match.id for draft, match, _ in pairs
                                       if draft.report_ref and draft.report_ref == match.report_ref)
-            for sheet in parsed.sheets:
-                if not sheet.skipped:
-                    pending.update(by_ref[sheet.kind, ref].id for ref in sheet.undated_refs
-                                   if (sheet.kind, ref) in by_ref)
+        # 세 경로 모두에서 제외된 행의 동일 번호는 유효한 후보보다 먼저 보류한다.
+        for sheet in parsed.sheets:
+            if not sheet.skipped:
+                pending.update(by_ref[sheet.kind, ref].id for ref in sheet.excluded_refs
+                               if (sheet.kind, ref) in by_ref)
         for draft, match, counts in pairs:
             if match.id in pending:
                 issues.append(Issue(draft.sheet, draft.row, "AMBIGUOUS"))
@@ -991,7 +992,8 @@ class ManualDashboardService:
             missing = [{"entry": e, "path": self._config.ledger_path(e.kind)}
                        for e in existing if e.id not in matched and e.id not in pending]
         # 오류 항목은 빠짐없이 보여주되 같은 시트의 한 행은 제외 건수에 한 번만 더한다.
-        exclusions = {"REQUIRED_MISSING", "INVALID_REQUIRED", "INVALID_DATE", "NAME_MISMATCH", "UNREADABLE_CELL",
+        exclusions = {"REQUIRED_MISSING", "INVALID_REQUIRED", "INVALID_DATE", "INVALID_VALUE", "UNNAMED_COLUMN",
+                      "NAME_MISMATCH", "UNREADABLE_CELL",
                       "MIXED_IDENTITY", "IDENTITY_MISMATCH", "AMBIGUOUS", "PENDING_CORRECTION"}
         excluded = defaultdict(set)
         for issue in issues:
@@ -1001,7 +1003,7 @@ class ManualDashboardService:
             detail["counts"]["invalid"] = len(excluded[detail["sheet"]])
         sheet_order = {s.sheet: index for index, s in enumerate(parsed.sheets)}
         summary = {
-            "sheets": sheets, "other_sheets": parsed.other_sheets, "blocked": bool(issues),
+            "sheets": sheets, "other_sheets": parsed.other_sheets, "blocked": bool(issues), "pending_total": len(pending),
             "issues": sorted(issues, key=lambda i: (sheet_order[i.sheet], i.row))[:PREVIEW_LIST_MAX], "issue_total": len(issues),
             "differences": differences[:PREVIEW_LIST_MAX], "difference_total": len(differences),
             "missing": missing[:PREVIEW_LIST_MAX], "missing_total": len(missing), "new_total": len(new_rows),
@@ -1011,7 +1013,7 @@ class ManualDashboardService:
                               for e in existing)
             db_duplicates = sum(n - 1 for n in db_keys.values())
             summary.update(
-                pending_total=len(pending), db_duplicates=db_duplicates, db_total=len(existing),
+                db_duplicates=db_duplicates, db_total=len(existing),
                 excel_total=len(new_rows) + len(matched),
                 same_total=len(matched) - len(differences),
                 new_locations=[(d.sheet, d.row, d.exam_date) for d in new_rows[:PREVIEW_LIST_MAX]],

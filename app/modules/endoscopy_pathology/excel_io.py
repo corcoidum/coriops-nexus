@@ -197,7 +197,7 @@ class SheetResult:
     kind: str
     sheet: str
     rows: list[RowDraft] = field(default_factory=list)
-    undated_refs: set[str] = field(default_factory=set, repr=False)
+    excluded_refs: set[str] = field(default_factory=set, repr=False)
     ignored_headers: list[str] = field(default_factory=list)
     unknown_headers: list[str] = field(default_factory=list)
     skipped: bool = False
@@ -359,14 +359,32 @@ class LedgerReader:
             for index, cell in enumerate(values):
                 if (index >= len(header) or not header[index]) and _text(cell.value):
                     issues.append(Issue(sheet.sheet, row_no, "UNNAMED_COLUMN", f"{get_column_letter(index + 1)}열"))
-            if any(values[i].data_type in ("f", "e") for i in columns if i < len(values)):
+            mapped = {name: values[i] for i, name in columns.items() if i < len(values)}
+            # 수식·오류는 계산하거나 문자열로 해석하지 않는다. 다른 셀의 번호만 독립적으로 확인한다.
+            cells = {name: cell.value for name, cell in mapped.items() if cell.data_type not in ("f", "e")}
+            unreadable = len(cells) != len(mapped)
+            if not unreadable and not any(_text(value) for value in cells.values()):
+                continue
+            try:
+                exam_date = _date(cells.get("exam_date"))
+            except ValueError:
+                exam_date = None
+                issues.append(Issue(sheet.sheet, row_no, "INVALID_REQUIRED", FIELD_LABELS["exam_date"]))
+            if period and exam_date and not period[0] <= exam_date <= period[1]:
+                issues.append(Issue(sheet.sheet, row_no, "OUTSIDE", FIELD_LABELS["exam_date"]))
+                continue
+            if unreadable:
                 issues.append(Issue(sheet.sheet, row_no, "UNREADABLE_CELL"))
-                continue
-            cells = {name: values[index].value for index, name in columns.items() if index < len(values)}
-            if all(_text(value) == "" for value in cells.values()):
-                continue
-            draft = self._row(sheet, row_no, cells, today, issues, period=period)
+                draft = None
+            elif not exam_date and _text(cells.get("exam_date")):
+                draft = None
+            else:
+                draft = self._row(sheet, row_no, cells, exam_date, today, issues, period=period)
             if draft is None:
+                # 제외된 행은 연결하지 않는다. 읽힌 유효 번호로 같은 장부의 원행만 보류한다.
+                ref = _text(cells.get("report_ref"))
+                if REPORT_REF.fullmatch(ref):
+                    sheet.excluded_refs.add(ref)
                 continue
             if period and (draft.review_codes or any(not f.registered for f in draft.findings)):
                 issues.append(Issue(sheet.sheet, row_no, "REVIEW_RESULT"))
@@ -374,7 +392,7 @@ class LedgerReader:
             sheet.rows.append(draft)
         return sheet
 
-    def _row(self, source: SheetResult, row_no, cells, today, issues, *,
+    def _row(self, source: SheetResult, row_no, cells, exam_date, today, issues, *,
              period: tuple[date, date] | None) -> RowDraft | None:
         kind, sheet = source.kind, source.sheet
 
@@ -384,18 +402,6 @@ class LedgerReader:
         # 필수 값
         chart_no = _text(cells.get("chart_no"))
         name = _text(cells.get("patient_name"))
-        try:
-            exam_date = _date(cells.get("exam_date"))
-        except ValueError:
-            bad("exam_date", "INVALID_REQUIRED")
-            # 검사일을 추정하지 않는다. 유효한 번호는 기간 내 같은 번호의 누락 단정만 막는다.
-            ref = _text(cells.get("report_ref"))
-            if period and REPORT_REF.fullmatch(ref):
-                source.undated_refs.add(ref)
-            return None
-        if period and exam_date and not period[0] <= exam_date <= period[1]:
-            bad("exam_date", "OUTSIDE")
-            return None
         for field_name, value in (("chart_no", chart_no), ("patient_name", name), ("exam_date", exam_date)):
             if not value:
                 bad(field_name, "REQUIRED_MISSING")
