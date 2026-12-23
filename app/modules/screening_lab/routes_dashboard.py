@@ -37,24 +37,34 @@ def case_redirect(case_id: UUID) -> RedirectResponse:
 
 @router.get("/lab")
 def lab_dashboard(request: Request, service: Service, stage: str = "ALL", selected_id: UUID | None = None,
-                  new: bool = False):
+                  new: bool = False, resume: bool = False):
     if stage == "CRITICAL_PENDING":
         suffix = f"?selected_id={selected_id}" if selected_id else ""
         return RedirectResponse(f"/critical{suffix}", status_code=303)
-    return dashboard_page(request, service, stage, selected_id, new=new)
+    return dashboard_page(request, service, stage, selected_id, new=new, resume=resume)
 
 
 @router.get("/critical")
 def critical_dashboard(request: Request, service: Service, selected_id: UUID | None = None,
-                       notice: str = ""):
-    return dashboard_page(request, service, "CRITICAL_PENDING", selected_id, critical_view=True,
+                       notice: str = "", resume: bool = False):
+    return dashboard_page(request, service, "CRITICAL_PENDING", selected_id, critical_view=True, resume=resume,
                           notice="원장 보고 완료를 기록했습니다." if notice == "reported" else "")
 
 
 def dashboard_page(request: Request, service: LabDashboardService, stage: str,
-                   selected_id: UUID | None, *, critical_view: bool = False, notice: str = "", new: bool = False):
+                   selected_id: UUID | None, *, critical_view: bool = False, notice: str = "", new: bool = False,
+                   resume: bool = False):
     require(request, "ledger.view")
+    if resume:
+        require(request, "lab.critical_mark")
+        if new or selected_id or stage not in ("REVIEW_PENDING", "CRITICAL_PENDING"):
+            raise UserError("재검토 목록에서 다시 선택해 주세요.", 422)
     context = service.snapshot(stage=stage, selected_id=selected_id)
+    if resume:
+        # 다른 장부의 링크에는 회차 식별자를 넣지 않는다. 권한을 확인한 뒤 현재 목록에서 선택한다.
+        context["selected"] = next((case for case in context["cases"] if case.review_in_progress), None)
+        if context["selected"] is None:
+            raise UserError("이 목록의 재검토 미결 건이 없습니다. 다시 조회해 주세요.", 409)
     if critical_view and context["selected"] and context["selected"].stage != "CRITICAL_PENDING":
         raise UserError("원장 보고 대기 항목이 아닙니다. 위급치 보고 목록에서 다시 선택해 주세요.", 422)
     context.update(critical_view=critical_view, notice=notice, new=new)

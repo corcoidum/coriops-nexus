@@ -10,7 +10,8 @@
 {% set nav = request.url.path %}
 {% set lab = request.app.state.lab_service %}
 {% set can_view = actor and actor.can('ledger.view') %}
-{% set critical_count = lab.critical_pending_count() if (lab and can_view) else 0 %}
+{% set blood_counts = (lab_alerts or (blood and blood.lab_alerts) or lab.alert_counts()) if (lab and can_view) else none %}
+{% set critical_count = blood_counts.critical if blood_counts else 0 %}
 <aside class="sidebar">
   <a class="brand" href="/"><span class="brand-mark">C</span><span>CoriOps<span class="brand-sub">NEXUS</span></span></a>
   <a class="nav-item nav-home {% if nav in ['/', '/tasks'] %}active{% endif %}" href="/"><span aria-hidden="true">⌂</span> 오늘 할 일</a>
@@ -57,6 +58,19 @@
     {% if critical_count %}<a class="critical-alert" href="/critical" role="status">⚠ 위급치<span class="alert-long"> 원장 보고 대기</span> {{ critical_count }}건</a>{% endif %}
     <span class="date">{% if today %}{{ today.strftime('%Y.%m.%d') }}{% endif %}</span></header>
   <div class="page-body">
+    {% if blood_counts and (blood_counts.unreported_reviews or blood_counts.other_reviews) %}
+    <div class="notice review-notice" role="alert">
+      {% if blood_counts.unreported_reviews %}
+      위급치 미보고 중 재검토 미결 {{ blood_counts.unreported_reviews }}건
+      {% if actor.can('lab.critical_mark') %}<a href="/critical?resume=1">미보고 건 재검토 이어서 처리</a>{% endif %}
+      {% endif %}
+      {% if blood_counts.other_reviews %}
+      {% if blood_counts.unreported_reviews %}<br>{% endif %}
+      검토 대기 중 재검토 미결 {{ blood_counts.other_reviews }}건
+      {% if actor.can('lab.critical_mark') %}<a href="/lab?stage=REVIEW_PENDING&amp;resume=1">검토 대기 건 재검토 이어서 처리</a>{% endif %}
+      {% endif %}
+    </div>
+    {% endif %}
     {% if persistent is defined %}{% if persistent %}
     <div class="demo-banner"><strong>DB 저장 모드</strong><span>입력은 PostgreSQL에 저장되고 조회·변경은 접속기록에 남습니다. 원장 결재 전에는 합성 자료로만 시험합니다.</span></div>
     {% else %}

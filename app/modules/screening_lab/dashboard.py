@@ -150,7 +150,7 @@ class LabDashboardService:
             return {
                 "cases": cases,
                 "counts": counts,
-                "re_review_count": sum(case.review_in_progress for case in all_cases),
+                "lab_alerts": self._alert_counts(all_cases),
                 "selected": selected,
                 "results": {case.id: self.result_text(case) for case in all_cases},
                 "today": self._clock.now().astimezone(KST).date(),
@@ -342,10 +342,21 @@ class LabDashboardService:
             record = replace(case.record, followup_note=note or None)
             self._save(case, replace(case, record=record, checked_at=self._clock.now(), checked_by=name))
 
-    def critical_pending_count(self) -> int:
-        """모든 화면 상단 알림용. 건수만 돌려주고 환자 정보는 담지 않는다."""
+    @staticmethod
+    def _alert_counts(cases: list[LabCase]) -> dict[str, int]:
+        # 위급 미보고 중 재검토는 위급치 건수의 부분집합이다. 일반 검토와 합산하지 않는다.
+        critical = [case for case in cases if case.stage == "CRITICAL_PENDING"]
+        return {"critical": len(critical),
+                "unreported_reviews": sum(case.review_in_progress for case in critical),
+                "other_reviews": sum(case.review_in_progress and case.stage == "REVIEW_PENDING" for case in cases)}
+
+    def alert_counts(self) -> dict[str, int]:
+        """다른 장부에도 노출되는 경고에는 회차·항목·담당자 없이 건수만 전달한다."""
         with self._lock:
-            return sum(case.stage == "CRITICAL_PENDING" for case in self._store.cases())
+            return self._alert_counts(self._store.cases())
+
+    def critical_pending_count(self) -> int:
+        return self.alert_counts()["critical"]
 
     def subject_of(self, case_id: UUID) -> str:
         with self._lock:

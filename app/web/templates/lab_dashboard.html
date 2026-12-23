@@ -3,6 +3,12 @@
 {% macro link(stage, selected_id=none) -%}
 {% if stage == 'CRITICAL_PENDING' %}/critical{% if selected_id %}?selected_id={{ selected_id }}{% endif %}{% else %}/lab?stage={{ stage }}{% if selected_id %}&amp;selected_id={{ selected_id }}{% endif %}{% endif %}
 {%- endmacro %}
+{% macro action(case) -%}
+{% if case.review_in_progress %}{{ "재검토 이어서 처리" if actor.can('lab.critical_mark') else "재검토 미결" }}{% else %}{{ stage_actions[case.stage] }}{% endif %}
+{%- endmacro %}
+{% macro prior(case) -%}
+{% if not case.critical %}이전 위급치 없음{% elif case.reported_before_review %}이전 보고 완료{% else %}기존 위급치 미보고{% endif %}
+{%- endmacro %}
 {% block crumb %}{% if critical_view %}위급치 보고{% else %}<span class="ledger-chip blood">혈액</span> 혈액검체 장부{% endif %}{% endblock %}
 {% block footer %}<span>CoriOps Nexus <span class="footer-dot">·</span> 혈액검체 장부 {% if lab_persistent %}(DB 저장){% else %}(합성 시연){% endif %}</span><span>씨젠 결과 → 위급 여부 검토 → 위급치 원장 보고 → 직원 확인</span>{% endblock %}
 {% block content %}
@@ -11,7 +17,6 @@
       <form action="/lab/reset" method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="button secondary" type="submit">↻ 시연 처음부터</button></form></div>{% endif %}
     <div class="page-heading"><div>{% if critical_view %}<span class="eyebrow">CRITICAL REPORT</span><h1>위급치 보고</h1><p>관리자가 위급치로 표기한 혈액검체의 원장 보고 대기 {{ cases|length }}건입니다. 보고 완료 후 다음 대기 건으로 이어집니다.</p>{% else %}<span class="eyebrow"><span class="ledger-chip blood">혈액</span> SCREENING LAB</span><h1>검진 혈액검체 장부</h1><p>씨젠 결과 → 위급 여부 검토 → 위급치 원장 보고 → 직원 확인을 한 화면에서 이어 갑니다.</p>{% endif %}</div></div>
 
-    {% if re_review_count %}<p class="notice" role="alert"><a href="/lab?stage=REVIEW_PENDING">위급 여부 재검토 미결 {{ re_review_count }}건 · 검토 대기 목록에서 이어서 처리하세요.</a></p>{% endif %}
     {% if not critical_view and actor.can('ledger.register') %}<p><a class="button primary" href="/lab?new=1">＋ 새 검사 접수</a></p>{% endif %}
     {% if not critical_view %}
     <section class="stat-grid" aria-label="업무 단계별 건수">
@@ -42,9 +47,9 @@
           <tr class="{% if selected and case.id == selected.id %}selected-row{% endif %} {% if case.critical %}critical-row{% endif %}">
             <td><a class="patient-link" href="{{ link(stage, case.id) }}">{{ case.display_name }}</a><span class="cell-sub">{{ case.record.chart_no }} · {{ case.record.report_ref or "번호 대조 전" }}</span><span class="cell-sub lab-receipt">회차 {{ case.id }}</span></td>
             <td><span>{{ case.record.exam_kinds|join(', ') }}</span>{% if case.record.received_date %}<span class="cell-sub">접수 {{ case.record.received_date.strftime('%Y.%m.%d') }}</span>{% endif %}</td>
-            <td><span class="stage-pill {{ case.stage|lower }}">{{ "재검토 미결" if case.review_in_progress else stage_labels[case.stage] }}</span>{% if case.critical %}<span class="cell-sub alert-text danger">위급치</span>{% endif %}</td>
+            <td><span class="stage-pill {{ case.stage|lower }}">{{ "재검토 미결" if case.review_in_progress else stage_labels[case.stage] }}</span>{% if case.review_in_progress %}<span class="cell-sub{% if case.stage == 'CRITICAL_PENDING' %} alert-text danger{% endif %}">{{ prior(case) }}</span>{% elif case.critical %}<span class="cell-sub alert-text danger">위급치</span>{% endif %}</td>
             <td>{% if results[case.id] %}<span class="finding-text">{{ results[case.id] }}</span>{% else %}<span class="cell-sub">—</span>{% endif %}</td>
-            <td><a class="row-action" href="{{ link(stage, case.id) }}">{{ stage_actions[case.stage] }} <span aria-hidden="true">›</span></a></td>
+            <td><a class="row-action" href="{{ link(stage, case.id) }}">{{ action(case) }} <span aria-hidden="true">›</span></a></td>
           </tr>
         {% else %}<tr><td colspan="5" class="empty-state">{% if critical_view %}원장 보고 대기 중인 위급치가 없습니다.{% else %}조건에 맞는 업무가 없습니다.{% endif %}</td></tr>{% endfor %}
         </tbody></table></div>
@@ -70,7 +75,7 @@
           <button class="button primary full" type="submit">접수 기록 →</button>
         </form></div>
       {% elif selected %}{% set sel = selected.stage %}{% set r = selected.record %}
-        <div class="detail-header"><span class="eyebrow">NEXT ACTION</span><h2 id="detail-title">{{ stage_actions[sel] }}</h2><div class="detail-person">{{ r.patient_name }}<span>{{ r.chart_no }} · {{ r.sex or '-' }} · {{ r.age or '-' }}세</span></div></div>
+        <div class="detail-header"><span class="eyebrow">NEXT ACTION</span><h2 id="detail-title">{{ action(selected) }}</h2><div class="detail-person">{{ r.patient_name }}<span>{{ r.chart_no }} · {{ r.sex or '-' }} · {{ r.age or '-' }}세</span></div></div>
         <div class="detail-body">
           <dl class="result-preview">
             <div><dt>접수일</dt><dd>{{ r.received_date }}</dd></div>
@@ -82,7 +87,7 @@
             <div><dt>결과</dt><dd>{% if results[selected.id] %}<span class="finding-text">{{ results[selected.id] }}</span>{% else %}미수신{% endif %}</dd></div>
           </dl>
           {% if selected.review_in_progress %}
-          <p class="notice" role="alert">재검토 미결 · {{ selected.review_history[-1].by }} 요청 · {{ selected.pending_items|join(", ") }} 전체를 대조해 다시 확정하세요. 이전 보고로 종결할 수 없습니다.</p>
+          <p class="notice review-notice" role="alert">재검토 미결 · {{ prior(selected) }}. {% if actor.can('lab.critical_mark') %}{{ selected.review_history[-1].by }} 요청 · {{ selected.pending_items|join(", ") }} 전체를 대조해 다시 확정하세요.{% else %}검토 담당자에게 알려 주세요.{% endif %} 재확정과 전체 보고 전에는 종결할 수 없습니다.</p>
           {% endif %}
           {% if not actor.can('ledger.result') and sel != 'DONE' %}<p class="form-intro">조회 가능한 기록입니다. 결과·보고·확인은 담당 권한의 계정으로 기록합니다.</p>{% else %}
           {% if sel == 'RESULT_PENDING' and not r.report_ref %}

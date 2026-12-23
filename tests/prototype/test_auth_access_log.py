@@ -2094,3 +2094,136 @@ def test_lab_re_review_commit_race(parts, clock, tmp_path, reported, failure):
             assert logger.verify()["ok"]
     finally:
         other.dispose()
+
+
+@pytest.mark.parametrize("missed", [1, 2])
+def test_lab_unreported_alert_survives_interrupted_review_and_shift(parts, clock, tmp_path, missed):
+    app, auth, logger, service = parts
+    for user, role in (("firstshift", "DOCTOR"), ("nextshift", "ADMIN"),
+                       ("viewshift", "NURSE"), ("privacyshift", "PRIVACY_OFFICER")):
+        make_staff(auth, user, [role])
+    pages = ("/", "/lab", "/critical", "/dashboard", "/clo", "/fobt", "/tasks")
+    # 여러 위급 미보고 건에 일반 미검토·이전 없음·보고 완료·정상 보고 대기 대조군을 섞는다.
+    states = ["unreported"] * missed + (["ordinary", "none", "reported", "ready"] if missed > 1 else [])
+    receipts = sorted(uuid4() for _ in states)
+    with client_for(app) as a:
+        login(a, "firstshift")
+        token = csrf(a)
+        for n, state in enumerate(states):
+            receipt, ref = receipts[n], f"TEST-SHIFT-{n}"
+            source_order(service.engine, receipt, ref)
+            assert lab_intake(a, token, intake_id=str(receipt), report_ref=ref).status_code == 303
+            assert lab_result(a, token, receipt, report_ref=ref, item_name=["AST", "Hb"],
+                              item_flag=["H", "L"], item_value=["52", "8"]).status_code == 303
+            if state == "ordinary":
+                continue
+            path = f"/lab/cases/{receipt}/"
+            choice = {"no_critical": "1"} if state == "none" else {"critical_items": ["AST"]}
+            assert a.post(path + "mark-critical", data={"csrf_token": token, "version": 2, **choice},
+                          follow_redirects=False).status_code == 303
+            if state == "reported":
+                assert a.post(path + "report-critical", data={"csrf_token": token, "version": 3,
+                              "reported_items": ["AST"]}, follow_redirects=False).status_code == 303
+        expected = missed + states.count("ready")
+        assert app.state.lab_service.critical_pending_count() == expected
+        with service.engine.begin() as db:
+            db.exec_driver_sql("""
+                CREATE FUNCTION synthetic_shift_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'SYNTHETIC_COMMIT_FAILURE'; END; $$
+            """)
+            db.exec_driver_sql("""
+                CREATE CONSTRAINT TRIGGER synthetic_shift_failure AFTER INSERT ON access_logs
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.target_type='lab_critical_mark')
+                EXECUTE FUNCTION synthetic_shift_failure()
+            """)
+        try:
+            for receipt, state in zip(receipts, states):
+                if state in ("ordinary", "ready"):
+                    continue
+                failed = a.post(f"/lab/cases/{receipt}/mark-critical", data={"csrf_token": token,
+                                "version": 4 if state == "reported" else 3, "critical_items": ["AST", "Hb"]})
+                assert failed.status_code == 500 and "재검토" in failed.text
+        finally:
+            with service.engine.begin() as db:
+                db.exec_driver_sql("DROP TRIGGER synthetic_shift_failure ON access_logs")
+                db.exec_driver_sql("DROP FUNCTION synthetic_shift_failure()")
+
+    other = create_engine(database_url())
+    restarted = create_app(ManualDashboardService(clock=clock, store=PostgresStore(other), export_dir=tmp_path),
+                           auth=AuthService(other, clock), access_log=AccessLogger(other, clock))
+    lab = restarted.state.lab_service
+
+    def check_pages(client, count, reviewing):
+        for page in pages:
+            response = client.get(page)
+            assert response.status_code == 200
+            html = response.text
+            assert f'aria-label="보고 대기 {count}건"' in html, page
+            assert ('class="critical-alert"' in html) == bool(count), page
+            if count:
+                assert f'원장 보고 대기</span> {count}건' in html, page
+            if reviewing:
+                assert f"미보고 중 재검토 미결 {reviewing}건" in html, page
+            if page not in ("/lab", "/critical"):
+                assert all(str(i) not in html for i in receipts) and "TEST-SHIFT-" not in html
+                assert "T-L0101" not in html and "테스트혈액" not in html and "firstshift" not in html
+
+    try:
+        with client_for(restarted) as b:
+            login(b, "nextshift")
+            token = csrf(b)
+            check_pages(b, expected, missed)
+            snapshot = lab.snapshot()
+            assert sum(snapshot["counts"].values()) == len(states)
+            assert snapshot["counts"]["CRITICAL_PENDING"] == expected
+            assert snapshot["counts"]["REVIEW_PENDING"] == len(states) - expected
+            if missed > 1:
+                general = b.get("/lab?stage=REVIEW_PENDING").text
+                assert "이전 위급치 없음" in general and "이전 보고 완료" in general
+                assert "위급 여부 미검토" in general and "미보고 중 재검토 미결 2건" in general
+                assert "재검토 이어서" in b.get("/lab?stage=REVIEW_PENDING&resume=1").text
+            with client_for(restarted) as viewer:
+                login(viewer, "viewshift")
+                check_pages(viewer, expected, missed)
+                assert "/mark-critical" not in viewer.get("/critical").text
+                assert viewer.get("/critical?resume=1").status_code == 403
+                assert viewer.post(f"/lab/cases/{receipts[0]}/mark-critical", data={"csrf_token": csrf(viewer),
+                                   "version": 4, "critical_items": ["AST", "Hb"]}).status_code == 403
+            with client_for(restarted) as privacy:
+                login(privacy, "privacyshift")
+                for page in (*pages, "/privacy/access-logs", "/critical?resume=1"):
+                    response = privacy.get(page)
+                    assert response.status_code == (200 if page in ("/", "/privacy/access-logs") else 403)
+                    assert "재검토 미결" not in response.text and "critical-alert" not in response.text
+                    assert 'aria-label="보고 대기' not in response.text
+            for n in range(missed):
+                receipt = receipts[n]
+                path = f"/lab/cases/{receipt}/"
+                current = lab.case(receipt)
+                assert current.pending_items == ("AST", "Hb") and current.critical_names == ("AST",)
+                assert not current.reviewed and not current.reported and current.version == 4
+                assert 'href="/critical?resume=1"' in b.get("/tasks").text
+                detail = b.get("/critical?resume=1").text
+                assert "재검토 이어서" in detail and path + "mark-critical" in detail
+                assert path + "report-critical" not in detail and path + "check" not in detail
+                form = {"csrf_token": token, "version": 4}
+                for names in (["AST"], ["AST", "Hb"]):
+                    assert b.post(path + "report-critical", data={**form, "reported_items": names}).status_code == 400
+                assert b.post(path + "check", data=form).status_code == 400
+                assert b.post(path + "mark-critical", data={**form, "critical_items": ["AST"]}).status_code == 409
+                assert lab.case(receipt) == current
+                assert b.post(path + "mark-critical", data={**form, "critical_items": ["AST", "Hb"]},
+                              follow_redirects=False).status_code == 303
+                assert lab.critical_pending_count() == expected - n
+                form["version"] = 5
+                assert b.post(path + "report-critical", data={**form, "reported_items": ["AST"]}).status_code == 422
+                assert b.post(path + "check", data=form).status_code == 400
+                assert b.post(path + "report-critical", data={**form, "reported_items": ["AST", "Hb"]},
+                              follow_redirects=False).status_code == 303
+                check_pages(b, expected - n - 1, missed - n - 1)
+                assert lab.case(receipt).stage == "CHECK_PENDING"
+            assert logger.verify()["ok"]
+            assert [r.detail_count for r in logs(other) if r.target_type == "lab_critical_report"
+                    and r.actor_label == "nextshift"] == [2] * missed
+    finally:
+        other.dispose()

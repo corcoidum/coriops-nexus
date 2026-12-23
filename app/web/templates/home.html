@@ -42,7 +42,6 @@
         <p class="today-flow">결과 수신 → 위급치 원장 보고 → 직원 확인 · 합성 시연</p>
         <a class="today-row {% if blood.counts.CRITICAL_PENDING %}danger{% endif %}" href="/critical"><span>원장 보고 대기 (위급치)</span><strong>{{ blood.counts.CRITICAL_PENDING }}</strong></a>
         <a class="today-row" href="/lab?stage=REVIEW_PENDING"><span>위급 여부 검토 대기</span><strong>{{ blood.counts.REVIEW_PENDING }}</strong></a>
-        {% if blood.re_review_count %}<a class="today-row danger" href="/lab?stage=REVIEW_PENDING"><span>그중 재검토 미결</span><strong>{{ blood.re_review_count }}</strong></a>{% endif %}
         <a class="today-row" href="/lab?stage=CHECK_PENDING"><span>확인 대기</span><strong>{{ blood.counts.CHECK_PENDING }}</strong></a>
         <a class="today-row" href="/lab?stage=RESULT_PENDING"><span>결과 미수신</span><strong>{{ blood.counts.RESULT_PENDING }}</strong></a>
         <a class="today-go" href="/lab">혈액검체 장부 열기 →</a>

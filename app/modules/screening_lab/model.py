@@ -58,6 +58,16 @@ class LabCase:
         return bool(self.review_history and self.review_history[-1].get("action") == "REVIEW_STARTED")
 
     @property
+    def reported_before_review(self) -> bool:
+        # 시작 시 현재 보고 근거는 비워진다. 연속 추가 선택을 건너뛰고 직전 확정 상태만 본다.
+        # 이전 보고는 알림 구분에만 쓰며 이번 검토의 보고·종결 근거가 될 수 없다.
+        if not self.review_in_progress:
+            return False
+        previous = next((e for e in reversed(self.review_history) if e.get("action") != "REVIEW_STARTED"), None)
+        return (previous is not None and previous.get("action") == "REPORT"
+                and previous.get("items") == list(self.critical_names))
+
+    @property
     def pending_items(self) -> tuple[str, ...]:
         return tuple(self.review_history[-1]["items"]) if self.review_in_progress else ()
 
@@ -83,6 +93,8 @@ class LabCase:
         if not self.record.received:
             return "RESULT_PENDING"
         if self.review_in_progress:
+            if self.critical and not self.reported_before_review:
+                return "CRITICAL_PENDING"
             return "REVIEW_PENDING"
         if not self.reviewed:
             # 이전 미보고 알림을 이관 때문에 숨기지 않는다.

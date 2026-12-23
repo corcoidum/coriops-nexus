@@ -1007,6 +1007,21 @@ input:focus,select:focus {
   margin-bottom:18px;
 }
 
+.review-notice {
+  background:#fff6e6;
+  border-color:#e8ca94;
+  color:#744509;
+  font-size:13px;
+  line-height:1.8;
+}
+
+.review-notice a {
+  color:inherit;
+  font-weight:700;
+  text-decoration:underline;
+  margin-left:6px;
+}
+
 .bulk-bar {
   display:flex;
   align-items:center;
