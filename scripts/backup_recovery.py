@@ -186,11 +186,13 @@ def recheck(db, baseline_count):
 
 def main():
     if (os.environ.get("CORIOPS_BACKUP_REHEARSAL"), os.environ.get("PGHOST"),
-            os.environ.get("PGDATABASE")) != ("1", "restore", "coriops_restore_test"):
+            os.environ.get("PGDATABASE")) != ("1", "restore", "trial_supplement_restore_test"):
         raise SystemExit("SYNTHETIC_RESTORE_DB_REQUIRED")
     engine = create_engine("postgresql+psycopg://", hide_parameters=True)
     with engine.connect() as db:
-        role = db.exec_driver_sql("SELECT session_user").scalar_one()
+        database, role = db.exec_driver_sql("SELECT current_database(), session_user").one()
+        if database != "trial_supplement_restore_test":
+            raise SystemExit("SYNTHETIC_RESTORE_DB_REQUIRED")
     if role == "nexus_app":
         context = json.load(sys.stdin)
         rehearse(engine, context["anchor"], context["tables"])

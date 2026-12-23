@@ -9,7 +9,11 @@ from sqlalchemy import create_engine
 from sqlalchemy.pool import NullPool
 
 from app.kernel.access_log import AccessLogger
+from app.kernel.database import transaction
+from scripts.audit_checkpoint import compare
 from scripts.backup_check import table_signatures
+from scripts.backup_lab_check import check_lab_app, check_lab_sql
+from scripts.backup_seed import FixedClock, lab_client
 from scripts.backup_recovery import rehearse
 
 
@@ -57,6 +61,63 @@ def trials(app, reader, context):
     rejected(app, reader, context, "DUPLICATE_SUPPLEMENT")
 
 
+def lab_trials(app, reader, context):
+    clock = FixedClock()
+    clock.minute = 6
+    if compare(AccessLogger(reader), context["anchor"]) != "MATCH":
+        raise RuntimeError("LAB_BASELINE_MISMATCH")
+    with reader.connect() as db:
+        check_lab_sql(db)
+    check_lab_app(app, clock)
+
+    # 사본 안에서도 각 오류를 savepoint로 되돌린다. 양쪽 대조가 독립적으로 실패해야 한다.
+    for ref, change in (("TEST-LAB-01", "items=jsonb_set(items, '{0,critical}', 'false')"),
+                        ("TEST-LAB-02", "critical_reported_by='lab-review'"),
+                        ("TEST-LAB-03", "review_history='[]'")):
+        with transaction(app) as db:
+            rollback = db.begin_nested()
+            try:
+                if db.exec_driver_sql(f"UPDATE lab_cases SET {change} WHERE report_ref=%s", (ref,)).rowcount != 1:
+                    raise RuntimeError("FIXTURE_NOT_APPLIED")
+                for check, args in ((check_lab_sql, (db,)), (check_lab_app, (app, clock))):
+                    try:
+                        check(*args)
+                    except ValueError as error:
+                        if str(error) != "LAB_REVIEW_MISMATCH":
+                            raise
+                    else:
+                        raise RuntimeError("LAB_CORRUPTION_MISSED")
+            finally:
+                rollback.rollback()
+    if signatures(reader) != context["tables"]:
+        raise RuntimeError("LAB_CONTROL_CHANGED_DATA")
+
+    with lab_client(app, clock, "lab-resume") as post:
+        before = signatures(reader)
+        for suffix, version in (("3101", 3), ("3103", 5)):
+            path = "/lab/cases/00000000-0000-0000-0000-00000000" + suffix
+            post(path + "/check", 400, version=version)
+            if signatures(reader) != before:
+                raise RuntimeError("PREMATURE_CHECK_CHANGED_DATA")
+            post(path + "/report-critical", 422, version=version, reported_items=["AST"])
+            if signatures(reader) != before:
+                raise RuntimeError("PARTIAL_REPORT_CHANGED_DATA")
+        for suffix, version in (("3101", 3), ("3102", 4), ("3103", 5)):
+            path = "/lab/cases/00000000-0000-0000-0000-00000000" + suffix
+            if suffix != "3102":
+                post(path + "/report-critical", version=version, reported_items=["AST", "Hb"])
+                version += 1
+            post(path + "/check", version=version)
+    with reader.connect() as db:
+        check_lab_sql(db, closed=True)
+    check_lab_app(app, clock, closed=True)
+    after = signatures(reader)
+    if ({name for name in before if before[name] != after[name]} != {"lab_cases", "access_logs"}
+            or after["access_logs"][0] != before["access_logs"][0] + 5
+            or compare(AccessLogger(reader), context["anchor"]) != "APPENDED"):
+        raise RuntimeError("LAB_RECOVERY_CHAIN_MISMATCH")
+
+
 def main():
     if (os.environ.get("CORIOPS_BACKUP_REHEARSAL"), os.environ.get("PGHOST"),
             os.environ.get("PGDATABASE")) != ("1", "restore", "coriops_restore_test"):
@@ -72,13 +133,19 @@ def main():
         "reference": ("UPDATE lab_cases SET report_ref='TEST-UNEXPECTED' WHERE report_ref=''", "INTAKE_MISMATCH"),
         "bottles": ("UPDATE specimens SET specimen_count=3 WHERE specimen_count=2", "HANDOFF_TOTAL_MISMATCH"),
     }
-    for name in (*fixtures, "retry"):
+    for name in (*fixtures, "retry", "lab"):
         database = f"trial_{name}_restore_test"
         app = create_engine("postgresql+psycopg://", connect_args={"dbname": database}, poolclass=NullPool)
         reader = create_engine("postgresql+psycopg://", poolclass=NullPool, connect_args={
             "dbname": database, "user": "nexus_backup", "password": os.environ["CORIOPS_BACKUP_PASSWORD"]})
         if signatures(reader) != context["tables"]:
             raise RuntimeError("CLONE_MISMATCH")
+        with app.connect() as db:
+            if db.exec_driver_sql("SELECT current_database(), session_user").one() != (database, "nexus_app"):
+                raise RuntimeError("CLONE_REQUIRED")
+        if name == "lab":
+            lab_trials(app, reader, context)
+            continue
         if name == "retry":
             trials(app, reader, context)
             continue

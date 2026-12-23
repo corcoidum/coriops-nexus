@@ -1,7 +1,9 @@
 """백업 리허설의 새 합성 DB에만 접수·결과·계정·접속기록을 만든다."""
 
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 import os
+import secrets
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -16,8 +18,67 @@ from app.modules.screening_lab.store import PostgresLabStore
 
 
 class FixedClock:
+    minute = 0
+
     def now(self):
-        return datetime(2026, 11, 5, 1, tzinfo=timezone.utc)
+        return datetime(2026, 11, 5, 1, self.minute, tzinfo=timezone.utc)
+
+
+@contextmanager
+def lab_client(engine, clock, username):
+    """합성 원본 또는 혈액 전용 사본에서만 임시 계정으로 실제 로그인·CSRF·감사를 거친다."""
+    with engine.connect() as db:
+        database, role = db.exec_driver_sql("SELECT current_database(), session_user").one()
+    if (os.environ.get("CORIOPS_BACKUP_REHEARSAL") != "1" or role != "nexus_app"
+            or (os.environ.get("PGHOST"), database) not in {
+                ("source", "coriops_backup_demo"), ("restore", "trial_lab_restore_test")}):
+        raise RuntimeError("SYNTHETIC_LAB_DB_REQUIRED")
+
+    from fastapi.testclient import TestClient
+    from app.main import create_app
+
+    auth = AuthService(engine, clock)
+    password = secrets.token_hex(24)
+    auth.create_staff(username, "합성혈액직원", ["ADMIN"], password, changed_by=None,
+                      reason="합성 복원 검증", must_change_password=False)
+    app = create_app(ManualDashboardService(clock=clock, store=PostgresStore(engine)),
+                     auth=auth, access_log=AccessLogger(engine, clock))
+    with TestClient(app, base_url="https://testserver", client=("127.0.0.1", 50000),
+                    follow_redirects=False) as client:
+        if client.post("/login", data={"username": username, "password": password}).status_code != 303:
+            raise RuntimeError("LAB_LOGIN_FAILED")
+        token = client.get("/account/password").text.split('name="csrf_token" value="')[1].split('"')[0]
+
+        def post(path, expected=303, **fields):
+            if client.post(path, data={"csrf_token": token, **fields}).status_code != expected:
+                raise RuntimeError("LAB_REQUEST_FAILED")
+
+        yield post
+
+
+def seed_reviews(engine, clock):
+    # 두 합성 직원이 남긴 검토·보고 시각과 버전이 서로 구별되도록 순서대로 실행한다.
+    with lab_client(engine, clock, "lab-review") as review, lab_client(engine, clock, "lab-report") as report:
+        paths = {}
+        for n in (1, 2, 3):
+            receipt = f"00000000-0000-0000-0000-00000000310{n}"
+            paths[n] = f"/lab/cases/{receipt}"
+            review("/lab/cases", chart_no=f"T-310{n}", patient_name=f"합성혈액{n}", intake_id=receipt,
+                   received_date="2026-11-05", exam_kinds=["일반검진6종"], report_ref=f"TEST-LAB-0{n}")
+        clock.minute = 1
+        for n, path in paths.items():
+            review(path + "/result", version=1, received_date="2026-11-05", exam_kinds=["일반검진6종"],
+                   report_ref=f"TEST-LAB-0{n}", report_date="2026-11-05", item_name=["AST", "Hb"],
+                   item_value=["52", "8"], item_flag=["H", "L"])
+        clock.minute = 2
+        review(paths[1] + "/mark-critical", version=2, critical_items=["AST", "Hb"])
+        review(paths[2] + "/mark-critical", version=2, critical_items=["Hb"])
+        review(paths[3] + "/mark-critical", version=2, critical_items=["AST"])
+        clock.minute = 3
+        report(paths[2] + "/report-critical", version=3, reported_items=["Hb"])
+        report(paths[3] + "/report-critical", version=3, reported_items=["AST"])
+        clock.minute = 4
+        review(paths[3] + "/mark-critical", version=4, critical_items=["AST", "Hb"])
 
 
 def seed_legacy():
@@ -77,6 +138,7 @@ def seed_ledgers():
         # 복원본의 점검 이력 보호도 실제 1행을 대상으로 확인한다.
         AccessLogger(engine, clock).add_review(staff, clock.now() - timedelta(days=1), clock.now(), "합성 복원 점검")
         service.tasks.run()
+    seed_reviews(engine, clock)
     engine.dispose()
     print("THREE_LEDGERS_OK")
 

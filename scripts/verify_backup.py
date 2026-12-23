@@ -58,9 +58,11 @@ def main() -> int:
 
     target = ["-e", "PGHOST=restore", "-e", "PGDATABASE=coriops_restore_test"]
 
-    def reader(*args, restored=False, stdin="", expected_error=None):
+    supplement = ["-e", "PGHOST=restore", "-e", "PGDATABASE=trial_supplement_restore_test"]
+
+    def reader(*args, destination=(), stdin="", expected_error=None):
         env["PGPASSWORD"] = env["CORIOPS_BACKUP_PASSWORD"]
-        return run("run", "--rm", "-T", *(target if restored else []), "-e", "PGUSER=nexus_backup",
+        return run("run", "--rm", "-T", *destination, "-e", "PGUSER=nexus_backup",
                    "-e", "PGPASSWORD", "check", "python", "-m", *args, stdin=stdin,
                    success=expected_error is None, expected_error=expected_error)
 
@@ -69,9 +71,9 @@ def main() -> int:
             raise RuntimeError("TARGET_CHANGED")
 
     def verify_copy(restored):
-        if json.loads(reader("scripts.backup_check", "snapshot", restored=restored)) != baseline:
+        if json.loads(reader("scripts.backup_check", "snapshot", destination=target if restored else ())) != baseline:
             raise RuntimeError("DATABASE_BASELINE_MISMATCH")
-        if reader("scripts.audit_checkpoint", "compare", restored=restored, stdin=anchor) != "MATCH":
+        if reader("scripts.audit_checkpoint", "compare", destination=target if restored else (), stdin=anchor) != "MATCH":
             raise RuntimeError("EXTERNAL_ANCHOR_MISMATCH")
 
     def reject_existing_objects():
@@ -114,6 +116,7 @@ def main() -> int:
         run("run", "--rm", "check", "python", "-m", "scripts.backup_seed")
         # 쓰기를 멈춘 합성 원본에서 서로 다른 연결로 수집하고 호스트 메모리에만 둔다.
         baseline = json.loads(reader("scripts.backup_check", "snapshot"))
+        run("run", "--rm", "check", "python", "-m", "scripts.backup_check", "app")
         anchor = reader("scripts.audit_checkpoint", "issue")
         cutoff = datetime.now(timezone.utc).isoformat()
         backup_start = monotonic()
@@ -156,14 +159,14 @@ def main() -> int:
         run("run", "--rm", *target, "check", "python", "-m", "scripts.backup_check", "app")
         verified_seconds = round(monotonic() - restore_start, 2)
         wrong_anchor = dict(json.loads(anchor), last_hash="0" * 64)
-        reader("scripts.audit_checkpoint", "compare", restored=True, stdin=json.dumps(wrong_anchor),
+        reader("scripts.audit_checkpoint", "compare", destination=target, stdin=json.dumps(wrong_anchor),
                expected_error="MISMATCH")
         env["PGPASSWORD"] = env["CORIOPS_BACKUP_TEST_PASSWORD"]
         run(*restore, "archive", "restore-test", filename, success=False, expected_error="RESTORE_TARGET_NOT_EMPTY")
         verify_copy(True)
         verify_copy(False)
         # 오류 주입은 기준 대조를 마친 복원본의 일회용 사본에만 수행한다.
-        for case in ("date", "duplicate", "reference", "bottles", "retry"):
+        for case in ("date", "duplicate", "reference", "bottles", "retry", "lab", "supplement"):
             run("exec", "-T", "restore", "createdb", "-U", "backup_demo", "-T", "coriops_restore_test",
                 f"trial_{case}_restore_test")
         context = json.dumps({"anchor": anchor, "tables": baseline["tables"]})
@@ -171,14 +174,18 @@ def main() -> int:
                "scripts.backup_recovery_trials", stdin=context) != "RECOVERY_TRIALS_OK":
             raise RuntimeError("RECOVERY_TRIALS_FAILED")
         verify_copy(True)
-        if run("run", "--rm", "-T", *target, "check", "python", "-m", "scripts.backup_recovery",
+        if run("run", "--rm", "-T", *supplement, "check", "python", "-m", "scripts.backup_recovery",
                stdin=context) != "SUPPLEMENTED":
             raise RuntimeError("SUPPLEMENT_FAILED")
-        if reader("scripts.backup_recovery", restored=True, stdin=anchor) != "HOLD_EXCEL":
+        if reader("scripts.backup_recovery", destination=supplement, stdin=anchor) != "HOLD_EXCEL":
             raise RuntimeError("RECOVERY_RECHECK_FAILED")
-        if reader("scripts.audit_checkpoint", "compare", restored=True, stdin=anchor) != "APPENDED":
+        if reader("scripts.audit_checkpoint", "compare", destination=supplement, stdin=anchor) != "APPENDED":
             raise RuntimeError("RECOVERY_AUDIT_MISSING")
-        result = dict(counts=baseline["counts"], lab_rows=baseline["counts"]["LAB"], business_preserved=True,
+        verify_copy(False)
+        verify_copy(True)
+        result = dict(lab_reviews_verified=3, lab_negative_controls=3, lab_closures_verified=3,
+                      partial_reports_rejected=True, premature_checks_rejected=True, baseline_unchanged=True,
+                      counts=baseline["counts"], lab_rows=baseline["counts"]["LAB"], business_preserved=True,
                       verified_owners=dict(Counter(row[0] for row in baseline["owners"])),
                       append_only_triggers_ok=True, owner_trigger_rollback_ok=True,
                       function_type_schema_rejected=True, function_acl_ok=True,

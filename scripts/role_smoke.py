@@ -54,11 +54,17 @@ def main() -> None:
         if db.scalar(text("SELECT count(*) FROM ledger_exports WHERE actor_id IS NULL")) != 1:
             raise RuntimeError("LEGACY_EXPORT_CHANGED")
         db.exec_driver_sql("SET LOCAL ROLE nexus_migrator")
-        # 합성 보충 건의 원의뢰는 복원과 결과 입력에 앞서 별도로 준비한다.
+        # 보충 및 위급 검토 시험의 합성 원의뢰를 앱 접수 전에 별도로 준비한다.
         db.exec_driver_sql("""
             INSERT INTO lab_orders (id, chart_no, patient_name, received_date, exam_kinds, report_ref, created_at, updated_at)
             VALUES ('00000000-0000-0000-0000-000000003002', 'T-3002', '합성보충', '2026-11-05',
-                    '["일반검진6종"]', 'TEST-RECOVERY-02', now(), now())
+                    '["일반검진6종"]', 'TEST-RECOVERY-02', now(), now()),
+                   ('00000000-0000-0000-0000-000000003101', 'T-3101', '합성혈액1', '2026-11-05',
+                    '["일반검진6종"]', 'TEST-LAB-01', now(), now()),
+                   ('00000000-0000-0000-0000-000000003102', 'T-3102', '합성혈액2', '2026-11-05',
+                    '["일반검진6종"]', 'TEST-LAB-02', now(), now()),
+                   ('00000000-0000-0000-0000-000000003103', 'T-3103', '합성혈액3', '2026-11-05',
+                    '["일반검진6종"]', 'TEST-LAB-03', now(), now())
         """)
         # 업무 표는 UUID를 쓴다. 소유 시퀀스도 실제 덤프·복원하도록 시험 표에만 둔다.
         db.exec_driver_sql("CREATE TABLE future_table (id int GENERATED ALWAYS AS IDENTITY)")

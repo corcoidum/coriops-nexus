@@ -12,6 +12,7 @@ from app.modules.endoscopy_pathology.ledger_db import PostgresStore
 from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
 from app.modules.screening_lab.dashboard import LabDashboardService
 from app.modules.screening_lab.store import PostgresLabStore
+from scripts.backup_lab_check import check_lab_app, check_lab_sql
 from scripts.backup_seed import FixedClock
 from scripts.prepare_db import TABLES
 
@@ -28,6 +29,9 @@ ORIGINAL = (
     ("CLO", "T-2002", "2026-11-05", "CLOSED", None, "2026-11-05", None, None),
     ("LAB", "T-3001", "2026-10-31", "RESULT_PENDING", None, None, None, ""),
     ("LAB", "T-BACKUP0001", "2026-11-05", "REVIEW_PENDING", None, "2026-11-05", None, "TEST-BACKUP-0001"),
+    ("LAB", "T-3101", "2026-11-05", "CRITICAL_PENDING", None, "2026-11-05", None, "TEST-LAB-01"),
+    ("LAB", "T-3102", "2026-11-05", "CHECK_PENDING", None, "2026-11-05", None, "TEST-LAB-02"),
+    ("LAB", "T-3103", "2026-11-05", "CRITICAL_PENDING", None, "2026-11-05", None, "TEST-LAB-03"),
 )
 
 
@@ -43,6 +47,7 @@ def check_handoffs(rows):
 
 
 def database_rows(db):
+    check_lab_sql(db)
     check_handoffs(db.exec_driver_sql("""
         SELECT h.case_count, h.specimen_count, count(s.exam_id), sum(s.specimen_count)
         FROM ledger_handoffs h LEFT JOIN specimens s ON s.handoff_id=h.id GROUP BY h.id
@@ -59,6 +64,8 @@ def database_rows(db):
         UNION ALL
         SELECT 'LAB', p.chart_no, l.received_date::text,
           CASE WHEN NOT l.result_received AND l.items='[]' THEN 'RESULT_PENDING'
+               WHEN l.checked_at IS NULL AND l.reviewed_at IS NOT NULL AND l.critical_marked_at IS NOT NULL
+                 THEN CASE WHEN l.critical_reported_at IS NULL THEN 'CRITICAL_PENDING' ELSE 'CHECK_PENDING' END
                WHEN l.checked_at IS NULL AND l.reviewed_at IS NULL AND l.reviewed_by IS NULL
                  AND l.review_history='[]' AND l.result_entered_by='backup-check'
                  AND ((l.items->0->>'value'='52' AND l.report_ref='TEST-BACKUP-0001') OR
@@ -69,6 +76,7 @@ def database_rows(db):
 
 
 def app_rows(engine, clock=None):
+    check_lab_app(engine, clock or FixedClock())
     store = PostgresStore(engine)
     service = ManualDashboardService(clock=clock or FixedClock(), store=store)
     lab = LabDashboardService(clock=clock or FixedClock(), store=PostgresLabStore(engine))
@@ -213,7 +221,7 @@ def main():
     if mode == "snapshot":
         with engine.connect() as db:
             print(json.dumps(snapshot(db)))
-    elif mode == "app" and target[0] == "restore" and os.environ.get("PGUSER") == "nexus_app":
+    elif mode == "app" and os.environ.get("PGUSER") == "nexus_app":
         check_rows(app_rows(engine))
         print("APP_CHECK_OK")
     else:
