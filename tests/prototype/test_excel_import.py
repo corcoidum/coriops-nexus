@@ -376,7 +376,8 @@ def test_duplicate_db_candidates_are_not_arbitrarily_paired(service):
     result = service.reconcile(period_book("clo", [CLO_ROW]), "clo", DAY, DAY)
     assert result["incomplete"] and result["same_total"] == result["new_total"] == 0
     assert result["db_duplicates"] == 1
-    assert result["issues"][0].code == "AMBIGUOUS" and result["missing_total"] == 2
+    assert result["issues"][0].code == "AMBIGUOUS"
+    assert result["missing_total"] == 0 and result["pending_total"] == 2
 
 
 def test_duplicate_hold_preserves_unrelated_numberless_exam_and_checks_identity(service):
@@ -406,8 +407,8 @@ def test_duplicate_ref_cannot_reserve_one_of_multiple_numberless_candidates(serv
         service.register("BIOPSY", "T-8704", "합성복수", DAY, procedure_type="colon", specimen_count="2")
     row = biopsy_row(DAY, "T870004", "T-8704", "합성복수", kind="colon", reported=DAY)
     result = service.reconcile(period_book("tissue", [row, row]), "tissue", DAY, DAY)
-    assert result["incomplete"] and result["pending_total"] == result["excel_total"] == 0
-    assert result["missing_total"] == 2 and sum(i.code == "AMBIGUOUS" for i in result["issues"]) == 2
+    assert result["incomplete"] and result["missing_total"] == result["excel_total"] == 0
+    assert result["pending_total"] == 2 and sum(i.code == "AMBIGUOUS" for i in result["issues"]) == 2
 
 
 def test_tissue_recovery_does_not_backdate_handoff_or_correct_results(service):

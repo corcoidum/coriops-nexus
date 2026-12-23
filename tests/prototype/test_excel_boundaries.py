@@ -5,7 +5,7 @@ from io import BytesIO
 from openpyxl import Workbook
 import pytest
 
-from ledger_helpers import BIOPSY_HEADERS, SHORT_HEADERS, biopsy_row, import_token, short_row
+from ledger_helpers import BIOPSY_HEADERS, SHORT_HEADERS, biopsy_row, import_token, period_book, short_row
 import test_excel_safety as safety
 from test_excel_safety import COMMIT, DAY, PREVIEW, state, upload
 
@@ -124,3 +124,51 @@ def test_excel_dates_eight_digits_explicit_separators_and_real_blanks(logged):
         assert entry.exam_date == DAY
         expected = None if entry.chart_no == "T-3999" else DAY
         assert entry.entrusted_on == entry.reported_on == expected
+
+
+@pytest.mark.parametrize("scenario", ["multiple", "unknown", "exact", "blank", "two_numbers",
+                                      "names", "db_name", "empty", "clo", "clo_duplicate"])
+def test_period_candidates_are_order_independent_and_held_once(logged, scenario):
+    client, service = logged
+    ledger = "clo" if scenario.startswith("clo") else "tissue"
+    first, second, colon = row("R001"), row("R002", count=3), row(kind="colon")
+    same, pending = 0, 1
+    extra = row("R004", "T-2004")
+    if scenario in ("multiple", "unknown", "exact"):
+        service.commit_import(service.preview_import(period_book(ledger, [first, second, colon]), ledger))
+        rows = [row(), colon]
+        same, pending = 1, 2
+        if scenario == "unknown":
+            rows = [row(kind="")]
+            same, pending = 0, 3
+        if scenario == "exact":
+            rows.append(first)
+            same, pending = 2, 1
+    elif ledger == "clo":
+        for _ in range(2):
+            service.register("CLO", "T-2001", "합성대조", DAY, sex="M")
+        rows = [SHORT] * (2 if scenario == "clo_duplicate" else 1)
+        extra = [DAY, "T-2004", "합성대조", "M", "+"]
+        pending = 2
+    else:
+        if scenario == "empty":
+            pending = 0
+        else:
+            service.commit_import(service.preview_import(period_book(ledger, [row()]), ledger))
+        rows = [row(), first] if scenario != "two_numbers" else [first, second]
+        if scenario in ("names", "db_name"):
+            different = row()
+            different[3] = "합성다른이름"
+            rows = [different, row()] if scenario == "names" else [different]
+    before = state(service)
+    rows.append(extra)
+    for order in (rows, rows[::-1]):
+        for sheets in ([order], [[r] for r in order]):
+            page = compare(client, period_book(ledger, *sheets), ledger)
+            preview = page.context["preview"]
+            assert preview["incomplete"] and preview["new_total"] == 1
+            assert preview["same_total"] == same and preview["pending_total"] == pending
+            assert preview["difference_total"] == preview["missing_total"] == 0
+            assert not preview["missing"] and not preview["differences"]
+            assert all(str(entry["id"]) not in page.text for entry in before[0])
+    assert state(service) == before

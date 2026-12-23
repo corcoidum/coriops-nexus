@@ -891,7 +891,7 @@ class ManualDashboardService:
         pending: set[UUID] = set()
         pairs: list[tuple[RowDraft, LedgerEntry, dict]] = []
         duplicates = self._duplicate_fields(parsed)
-        mixed = set() if reconcile else self._mixed_keys(parsed)
+        mixed = self._mixed_keys(parsed)
         review_rows = {(i.sheet, i.row) for i in issues if i.row}
         name_conflicts = {(i.sheet, i.row) for i in issues if i.code == "NAME_MISMATCH"}
         result_reviews = {(i.sheet, i.row) for i in issues if i.code in ("REVIEW_SYDNEY", "REVIEW_RESULT")}
@@ -911,17 +911,20 @@ class ManualDashboardService:
                 if duplicate:
                     issues.append(Issue(sheet.sheet, draft.row, "DUPLICATE_REVIEW", duplicates[draft.key]))
                     counts["duplicates"] += 1
-                if draft.key in mixed:
+                if not reconcile and draft.key in mixed:
                     issues.append(Issue(sheet.sheet, draft.row, "MIXED_IDENTITY"))
                     counts["invalid"] += 1
                     continue
                 review = duplicate or (reconcile and (sheet.sheet, draft.row) in review_rows)
-                if (sheet.sheet, draft.row) in name_conflicts:
-                    continue
-                if draft.chart_no in names and names[draft.chart_no] != draft.patient_name:
+                name_conflict = (sheet.sheet, draft.row) in name_conflicts
+                if not name_conflict and draft.chart_no in names and names[draft.chart_no] != draft.patient_name:
                     issues.append(Issue(sheet.sheet, draft.row, "NAME_MISMATCH", "수진자명"))
                     counts["invalid"] += 1
-                    continue
+                    name_conflict = True
+                if name_conflict:
+                    if not reconcile:
+                        continue
+                    review = True
                 match = by_ref.get((draft.kind, draft.report_ref)) if draft.report_ref else None
                 if match is not None and (match.chart_no != draft.chart_no or match.exam_date != draft.exam_date
                                           or (match.procedure_type and draft.procedure_type
@@ -935,10 +938,15 @@ class ManualDashboardService:
                                       or e.procedure_type == draft.procedure_type)
                                   and (not e.report_ref or not draft.report_ref)]
                     if len(candidates) > 1:
+                        pending.update(e.id for e in candidates)
                         issues.append(Issue(sheet.sheet, draft.row, "AMBIGUOUS"))
                         counts["invalid"] += 1
                         continue
                     match = candidates[0] if candidates else None
+                    if reconcile and draft.key in mixed and not review:
+                        issues.append(Issue(sheet.sheet, draft.row, "AMBIGUOUS" if match else "MIXED_IDENTITY"))
+                        counts["invalid"] += 1
+                        review = True
                 if not reconcile and match and match.correction_pending:
                     issues.append(Issue(sheet.sheet, draft.row, "PENDING_CORRECTION"))
                     counts["invalid"] += 1
@@ -961,8 +969,14 @@ class ManualDashboardService:
                            "review": review_count})
         # 번호가 다른 여러 행이 하나의 무번호 원접수에 걸려도 첫 행을 임의 배정하지 않는다.
         hits = Counter(match.id for _, match, _ in pairs)
+        pending.update(key for key, count in hits.items() if count > 1)
+        if reconcile:
+            # 전체 시트의 후보를 먼저 보류한다. 검증된 독립 번호 일치만 남기고
+            # 다회차의 나머지 후보는 소거법으로 배정하지 않는다.
+            pending.difference_update(match.id for draft, match, _ in pairs
+                                      if draft.report_ref and draft.report_ref == match.report_ref)
         for draft, match, counts in pairs:
-            if match.id in pending or match.id in matched or (not reconcile and hits[match.id] > 1):
+            if match.id in pending:
                 issues.append(Issue(draft.sheet, draft.row, "AMBIGUOUS"))
                 counts["invalid"] += 1
                 continue
