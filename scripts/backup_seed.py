@@ -6,6 +6,7 @@ import os
 import secrets
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from sqlalchemy import create_engine, text
 
@@ -60,7 +61,7 @@ def seed_reviews(engine, clock):
     # 두 합성 직원이 남긴 검토·보고 시각과 버전이 서로 구별되도록 순서대로 실행한다.
     with lab_client(engine, clock, "lab-review") as review, lab_client(engine, clock, "lab-report") as report:
         paths = {}
-        for n in (1, 2, 3):
+        for n in (1, 2, 3, 4):
             receipt = f"00000000-0000-0000-0000-00000000310{n}"
             paths[n] = f"/lab/cases/{receipt}"
             review("/lab/cases", chart_no=f"T-310{n}", patient_name=f"합성혈액{n}", intake_id=receipt,
@@ -74,11 +75,17 @@ def seed_reviews(engine, clock):
         review(paths[1] + "/mark-critical", version=2, critical_items=["AST", "Hb"])
         review(paths[2] + "/mark-critical", version=2, critical_items=["Hb"])
         review(paths[3] + "/mark-critical", version=2, critical_items=["AST"])
+        review(paths[4] + "/mark-critical", version=2, critical_items=["AST"])
         clock.minute = 3
         report(paths[2] + "/report-critical", version=3, reported_items=["Hb"])
         report(paths[3] + "/report-critical", version=3, reported_items=["AST"])
+        report(paths[4] + "/report-critical", version=3, reported_items=["AST"])
         clock.minute = 4
         review(paths[3] + "/mark-critical", version=4, critical_items=["AST", "Hb"])
+        # 네 번째는 시작 커밋 뒤 확정 진입 시점의 중단만 모의한다. 시작과 감사는 실제 DB에 남는다.
+        with patch.object(LabDashboardService, "mark_critical", side_effect=RuntimeError("SYNTHETIC_STOP")) as stop:
+            review(paths[4] + "/mark-critical", 500, version=4, critical_items=["AST", "Hb"])
+            stop.assert_called_once()
 
 
 def seed_legacy():

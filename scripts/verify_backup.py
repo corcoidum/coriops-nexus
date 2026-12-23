@@ -152,11 +152,11 @@ def main() -> int:
         run("run", "--rm", *target, "prepare", "python", "-m", "scripts.role_smoke", "restore")
 
         verify_copy(True)
+        run("run", "--rm", *target, "check", "python", "-m", "scripts.backup_check", "app")
         if run("run", "--rm", *target, "prepare", "python", "-m", "scripts.role_smoke",
                "probe-triggers") != "OWNER_TRIGGER_ROLLBACK_OK":
             raise RuntimeError("OWNER_TRIGGER_PROBE_FAILED")
         verify_copy(True)
-        run("run", "--rm", *target, "check", "python", "-m", "scripts.backup_check", "app")
         verified_seconds = round(monotonic() - restore_start, 2)
         wrong_anchor = dict(json.loads(anchor), last_hash="0" * 64)
         reader("scripts.audit_checkpoint", "compare", destination=target, stdin=json.dumps(wrong_anchor),
@@ -183,7 +183,8 @@ def main() -> int:
             raise RuntimeError("RECOVERY_AUDIT_MISSING")
         verify_copy(False)
         verify_copy(True)
-        result = dict(lab_reviews_verified=3, lab_negative_controls=3, lab_closures_verified=3,
+        result = dict(lab_reviews_verified=4, lab_negative_controls=4, lab_closures_verified=4,
+                      interrupted_review_resumed=True,
                       partial_reports_rejected=True, premature_checks_rejected=True, baseline_unchanged=True,
                       counts=baseline["counts"], lab_rows=baseline["counts"]["LAB"], business_preserved=True,
                       verified_owners=dict(Counter(row[0] for row in baseline["owners"])),

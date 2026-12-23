@@ -32,6 +32,7 @@ ORIGINAL = (
     ("LAB", "T-3101", "2026-11-05", "CRITICAL_PENDING", None, "2026-11-05", None, "TEST-LAB-01"),
     ("LAB", "T-3102", "2026-11-05", "CHECK_PENDING", None, "2026-11-05", None, "TEST-LAB-02"),
     ("LAB", "T-3103", "2026-11-05", "CRITICAL_PENDING", None, "2026-11-05", None, "TEST-LAB-03"),
+    ("LAB", "T-3104", "2026-11-05", "REVIEW_PENDING", None, "2026-11-05", None, "TEST-LAB-04"),
 )
 
 
@@ -64,6 +65,8 @@ def database_rows(db):
         UNION ALL
         SELECT 'LAB', p.chart_no, l.received_date::text,
           CASE WHEN NOT l.result_received AND l.items='[]' THEN 'RESULT_PENDING'
+               WHEN l.checked_at IS NULL AND l.review_history->-1->>'action'='REVIEW_STARTED'
+                 THEN 'REVIEW_PENDING'
                WHEN l.checked_at IS NULL AND l.reviewed_at IS NOT NULL AND l.critical_marked_at IS NOT NULL
                  THEN CASE WHEN l.critical_reported_at IS NULL THEN 'CRITICAL_PENDING' ELSE 'CHECK_PENDING' END
                WHEN l.checked_at IS NULL AND l.reviewed_at IS NULL AND l.reviewed_by IS NULL

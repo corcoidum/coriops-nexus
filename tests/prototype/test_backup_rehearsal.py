@@ -16,7 +16,7 @@ from scripts import backup_recovery, backup_recovery_trials, role_smoke
 from ledger_helpers import period_book
 
 
-@pytest.mark.parametrize("index", [0, 2, 4, 6, 7, 8])
+@pytest.mark.parametrize("index", [0, 2, 4, 6, 7, 8, 9])
 def test_same_omission_in_both_copies_still_fails(index):
     before = ORIGINAL[:index] + ORIGINAL[index + 1:]
     restored = tuple(reversed(before))
@@ -202,7 +202,7 @@ def test_restore_guards_before_connecting(monkeypatch, entry, key, value):
         entry()
 
 
-@pytest.mark.parametrize("chart", ["T-3101", "T-3102", "T-3103"])
+@pytest.mark.parametrize("chart", ["T-3101", "T-3102", "T-3103", "T-3104"])
 @pytest.mark.parametrize("field", ["id", "report_ref", "items", "reviewed_by", "reviewed_at", "critical_reported_at",
                                    "critical_reported_by", "version", "review_history", "stage", "checked_at"])
 def test_lab_independent_register_rejects_same_corruption_before_and_after(chart, field):

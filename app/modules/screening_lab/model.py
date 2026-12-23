@@ -54,8 +54,16 @@ class LabCase:
         return any(item.flag for item in self.record.items)
 
     @property
+    def review_in_progress(self) -> bool:
+        return bool(self.review_history and self.review_history[-1].get("action") == "REVIEW_STARTED")
+
+    @property
+    def pending_items(self) -> tuple[str, ...]:
+        return tuple(self.review_history[-1]["items"]) if self.review_in_progress else ()
+
+    @property
     def reviewed(self) -> bool:
-        if not self.reviewed_at or not self.reviewed_by:
+        if self.review_in_progress or not self.reviewed_at or not self.reviewed_by:
             return False
         review = next((e for e in reversed(self.review_history) if e.get("action") == "REVIEW"), None)
         return (review is not None and review.get("by") == self.reviewed_by
@@ -74,6 +82,8 @@ class LabCase:
     def stage(self) -> str:
         if not self.record.received:
             return "RESULT_PENDING"
+        if self.review_in_progress:
+            return "REVIEW_PENDING"
         if not self.reviewed:
             # 이전 미보고 알림을 이관 때문에 숨기지 않는다.
             if self.critical and not self.critical_reported_at:

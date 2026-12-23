@@ -150,6 +150,7 @@ class LabDashboardService:
             return {
                 "cases": cases,
                 "counts": counts,
+                "re_review_count": sum(case.review_in_progress for case in all_cases),
                 "selected": selected,
                 "results": {case.id: self.result_text(case) for case in all_cases},
                 "today": self._clock.now().astimezone(KST).date(),
@@ -256,27 +257,51 @@ class LabDashboardService:
                              result_received=True)
             self._save(case, replace(case, record=record, result_entered_at=now, result_entered_by=name))
 
+    def _review_input(self, case_id: UUID, item_names: list[str], marked_by: str,
+                      version: int | None, none: bool) -> tuple[LabCase, str, set[str]]:
+        case = self._get(case_id)
+        self._version(case, version)
+        if not case.record.received or case.checked_at:
+            raise UserError("결과 입력 후 종결 전의 기록만 검토할 수 있습니다.")
+        name = self._name(marked_by, "확인한 관리자")
+        flagged = {item.name for item in case.record.items if item.flag}
+        chosen = set(item_names)
+        if (not chosen and not none) or (chosen and none) or not chosen <= flagged or len(chosen) != len(item_names):
+            raise UserError("H/L 항목 중 위급치를 선택하거나 위급치 없음을 명시해 주세요.", 422)
+        if not set(case.critical_names) <= chosen:
+            raise UserError("이전 선택을 해제할 수 없습니다. 기존 보고를 보존하고 정정 검토를 요청하세요.", 409)
+        if case.reviewed and set(case.critical_names) == chosen:
+            raise UserError("이미 검토한 내용입니다. 다시 조회해 주세요.", 409)
+        if not set(case.pending_items) <= chosen:
+            raise UserError("재검토 미결 항목을 해제할 수 없습니다. 선택 전체를 다시 대조해 주세요.", 409)
+        return case, name, chosen
+
+    def start_re_review(self, case_id: UUID, item_names: list[str], marked_by: str, *,
+                        version: int | None, none: bool = False) -> int | None:
+        """최초 검토는 이미 미결이다. 기존 검토에 추가할 때만 선택 의도를 먼저 영속화한다."""
+        with self._lock:
+            case, name, chosen = self._review_input(case_id, item_names, marked_by, version, none)
+            if not case.reviewed and (not case.review_in_progress or set(case.pending_items) == chosen):
+                return None
+            revision = case.version + 1
+            event = {"action": "REVIEW_STARTED", "items": [i.name for i in case.record.items if i.name in chosen],
+                     "by": name, "at": self.now().isoformat(), "version": revision}
+            self._save(case, replace(case, review_history=(*case.review_history, event),
+                                     reviewed_at=None, reviewed_by=None,
+                                     critical_reported_at=None, critical_reported_by=""))
+            return revision
+
     def mark_critical(self, case_id: UUID, item_names: list[str], marked_by: str, *,
                       version: int | None, none: bool = False) -> None:
         """결과별로 명시적 없음 또는 선택을 기록한다. 추가 표기하면 전체를 다시 보고한다."""
         with self._lock:
-            case = self._get(case_id)
-            self._version(case, version)
-            if not case.record.received or case.checked_at:
-                raise UserError("결과 입력 후 종결 전의 기록만 검토할 수 있습니다.")
-            name = self._name(marked_by, "확인한 관리자")
-            flagged = {item.name for item in case.record.items if item.flag}
-            chosen = set(item_names)
-            if (not chosen and not none) or (chosen and none) or not chosen <= flagged or len(chosen) != len(item_names):
-                raise UserError("H/L 항목 중 위급치를 선택하거나 위급치 없음을 명시해 주세요.", 422)
-            if not set(case.critical_names) <= chosen:
-                raise UserError("이전 선택을 해제할 수 없습니다. 기존 보고를 보존하고 정정 검토를 요청하세요.", 409)
-            if case.reviewed and set(case.critical_names) == chosen:
-                raise UserError("이미 검토한 내용입니다. 다시 조회해 주세요.", 409)
+            case, name, chosen = self._review_input(case_id, item_names, marked_by, version, none)
+            if case.reviewed or (case.review_in_progress and set(case.pending_items) != chosen):
+                raise UserError("추가 항목의 재검토를 먼저 시작해 주세요.", 409)
             now = self.now()
             items = tuple(replace(item, critical=item.name in chosen) for item in case.record.items)
             history = case.review_history
-            if not case.reviewed and case.critical:
+            if not case.review_in_progress and not case.reviewed and case.critical:
                 # 구버전의 표기·보고는 승인으로 간주하지 않고 원래 근거를 보존한다.
                 history += ({"action": "LEGACY", "items": list(case.critical_names), "version": case.version,
                              "by": case.critical_marked_by, "reported_by": case.critical_reported_by,

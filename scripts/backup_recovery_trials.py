@@ -73,7 +73,8 @@ def lab_trials(app, reader, context):
     # 사본 안에서도 각 오류를 savepoint로 되돌린다. 양쪽 대조가 독립적으로 실패해야 한다.
     for ref, change in (("TEST-LAB-01", "items=jsonb_set(items, '{0,critical}', 'false')"),
                         ("TEST-LAB-02", "critical_reported_by='lab-review'"),
-                        ("TEST-LAB-03", "review_history='[]'")):
+                        ("TEST-LAB-03", "review_history='[]'"),
+                        ("TEST-LAB-04", "review_history=review_history - 2")):
         with transaction(app) as db:
             rollback = db.begin_nested()
             try:
@@ -94,7 +95,7 @@ def lab_trials(app, reader, context):
 
     with lab_client(app, clock, "lab-resume") as post:
         before = signatures(reader)
-        for suffix, version in (("3101", 3), ("3103", 5)):
+        for suffix, version in (("3101", 3), ("3103", 6)):
             path = "/lab/cases/00000000-0000-0000-0000-00000000" + suffix
             post(path + "/check", 400, version=version)
             if signatures(reader) != before:
@@ -102,7 +103,15 @@ def lab_trials(app, reader, context):
             post(path + "/report-critical", 422, version=version, reported_items=["AST"])
             if signatures(reader) != before:
                 raise RuntimeError("PARTIAL_REPORT_CHANGED_DATA")
-        for suffix, version in (("3101", 3), ("3102", 4), ("3103", 5)):
+        pending = "/lab/cases/00000000-0000-0000-0000-000000003104"
+        post(pending + "/check", 409, version=4)
+        post(pending + "/check", 400, version=5)
+        post(pending + "/report-critical", 400, version=5, reported_items=["AST"])
+        post(pending + "/mark-critical", 409, version=5, critical_items=["AST"])
+        if signatures(reader) != before:
+            raise RuntimeError("INTERRUPTED_REVIEW_CHANGED_DATA")
+        post(pending + "/mark-critical", version=5, critical_items=["AST", "Hb"])
+        for suffix, version in (("3101", 3), ("3102", 4), ("3103", 6), ("3104", 6)):
             path = "/lab/cases/00000000-0000-0000-0000-00000000" + suffix
             if suffix != "3102":
                 post(path + "/report-critical", version=version, reported_items=["AST", "Hb"])
@@ -113,7 +122,7 @@ def lab_trials(app, reader, context):
     check_lab_app(app, clock, closed=True)
     after = signatures(reader)
     if ({name for name in before if before[name] != after[name]} != {"lab_cases", "access_logs"}
-            or after["access_logs"][0] != before["access_logs"][0] + 5
+            or after["access_logs"][0] != before["access_logs"][0] + 8
             or compare(AccessLogger(reader), context["anchor"]) != "APPENDED"):
         raise RuntimeError("LAB_RECOVERY_CHAIN_MISMATCH")
 

@@ -134,10 +134,29 @@ def mark_critical(request: Request, case_id: UUID, service: Service,
                   version: Annotated[int | None, Form()] = None, no_critical: Annotated[str, Form()] = "",
                   critical_items: Annotated[list[str], Form()] = (), marked_by: Annotated[str, Form()] = ""):
     actor = require(request, "lab.critical_mark")
-    with service.transaction():
-        service.mark_critical(case_id, list(critical_items), actor.label if service.persistent else marked_by,
-                              version=version, none=no_critical == "1")
-        audit(request, "UPDATE", "lab_critical_mark", count=len(critical_items), subjects=[service.subject_of(case_id)])
+    name = actor.label if service.persistent else marked_by
+    items = list(critical_items)
+    # 추가 선택은 시작 감사와 함께 먼저 커밋한다. 실패하거나 중단되면 예전 검토로 종결하지 않는다.
+    try:
+        with service.transaction():
+            started = service.start_re_review(case_id, items, name, version=version, none=no_critical == "1")
+            if started is not None:
+                audit(request, "UPDATE", "lab_review_start", count=len(items), subjects=[service.subject_of(case_id)])
+    except UserError:
+        raise
+    except Exception:
+        raise UserError("재검토 시작을 확인하지 못했습니다. 종결을 중지하고 다시 조회해 담당자에게 알려 주세요.", 500) from None
+    try:
+        with service.transaction():
+            service.mark_critical(case_id, items, name, version=started if started is not None else version,
+                                  none=no_critical == "1")
+            audit(request, "UPDATE", "lab_critical_mark", count=len(items), subjects=[service.subject_of(case_id)])
+    except UserError:
+        raise
+    except Exception:
+        if started is None:
+            raise
+        raise UserError("재검토 확정을 확인하지 못했습니다. 장부에서 미결 항목을 다시 조회해 주세요.", 500) from None
     return case_redirect(case_id)
 
 

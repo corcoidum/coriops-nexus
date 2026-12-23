@@ -19,7 +19,8 @@ def at(minute):
 RECEIPTS = {
     "T-3101": ("3101", "TEST-LAB-01", ["AST", "Hb"], 3, "CRITICAL_PENDING"),
     "T-3102": ("3102", "TEST-LAB-02", ["Hb"], 4, "CHECK_PENDING"),
-    "T-3103": ("3103", "TEST-LAB-03", ["AST"], 5, "CRITICAL_PENDING"),
+    "T-3103": ("3103", "TEST-LAB-03", ["AST"], 6, "CRITICAL_PENDING"),
+    "T-3104": ("3104", "TEST-LAB-04", ["AST"], 5, "REVIEW_PENDING"),
 }
 
 
@@ -32,16 +33,24 @@ def expected(chart, closed=False):
 
     def event(action, items, actor, minute, revision):
         history.append(dict(action=action, items=items, by=actor, at=at(minute).isoformat(), version=revision))
-        target = "lab_critical_mark" if action == "REVIEW" else "lab_critical_report"
+        target = {"REVIEW": "lab_critical_mark", "REVIEW_STARTED": "lab_review_start",
+                  "REPORT": "lab_critical_report"}[action]
         audit.append((at(minute), actor, "UPDATE", target, len(items), "OK"))
 
     event("REVIEW", first, review, 2, 3)
-    if chart in ("T-3102", "T-3103"):
+    if chart in ("T-3102", "T-3103", "T-3104"):
         event("REPORT", first, report, 3, 4)
-    selected, reviewed_at = first, at(2)
+    selected, marked_at, marked_by = first, at(2), review
+    if chart in ("T-3103", "T-3104"):
+        event("REVIEW_STARTED", ["AST", "Hb"], review, 4, 5)
     if chart == "T-3103":
-        selected, reviewed_at = ["AST", "Hb"], at(4)
-        event("REVIEW", selected, review, 4, 5)
+        selected, marked_at = ["AST", "Hb"], at(4)
+        event("REVIEW", selected, review, 4, 6)
+    if chart == "T-3104" and closed:
+        selected, marked_at, marked_by = ["AST", "Hb"], at(6), resume
+        version += 1
+        event("REVIEW", selected, resume, 6, version)
+    pending = chart == "T-3104" and not closed
     reported_by, reported_at = (report, at(3)) if chart == "T-3102" else ("", None)
     if closed:
         if chart != "T-3102":
@@ -57,7 +66,8 @@ def expected(chart, closed=False):
                registered_by=review, result_entered_by=review, result_entered_at=at(1),
                items=[dict(name="AST", value="52", flag="H", critical="AST" in selected),
                       dict(name="Hb", value="8", flag="L", critical="Hb" in selected)],
-               reviewed_by=review, reviewed_at=reviewed_at, critical_marked_by=review, critical_marked_at=reviewed_at,
+               reviewed_by=None if pending else marked_by, reviewed_at=None if pending else marked_at,
+               critical_marked_by=marked_by, critical_marked_at=marked_at,
                critical_reported_by=reported_by, critical_reported_at=reported_at, review_history=history,
                checked_by=resume if closed else "", checked_at=at(6) if closed else None, version=version, stage=stage)
     return row, audit
@@ -79,6 +89,7 @@ def check_lab_sql(db, closed=False):
                    l.items, l.reviewed_by, l.reviewed_at, l.critical_marked_by, l.critical_marked_at,
                    l.critical_reported_by, l.critical_reported_at, l.review_history, l.checked_by, l.checked_at,
                    l.version, CASE WHEN l.checked_at IS NOT NULL THEN 'DONE'
+                       WHEN l.review_history->-1->>'action'='REVIEW_STARTED' THEN 'REVIEW_PENDING'
                        WHEN l.critical_reported_at IS NULL THEN 'CRITICAL_PENDING' ELSE 'CHECK_PENDING' END AS stage
             FROM lab_cases l JOIN patients p ON l.patient_id=p.id
             JOIN lab_orders o ON o.id=l.id AND o.report_ref=l.report_ref AND o.chart_no=p.chart_no
