@@ -16,7 +16,7 @@ from scripts import backup_recovery, backup_recovery_trials, role_smoke
 from ledger_helpers import period_book
 
 
-@pytest.mark.parametrize("index", [0, 2, 4])
+@pytest.mark.parametrize("index", [0, 2, 4, 6, 7, 8, 9, 10, 11])
 def test_same_omission_in_both_copies_still_fails(index):
     before = ORIGINAL[:index] + ORIGINAL[index + 1:]
     restored = tuple(reversed(before))
@@ -36,10 +36,10 @@ def test_same_wrong_owner_in_both_copies_is_not_accepted(changed):
         check_owners(wrong)
 
 
-@pytest.mark.parametrize("index", range(8))
+@pytest.mark.parametrize("index", range(12))
 @pytest.mark.parametrize("column, wrong", [(None, None), (2, 19), (3, "D"), (3, "R"), (4, False), (5, False)])
 def test_append_only_trigger_missing_wrong_definition_disabled_or_wrong_function(index, column, wrong):
-    tables = ("access_logs", "access_log_reviews", "permission_history", "ledger_exports")
+    tables = ("access_logs", "access_log_reviews", "permission_history", "ledger_exports", "lab_orders", "lab_holds")
     rows = [(table, f"{table}_{suffix}", flags, "O", True, True) for table in tables
             for suffix, flags in (("no_update", 27), ("no_truncate", 34))]
     check_triggers(rows)
@@ -194,8 +194,56 @@ def test_resume_requires_resolution_second_person_and_approval(holds, reviewer, 
 def test_restore_guards_before_connecting(monkeypatch, entry, key, value):
     monkeypatch.setenv("CORIOPS_BACKUP_REHEARSAL", "1")
     monkeypatch.setenv("PGHOST", "restore")
-    monkeypatch.setenv("PGDATABASE", "coriops_restore_test")
+    database = "trial_supplement_restore_test" if entry is backup_recovery.main else "coriops_restore_test"
+    monkeypatch.setenv("PGDATABASE", database)
     monkeypatch.setenv("PGUSER", "nexus_app")
     monkeypatch.setenv(key, value)
     with pytest.raises(SystemExit, match="SYNTHETIC_RESTORE_DB_REQUIRED"):
         entry()
+
+
+@pytest.mark.parametrize("chart", ["T-3101", "T-3102", "T-3103", "T-3104"])
+@pytest.mark.parametrize("field", ["id", "report_ref", "items", "reviewed_by", "reviewed_at", "critical_reported_at",
+                                   "critical_reported_by", "version", "review_history", "stage", "checked_at"])
+def test_lab_independent_register_rejects_same_corruption_before_and_after(chart, field):
+    from scripts.backup_lab_check import check_receipt, expected
+
+    row, audit = expected(chart)
+    check_receipt(chart, row, audit)
+    row[field] = None if row[field] is not None else "unexpected"
+    with pytest.raises(ValueError, match="LAB_REVIEW_MISMATCH"):
+        check_receipt(chart, row, audit)
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_lab_audit_omission_and_wrong_report_count(closed):
+    from scripts.backup_lab_check import check_receipt, expected
+
+    row, audit = expected("T-3103", closed)
+    check_receipt("T-3103", row, audit, closed)
+    with pytest.raises(ValueError, match="LAB_AUDIT_MISMATCH"):
+        check_receipt("T-3103", row, audit[:-1], closed)
+    audit[3] = (*audit[3][:4], 2, "OK")
+    with pytest.raises(ValueError, match="LAB_AUDIT_MISMATCH"):
+        check_receipt("T-3103", row, audit, closed)
+
+
+def test_supplement_refuses_baseline_restore_before_connecting(monkeypatch):
+    monkeypatch.setenv("CORIOPS_BACKUP_REHEARSAL", "1")
+    monkeypatch.setenv("PGHOST", "restore")
+    monkeypatch.setenv("PGDATABASE", "coriops_restore_test")
+    with pytest.raises(SystemExit, match="SYNTHETIC_RESTORE_DB_REQUIRED"):
+        backup_recovery.main()
+
+
+@pytest.mark.parametrize("chart", ["T-3105", "T-3106"])
+@pytest.mark.parametrize("key", ["hold_reason", "held_at", "held_by", "hold_version"])
+def test_missing_hold_evidence_is_not_accepted(chart, key):
+    from scripts.backup_lab_check import check_receipt, expected
+
+    row, audit = expected(chart)
+    assert expected(chart, closed=True) == (row, audit)
+    with pytest.raises(ValueError, match="LAB_REVIEW_MISMATCH"):
+        check_receipt(chart, {**row, key: None}, audit)
+    with pytest.raises(ValueError, match="LAB_AUDIT_MISMATCH"):
+        check_receipt(chart, row, audit[:-1])

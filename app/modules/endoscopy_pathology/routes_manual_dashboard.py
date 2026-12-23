@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import RedirectResponse
+from starlette.concurrency import run_in_threadpool
 
 from app.kernel.web import audit, check_csrf, client_ip, render, require
 
@@ -233,7 +234,8 @@ async def _excel_upload(request: Request, service: Service) -> tuple[bytes, str,
     form = await request.form(max_files=1, max_fields=5)
     try:
         check_csrf(request, str(form.get("csrf_token", "")))
-        require(request, "excel.import")
+        # 거부 시 감사 순번을 기다리므로 이벤트 루프에서 실행하지 않는다.
+        await run_in_threadpool(require, request, "excel.import")
         if any(len(form.getlist(key)) > 1 for key in ("start", "end", "ledger")):
             raise DashboardError("장부와 날짜를 한 번씩만 입력해 주세요.", 422)
         ledger = str(form.get("ledger", ""))
@@ -245,9 +247,13 @@ async def _excel_upload(request: Request, service: Service) -> tuple[bytes, str,
         await form.close()
 
 
+# 본문 수신만 비동기로 남기고 장부 조회·감사·공통 경고 렌더링은 동기 경로에서 처리한다.
+ExcelUpload = Annotated[tuple[bytes, str, str, str], Depends(_excel_upload)]
+
+
 @router.post("/ledger/reconcile")
-async def reconcile(request: Request, service: Service):
-    data, ledger, start, end = await _excel_upload(request, service)
+def reconcile(request: Request, service: Service, upload: ExcelUpload):
+    data, ledger, start, end = upload
     require(request, "ledger.view")
     preview = service.reconcile(data, ledger, form_date(start), form_date(end))
     _audit_excel(request, preview)
@@ -255,11 +261,13 @@ async def reconcile(request: Request, service: Service):
 
 
 @router.post("/ledger/import/preview")
-async def import_preview(request: Request, service: Service):
-    data, ledger, _, _ = await _excel_upload(request, service)
-    token = service.preview_import(data, ledger)
-    audit(request, "IMPORT", "excel_preview", count=service.preview(token)["new_total"], outcome="PREVIEW")
-    return redirect("/ledger/excel", token=token)
+def import_preview(request: Request, service: Service, upload: ExcelUpload):
+    data, ledger, _, _ = upload
+    # 단일 미리보기와 해당 건수의 감사를 묶어 동시 요청이 토큰을 바꾸지 않게 한다.
+    with service.transaction():
+        token = service.preview_import(data, ledger)
+        audit(request, "IMPORT", "excel_preview", count=service.preview(token)["new_total"], outcome="PREVIEW")
+        return redirect("/ledger/excel", token=token)
 
 
 @router.post("/ledger/import/commit", dependencies=[Csrf])

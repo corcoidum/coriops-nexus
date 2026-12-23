@@ -1,0 +1,152 @@
+"""합성 혈액 원접수 및 검토 대장. seed나 DB 조회 결과에서 기대값을 만들지 않는다."""
+
+from dataclasses import asdict
+from datetime import date, datetime, timedelta, timezone
+from uuid import UUID
+
+from sqlalchemy import text
+
+from app.kernel.access_log import AccessLogger
+from app.modules.screening_lab.dashboard import LabDashboardService
+from app.modules.screening_lab.store import PostgresLabStore
+
+
+def at(minute):
+    return datetime(2026, 11, 5, 1, minute, tzinfo=timezone.utc)
+
+
+# UUID 끝자리, 번호, 초기 선택, 최종 검토 버전과 미결 상태를 별도로 지정한다.
+RECEIPTS = {
+    "T-3101": ("3101", "TEST-LAB-01", ["AST", "Hb"], 3, "CRITICAL_PENDING"),
+    "T-3102": ("3102", "TEST-LAB-02", ["Hb"], 4, "CHECK_PENDING"),
+    "T-3103": ("3103", "TEST-LAB-03", ["AST"], 6, "CRITICAL_PENDING"),
+    "T-3104": ("3104", "TEST-LAB-04", ["AST"], 5, "REVIEW_PENDING"),
+    "T-3105": ("3105", "TEST-LAB-05", ["Hb"], 6, "HOLD"),
+    "T-3106": ("3106", "TEST-LAB-06", ["Hb"], 5, "HOLD"),
+}
+
+
+def expected(chart, closed=False):
+    suffix, ref, first, version, stage = RECEIPTS[chart]
+    review, report, resume = "lab-review", "lab-report", "lab-resume"
+    history = []
+    audit = [(at(0), review, "CREATE", "lab_entry", None, "OK"),
+             (at(1), review, "UPDATE", "lab_result", None, "OK")]
+
+    def event(action, items, actor, minute, revision):
+        history.append(dict(action=action, items=items, by=actor, at=at(minute).isoformat(), version=revision))
+        target = {"REVIEW": "lab_critical_mark", "REVIEW_STARTED": "lab_review_start",
+                  "REPORT": "lab_critical_report"}[action]
+        audit.append((at(minute), actor, "UPDATE", target, len(items), "OK"))
+
+    event("REVIEW", first, review, 2, 3)
+    if chart in ("T-3102", "T-3103", "T-3104", "T-3105", "T-3106"):
+        event("REPORT", first, report, 3, 4)
+    selected, marked_at, marked_by = first, at(2), review
+    if chart in ("T-3103", "T-3104"):
+        event("REVIEW_STARTED", ["AST", "Hb"], review, 4, 5)
+    if chart == "T-3103":
+        selected, marked_at = ["AST", "Hb"], at(4)
+        event("REVIEW", selected, review, 4, 6)
+    if chart == "T-3104" and closed:
+        selected, marked_at, marked_by = ["AST", "Hb"], at(6), resume
+        version += 1
+        event("REVIEW", selected, resume, 6, version)
+    pending = chart == "T-3104" and not closed
+    reported_by, reported_at = (report, at(3)) if chart in ("T-3102", "T-3105", "T-3106") else ("", None)
+    hold_reason = {"T-3105": "LATE_REPLY", "T-3106": "CORRECTION"}.get(chart)
+    checked_by, checked_at = "", None
+    if hold_reason:
+        if chart == "T-3105":
+            checked_by, checked_at = report, at(4)
+            audit.append((at(4), report, "UPDATE", "lab_check", None, "OK"))
+        audit.append((at(4), review, "CREATE", "lab_hold", None, "OK"))
+    elif closed:
+        checked_by, checked_at = resume, at(6)
+        if chart != "T-3102":
+            reported_by, reported_at = resume, at(6)
+            version += 1
+            event("REPORT", selected, resume, 6, version)
+        audit.append((at(6), resume, "UPDATE", "lab_check", None, "OK"))
+        version += 1
+        stage = "DONE"
+    row = dict(id=UUID("00000000-0000-0000-0000-00000000" + suffix), chart_no=chart,
+               patient_name="합성혈액" + suffix[-1], report_ref=ref, received_date=date(2026, 11, 5),
+               exam_kinds=["일반검진6종"], result_received=True, report_date=date(2026, 11, 5),
+               registered_by=review, result_entered_by=review, result_entered_at=at(1),
+               items=[dict(name="AST", value="52", flag="H", critical="AST" in selected),
+                      dict(name="Hb", value="8", flag="L", critical="Hb" in selected)],
+               reviewed_by=None if pending else marked_by, reviewed_at=None if pending else marked_at,
+               critical_marked_by=marked_by, critical_marked_at=marked_at,
+               critical_reported_by=reported_by, critical_reported_at=reported_at, review_history=history,
+               checked_by=checked_by, checked_at=checked_at, version=version, stage=stage,
+               hold_reason=hold_reason, held_at=at(4) if hold_reason else None,
+               held_by=review if hold_reason else None, hold_version=version if hold_reason else None)
+    return row, audit
+
+
+def check_receipt(chart, row, audit, closed=False):
+    wanted, actions = expected(chart, closed)
+    if row != wanted:
+        raise ValueError("LAB_REVIEW_MISMATCH")
+    if audit != actions:
+        raise ValueError("LAB_AUDIT_MISMATCH")
+
+
+def check_lab_sql(db, closed=False):
+    for chart in RECEIPTS:
+        rows = db.execute(text("""
+            SELECT l.id, p.chart_no, p.name AS patient_name, l.report_ref, l.received_date, l.exam_kinds,
+                   l.result_received, l.report_date, l.registered_by, l.result_entered_by, l.result_entered_at,
+                   l.items, l.reviewed_by, l.reviewed_at, l.critical_marked_by, l.critical_marked_at,
+                   l.critical_reported_by, l.critical_reported_at, l.review_history, l.checked_by, l.checked_at,
+                   h.reason AS hold_reason, h.created_at AS held_at, h.held_by, h.case_version AS hold_version,
+                   l.version, CASE WHEN h.id IS NOT NULL THEN 'HOLD' WHEN l.checked_at IS NOT NULL THEN 'DONE'
+                       WHEN l.review_history->-1->>'action'='REVIEW_STARTED' THEN 'REVIEW_PENDING'
+                       WHEN l.critical_reported_at IS NULL THEN 'CRITICAL_PENDING' ELSE 'CHECK_PENDING' END AS stage
+            FROM lab_cases l JOIN patients p ON l.patient_id=p.id
+            LEFT JOIN lab_holds h ON h.case_id=l.id
+            JOIN lab_orders o ON o.id=l.id AND o.report_ref=l.report_ref AND o.chart_no=p.chart_no
+                 AND o.patient_name=p.name AND o.received_date=l.received_date AND o.exam_kinds=l.exam_kinds
+            WHERE p.chart_no=:chart
+        """), {"chart": chart}).mappings().all()
+        if len(rows) != 1:
+            raise ValueError("LAB_ORDER_MISMATCH")
+        audit = db.execute(text("""
+            SELECT a.at, CASE WHEN a.actor_label=s.username THEN s.username END,
+                   a.action, a.target_type, a.detail_count, a.outcome
+            FROM access_logs a LEFT JOIN staff s ON s.id=a.actor_id
+            WHERE a.subject_ref=:chart ORDER BY a.sequence_no
+        """), {"chart": chart}).tuples().all()
+        check_receipt(chart, dict(rows[0]), audit, closed)
+
+
+def check_lab_app(engine, clock, closed=False):
+    store = PostgresLabStore(engine)
+    cases = LabDashboardService(clock=clock, store=store).snapshot()["cases"]
+    logger = AccessLogger(engine, clock)
+    for chart in RECEIPTS:
+        matches = [case for case in cases if case.record.chart_no == chart]
+        if len(matches) != 1:
+            raise ValueError("LAB_ORDER_MISMATCH")
+        case, = matches
+        record = case.record
+        order = store.order(case.id, record.report_ref)
+        if not order or not order.matches(case.id, record):
+            raise ValueError("LAB_ORDER_MISMATCH")
+        fields = ("id", "registered_by", "result_entered_by", "result_entered_at", "reviewed_by", "reviewed_at",
+                  "critical_marked_by", "critical_marked_at", "critical_reported_by", "critical_reported_at",
+                  "checked_by", "checked_at", "version", "stage")
+        row = {key: getattr(case, key) for key in fields}
+        hold = case.hold
+        row.update(hold_reason=hold and hold.reason, held_at=hold and hold.at,
+                   held_by=hold and hold.by, hold_version=hold and hold.version,
+                   chart_no=record.chart_no, patient_name=record.patient_name, received_date=record.received_date,
+                   exam_kinds=list(record.exam_kinds), result_received=record.result_received,
+                   report_ref=record.report_ref, report_date=record.report_date,
+                   items=[asdict(item) for item in record.items], review_history=list(case.review_history))
+        logs, total = logger.search(at(0), at(0) + timedelta(days=1), subject=chart)
+        if len(logs) != total:
+            raise ValueError("LAB_AUDIT_MISMATCH")
+        audit = [(r.at, r.actor_label, r.action, r.target_type, r.detail_count, r.outcome) for r in reversed(logs)]
+        check_receipt(chart, row, audit, closed)

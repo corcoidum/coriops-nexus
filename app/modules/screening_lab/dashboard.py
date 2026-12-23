@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import date
@@ -21,21 +22,30 @@ from app.kernel.web import UserError
 
 from .ledger import NOTE_MAX, LabItem, LabLedgerPolicy, LabRecord, load_policy
 from .ledger_demo import synthetic_records
-from .model import LabCase
+from .model import LabCase, LabHold, LabOrder
 from .store import MemoryLabStore, PostgresLabStore
 
 
 STAGE_LABELS = {
     "RESULT_PENDING": "결과 미수신",
+    "REVIEW_PENDING": "위급 여부 검토 대기",
     "CRITICAL_PENDING": "원장 보고 대기",
     "CHECK_PENDING": "확인 대기",
+    "HOLD": "종결 보류",
     "DONE": "확인 완료",
 }
 STAGE_ACTIONS = {
     "RESULT_PENDING": "결과 입력",
+    "REVIEW_PENDING": "위급 여부 검토",
     "CRITICAL_PENDING": "원장 보고 기록",
     "CHECK_PENDING": "확인 기록",
+    "HOLD": "보류 확인",
     "DONE": "기록 보기",
+}
+HOLD_REASONS = {
+    "REVIEW_UNKNOWN": "재검토 시작 저장 여부 불명",
+    "CORRECTION": "정정 요청",
+    "LATE_REPLY": "완료 후 추가·정정 회신",
 }
 KST = ZoneInfo("Asia/Seoul")
 NAME_MAX = 20
@@ -49,7 +59,10 @@ class LabDashboardService:
         self._clock = clock or SystemClock()
         self._policy = policy or load_policy()
         self._lock = RLock()
-        self._store = store or MemoryLabStore()
+        self._store = store or MemoryLabStore(orders=(
+            LabOrder(UUID(int=6), "00009006", "테스트수진자6", date(2026, 10, 19),
+                     ("간검진(AFP)", "추가b형간염"), "TEST-L00006"),
+        ))
         self._registration = yaml.safe_load((Path(__file__).resolve().parents[3] / "config" / "lab_workflow.yaml").read_text(encoding="utf-8"))["registration"]
         if not self.persistent:
             self.reset()
@@ -71,12 +84,15 @@ class LabDashboardService:
     def case(self, case_id: UUID) -> LabCase:
         return self._get(case_id)
 
+    def known_id(self, case_id: UUID) -> UUID | None:
+        return self._store.known_id(case_id)
+
     def required_qualitative(self, exam_kinds: tuple[str, ...]) -> tuple[str, ...]:
         return self._policy.qualitative_for(exam_kinds)
 
     def register(self, *, chart_no: str, patient_name: str, received_date: date | None,
                  exam_kinds: list[str], registered_by: str, sex: str = "", age: str = "",
-                 intake_id: UUID | None = None) -> UUID:
+                 intake_id: UUID | None = None, report_ref: str = "") -> UUID:
         chart_no, patient_name, sex, age = (v.strip() for v in (chart_no, patient_name, sex, age))
         if not chart_no or len(chart_no) > self._registration["chart_max_length"]:
             raise UserError("차트번호 길이를 확인해 주세요.", 422)
@@ -91,17 +107,19 @@ class LabDashboardService:
             raise UserError("성별을 목록에서 선택해 주세요.", 422)
         if age and (not age.isascii() or not age.isdigit() or int(age) > self._registration["maximum_age"]):
             raise UserError("나이를 확인해 주세요.", 422)
-        record = LabRecord("", chart_no, patient_name, received_date=received_date, sex=sex or None,
+        record = LabRecord(report_ref.strip(), chart_no, patient_name, received_date=received_date, sex=sex or None,
                            age=age or None, exam_kinds=tuple(dict.fromkeys(exam_kinds)))
         case_id = intake_id or uuid4()
         with self._lock:
             existing = next((case for case in self._store.cases() if case.id == case_id), None)
             if existing is not None:
                 old = existing.record
-                if (old.chart_no, old.patient_name, old.received_date, old.exam_kinds, old.sex, old.age) != (
-                        record.chart_no, record.patient_name, record.received_date, record.exam_kinds, record.sex, record.age):
+                if (old.chart_no, old.patient_name, old.received_date, old.exam_kinds, old.sex, old.age, old.report_ref) != (
+                        record.chart_no, record.patient_name, record.received_date, record.exam_kinds,
+                        record.sex, record.age, record.report_ref):
                     raise UserError("이미 사용한 접수 요청입니다. 기존 기록을 확인해 주세요.", 409)
                 return case_id
+            self._match_order(case_id, record, record.report_ref or None)
             self._store.write(LabCase(case_id, record, registered_by=self._name(registered_by, "접수 직원")), now)
         return case_id
 
@@ -127,28 +145,36 @@ class LabDashboardService:
             cases = [case for case in self._store.cases()
                      if case.record.received_date and start <= case.record.received_date <= end]
             cases.sort(key=lambda case: (case.record.received_date, case.record.chart_no, str(case.id)))
-            rows = [{"id": case.id, "values": self._policy.row_values(
+            rows = [{"id": case.id, "held": bool(case.hold), "values": self._policy.row_values(
                 replace(case.record, patient_name=case.display_name))} for case in cases]
             return {"today": today, "start": start, "end": end, "rows": rows, "cases": cases,
                     "headers": self._policy.headers, "paper_title": self._policy.title, "lab_persistent": self.persistent}
 
     def snapshot(self, stage: str = "ALL", selected_id: UUID | None = None) -> dict:
         with self._lock:
-            if stage != "ALL" and stage not in STAGE_LABELS:
+            if stage not in ("ALL", "HELD") and stage not in STAGE_LABELS:
                 raise UserError("알 수 없는 업무 분류입니다.", 422)
             all_cases = self._store.cases()
             counts = {key: sum(case.stage == key for case in all_cases) for key in STAGE_LABELS}
-            cases = [case for case in all_cases if stage == "ALL" or case.stage == stage]
-            selected = self._get(selected_id) if selected_id else (cases[0] if cases else None)
+            cases = [case for case in all_cases if stage == "ALL" or case.stage == stage
+                     or (stage == "HELD" and case.hold)]
+            # 목록과 상세 사이에 다른 연결의 보류·검토가 커밋돼도 한 조회의 버전만 사용한다.
+            if selected_id is None:
+                selected = cases[0] if cases else None
+            else:
+                selected = next((case for case in cases if case.id == selected_id), None)
+                if selected is None and not any(case.id == selected_id for case in all_cases):
+                    raise UserError("접수 항목을 찾을 수 없습니다.", 404)
             return {
                 "cases": cases,
                 "counts": counts,
+                "lab_alerts": self._alert_counts(all_cases),
                 "selected": selected,
                 "results": {case.id: self.result_text(case) for case in all_cases},
                 "today": self._clock.now().astimezone(KST).date(),
                 "stage": stage,
                 "stage_labels": STAGE_LABELS,
-                "stage_actions": STAGE_ACTIONS,
+                "stage_actions": STAGE_ACTIONS, "hold_reasons": HOLD_REASONS,
                 "total": len(all_cases),
                 "kst": KST,
                 "item_names": self._policy.item_names,
@@ -167,21 +193,51 @@ class LabDashboardService:
             raise UserError(f"{label}을(를) 1~{maximum}자로 입력해 주세요.", 422)
         return clean
 
+    @staticmethod
+    def _version(case: LabCase, expected: int | None) -> None:
+        if expected != case.version:
+            raise UserError("접수 버전이 바뀌었거나 누락됐습니다. 다시 조회해 주세요.", 409)
+
+    def _match_order(self, case_id: UUID, record: LabRecord, ref: str | None) -> None:
+        # None은 번호를 비운 신규 접수에서만 사용한다. 기존 원의뢰 번호를 자동 고정하지 않는다.
+        if ref is not None and (not ref or len(ref) > REF_MAX):
+            raise UserError(f"씨젠 접수번호를 1~{REF_MAX}자로 입력해 주세요.", 422)
+        order = self._store.order(case_id, ref)
+        if ref is None and order is None:
+            return
+        if not order or not order.matches(case_id, record):
+            raise UserError("원의뢰와 일치하지 않습니다. 장부에서 접수일·분류·회차·번호를 다시 선택해 주세요.", 422)
+
+    def bind_order(self, case_id: UUID, ref: str, version: int | None) -> None:
+        with self._lock:
+            case = self._get(case_id)
+            self._version(case, version)
+            if case.record.report_ref or case.stage != "RESULT_PENDING":
+                raise UserError("이미 대조했거나 결과가 있는 접수입니다. 다시 조회해 주세요.", 409)
+            self._match_order(case_id, case.record, ref.strip())
+            self._save(case, replace(case, record=replace(case.record, report_ref=ref.strip())))
+
+    def validate_result(self, case: LabCase, ref: str, reported: date | None) -> None:
+        if case.stage != "RESULT_PENDING":
+            raise UserError("이미 결과가 입력됐습니다. 새로 고친 뒤 확인해 주세요.", 409)
+        if ref and ref != case.record.report_ref and any(c.record.report_ref == ref for c in self._store.cases()):
+            raise UserError("다른 접수 회차의 번호입니다. 원의뢰를 대조해 주세요.", 409)
+        if not case.record.report_ref or ref != case.record.report_ref:
+            raise UserError("원의뢰 접수번호를 대조하고 올바른 회차를 선택해 주세요.", 422)
+        self._match_order(case.id, case.record, ref)
+        if not reported or not case.record.received_date <= reported <= self.now().astimezone(KST).date():
+            raise UserError("결과보고일은 접수일부터 오늘 사이여야 합니다.", 422)
+
     def enter_result(self, case_id: UUID, *, report_ref: str, report_date: date | None,
                      rows: list[tuple[str, str, str]], qualitative: dict[str, str], no_flagged: bool,
-                     entered_by: str) -> None:
+                     entered_by: str, version: int | None, extra_confirmed: bool = False) -> None:
         """결과지에서 H/L 항목과 정성 검사만 옮겨 적는다. 값을 판정하거나 계산하지 않는다."""
         with self._lock:
             case = self._get(case_id)
-            if case.stage != "RESULT_PENDING":
-                raise UserError("이미 결과가 입력됐습니다. 새로 고친 뒤 확인해 주세요.", 409)
-            name = self._name(entered_by, "입력한 직원")
+            self._version(case, version)
             ref = report_ref.strip()
-            if not ref or len(ref) > REF_MAX:
-                raise UserError(f"씨젠 접수번호를 1~{REF_MAX}자로 입력해 주세요.", 422)
-            today = self._clock.now().astimezone(KST).date()
-            if report_date is None or report_date > today:
-                raise UserError("결과지의 결과보고일(회신날짜)을 오늘 이전 날짜로 입력해 주세요.", 422)
+            self.validate_result(case, ref, report_date)
+            name = self._name(entered_by, "입력한 직원")
             items: list[LabItem] = []
             for item_name, value, flag in rows:
                 item_name, value, flag = item_name.strip(), value.strip(), flag.strip()
@@ -202,6 +258,11 @@ class LabDashboardService:
             if not items and not no_flagged:
                 raise UserError("H/L 항목을 입력하거나 'H/L 표시 없음'을 체크해 주세요.", 422)
             required_qualitative = self._policy.qualitative_for(case.record.exam_kinds)
+            supplied = {key for key, value in qualitative.items() if value}
+            if not supplied <= self._policy.qualitative_names:
+                raise UserError("등록된 간염 항목만 입력해 주세요.", 422)
+            if supplied - set(required_qualitative) and not extra_confirmed:
+                raise UserError("접수 분류 외 추가 간염 검사는 원의뢰와 직접 대조해 주세요.", 422)
             for qualitative_name in self._policy.qualitative_for(self._policy.exam_kinds):
                 value = qualitative.get(qualitative_name, "")
                 if not value and qualitative_name not in required_qualitative:
@@ -214,46 +275,128 @@ class LabDashboardService:
                              result_received=True)
             self._save(case, replace(case, record=record, result_entered_at=now, result_entered_by=name))
 
-    def mark_critical(self, case_id: UUID, item_names: list[str], marked_by: str) -> None:
-        """관리자가 확인한 위급치를 표기한다(B15). 시스템은 수치로 위급치를 고르지 않는다."""
+    def _review_input(self, case_id: UUID, item_names: list[str], marked_by: str,
+                      version: int | None, none: bool) -> tuple[LabCase, str, set[str]]:
+        case = self._get(case_id)
+        self._version(case, version)
+        if not case.record.received or case.checked_at:
+            raise UserError("결과 입력 후 종결 전의 기록만 검토할 수 있습니다.")
+        name = self._name(marked_by, "확인한 관리자")
+        flagged = {item.name for item in case.record.items if item.flag}
+        chosen = set(item_names)
+        if (not chosen and not none) or (chosen and none) or not chosen <= flagged or len(chosen) != len(item_names):
+            raise UserError("H/L 항목 중 위급치를 선택하거나 위급치 없음을 명시해 주세요.", 422)
+        if not set(case.critical_names) <= chosen:
+            raise UserError("이전 선택을 해제할 수 없습니다. 기존 보고를 보존하고 정정 검토를 요청하세요.", 409)
+        if case.reviewed and set(case.critical_names) == chosen:
+            raise UserError("이미 검토한 내용입니다. 다시 조회해 주세요.", 409)
+        if not set(case.pending_items) <= chosen:
+            raise UserError("재검토 미결 항목을 해제할 수 없습니다. 선택 전체를 다시 대조해 주세요.", 409)
+        return case, name, chosen
+
+    def start_re_review(self, case_id: UUID, item_names: list[str], marked_by: str, *,
+                        version: int | None, none: bool = False) -> int | None:
+        """최초 검토는 이미 미결이다. 기존 검토에 추가할 때만 선택 의도를 먼저 영속화한다."""
         with self._lock:
-            case = self._get(case_id)
-            if case.stage != "CHECK_PENDING" or case.critical:
-                raise UserError("결과 입력 후 확인 대기 상태에서 표기해 주세요.")
-            name = self._name(marked_by, "확인한 관리자")
-            flagged = {item.name for item in case.record.items if item.flag}
-            chosen = set(item_names)
-            if not chosen or not chosen <= flagged:
-                raise UserError("H/L로 입력된 항목 중에서 위급치를 골라 주세요.", 422)
+            case, name, chosen = self._review_input(case_id, item_names, marked_by, version, none)
+            if not case.reviewed and (not case.review_in_progress or set(case.pending_items) == chosen):
+                # 기존 미결 재개는 같은 버전으로 확정하고, 최초 검토는 시작 이력이 없다.
+                return case.version if case.review_in_progress else None
+            revision = case.version + 1
+            event = {"action": "REVIEW_STARTED", "items": [i.name for i in case.record.items if i.name in chosen],
+                     "by": name, "at": self.now().isoformat(), "version": revision}
+            self._save(case, replace(case, review_history=(*case.review_history, event),
+                                     reviewed_at=None, reviewed_by=None,
+                                     critical_reported_at=None, critical_reported_by=""))
+            return revision
+
+    def mark_critical(self, case_id: UUID, item_names: list[str], marked_by: str, *,
+                      version: int | None, none: bool = False) -> None:
+        """결과별로 명시적 없음 또는 선택을 기록한다. 추가 표기하면 전체를 다시 보고한다."""
+        with self._lock:
+            case, name, chosen = self._review_input(case_id, item_names, marked_by, version, none)
+            if case.reviewed or (case.review_in_progress and set(case.pending_items) != chosen):
+                raise UserError("추가 항목의 재검토를 먼저 시작해 주세요.", 409)
+            now = self.now()
             items = tuple(replace(item, critical=item.name in chosen) for item in case.record.items)
+            history = case.review_history
+            if not case.review_in_progress and not case.reviewed and case.critical:
+                # 구버전의 표기·보고는 승인으로 간주하지 않고 원래 근거를 보존한다.
+                history += ({"action": "LEGACY", "items": list(case.critical_names), "version": case.version,
+                             "by": case.critical_marked_by, "reported_by": case.critical_reported_by,
+                             "at": case.critical_marked_at and case.critical_marked_at.isoformat(),
+                             "reported_at": case.critical_reported_at and case.critical_reported_at.isoformat()},)
+            history += ({"action": "REVIEW", "items": [item.name for item in items if item.critical],
+                         "by": name, "at": now.isoformat(), "version": case.version + 1},)
             self._save(case, replace(case, record=replace(case.record, items=items),
-                                    critical_marked_at=self._clock.now(), critical_marked_by=name))
+                                     reviewed_at=now, reviewed_by=name, review_history=history,
+                                     critical_marked_at=now if chosen else None, critical_marked_by=name if chosen else "",
+                                     critical_reported_at=None, critical_reported_by=""))
 
-    def report_critical(self, case_id: UUID, reported_by: str) -> None:
-        """직원이 위급치를 원장에게 보고했음을 기록한다. 원장 지시 내용은 받지 않는다."""
+    def report_critical(self, case_id: UUID, reported_by: str, *, version: int | None, item_names: list[str]) -> None:
         with self._lock:
             case = self._get(case_id)
-            if case.stage != "CRITICAL_PENDING":
-                raise UserError("원장 보고 대기 항목에서 기록해 주세요.")
+            self._version(case, version)
+            if case.stage != "CRITICAL_PENDING" or not case.reviewed or case.checked_at:
+                raise UserError("위급 여부 검토를 확정한 뒤 원장 보고를 기록해 주세요.")
+            if sorted(item_names) != sorted(case.critical_names):
+                raise UserError("선택된 위급 항목 전체를 대조하고 보고해 주세요.", 422)
             name = self._name(reported_by, "보고한 직원")
-            self._save(case, replace(case, critical_reported_at=self._clock.now(), critical_reported_by=name))
+            now = self.now()
+            event = {"action": "REPORT", "items": list(case.critical_names), "by": name,
+                     "at": now.isoformat(), "version": case.version + 1}
+            self._save(case, replace(case, critical_reported_at=now, critical_reported_by=name,
+                                     review_history=(*case.review_history, event)))
 
-    def check(self, case_id: UUID, checked_by: str, followup_note: str = "") -> None:
+    def place_hold(self, case_id: UUID, reason: str, actor: str, *, version: int | None, confirmed: bool) -> str:
         with self._lock:
             case = self._get(case_id)
+            self._version(case, version)
+            if case.hold:
+                raise UserError("이미 보류된 회차입니다. 최신 기록을 확인하세요.", 409)
+            if not confirmed or reason not in HOLD_REASONS or not case.record.received:
+                raise UserError("결과가 있는 회차와 실제 보류 사유를 확인하세요.", 422)
+            if reason == "LATE_REPLY" and not case.checked_at:
+                raise UserError("완료 후 회신은 확인이 끝난 회차에만 등록하세요.", 422)
+            hold = LabHold(reason, self._name(actor, "보류 등록자"), self.now(), case.version + 1)
+            self._store.place_hold(case, hold)
+            return case.record.chart_no
+
+    def check(self, case_id: UUID, checked_by: str, followup_note: str = "", *, version: int | None,
+              on_checked: Callable[[str], None] | None = None) -> None:
+        # DB 모드에서는 서비스 공용 잠금이나 목록 조회로 기다리지 않고 회차부터 선점한다.
+        # 감사도 이 트랜잭션에 참여하므로 COMMIT까지 행 잠금이 유지된다.
+        with self._store.transaction() if self.persistent else self.transaction():
+            case = self._store.lock_for_check(case_id) if self.persistent else self._get(case_id)
+            self._version(case, version)
+            if case.hold:
+                raise UserError("회차 보류 중입니다. 종결하지 말고 담당자와 원본을 대조하세요.", 409)
             if case.stage != "CHECK_PENDING":
-                raise UserError("확인 대기 항목에서 기록해 주세요.")
+                raise UserError("위급 여부 검토와 필요한 원장 보고를 마친 확인 대기 항목만 종결할 수 있습니다.")
             name = self._name(checked_by, "확인한 직원")
             note = followup_note.strip()
             if len(note) > NOTE_MAX:
                 raise UserError(f"비고란은 {NOTE_MAX}자 이내 메모로 적어 주세요.", 422)
             record = replace(case.record, followup_note=note or None)
             self._save(case, replace(case, record=record, checked_at=self._clock.now(), checked_by=name))
+            if on_checked is not None:
+                on_checked(record.chart_no)
+
+    @staticmethod
+    def _alert_counts(cases: list[LabCase]) -> dict[str, int]:
+        # 위급 미보고 중 재검토는 위급치 건수의 부분집합이다. 일반 검토와 합산하지 않는다.
+        critical = [case for case in cases if case.stage == "CRITICAL_PENDING"]
+        return {"critical": len(critical), "holds": sum(case.hold is not None for case in cases),
+                "unreported_reviews": sum(case.review_in_progress for case in critical),
+                "other_reviews": sum(case.review_in_progress and case.stage == "REVIEW_PENDING" for case in cases)}
+
+    def alert_counts(self) -> dict[str, int]:
+        """다른 장부에도 노출되는 경고에는 회차·항목·담당자 없이 건수만 전달한다."""
+        with self._lock:
+            return self._alert_counts(self._store.cases())
 
     def critical_pending_count(self) -> int:
-        """모든 화면 상단 알림용. 건수만 돌려주고 환자 정보는 담지 않는다."""
-        with self._lock:
-            return sum(case.stage == "CRITICAL_PENDING" for case in self._store.cases())
+        return self.alert_counts()["critical"]
 
     def subject_of(self, case_id: UUID) -> str:
         with self._lock:
@@ -268,6 +411,10 @@ class LabDashboardService:
             cases = {}
             for number, record in enumerate(synthetic_records(), 1):
                 case = LabCase(UUID(int=number), record)
+                if record.received:
+                    case = replace(case, reviewed_at=now, reviewed_by="테스트관리자",
+                                   review_history=({"action": "REVIEW", "items": list(case.critical_names),
+                                                    "by": "테스트관리자", "at": now.isoformat(), "version": 0},))
                 if any(item.critical for item in record.items):
                     # 시연 자료의 위급치는 관리자가 이미 표기한 상태로 둔다.
                     case = replace(case, critical_marked_at=now, critical_marked_by="테스트관리자")

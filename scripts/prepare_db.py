@@ -10,11 +10,14 @@ from sqlalchemy.engine import Connection
 
 
 ROOT = Path(__file__).resolve().parents[1]
-APPEND = "access_logs, access_log_reviews, permission_history, ledger_exports"
+LEGACY_APPEND = "access_logs, access_log_reviews, permission_history, ledger_exports"
 INSERT = "patients, ledger_import_batches, ledger_handoffs, rule_runs"
 EDIT = "staff, auth_sessions, exams, rules, tasks, lab_cases"
 CHILDREN = "specimens, exam_results, doctor_reviews, followups"
-TABLES = f"alembic_version, staff_roles, {APPEND}, {INSERT}, {EDIT}, {CHILDREN}"
+LEGACY_TABLES = f"alembic_version, staff_roles, {LEGACY_APPEND}, {INSERT}, {EDIT}, {CHILDREN}"
+LAB_TABLES = f"{LEGACY_TABLES}, lab_orders"
+APPEND = f"{LEGACY_APPEND}, lab_holds"
+TABLES = f"{LAB_TABLES}, lab_holds"
 
 
 def roles(db: Connection) -> None:
@@ -60,9 +63,14 @@ def prepare(db: Connection) -> None:
     db.exec_driver_sql("SELECT pg_advisory_xact_lock(7340012)")
     db.exec_driver_sql("SET LOCAL search_path = public")
     actual = set(db.execute(text("SELECT tablename FROM pg_tables WHERE schemaname='public'")).scalars())
-    if actual and (actual != set(TABLES.split(", ")) or
-                   db.scalar(text("SELECT version_num FROM alembic_version")) not in {"0005_lab_cases", "0006_export_actor"}):
-        raise ValueError("UNSUPPORTED_LEDGER_SCHEMA")
+    if actual:
+        if "alembic_version" not in actual:
+            raise ValueError("UNSUPPORTED_LEDGER_SCHEMA")
+        version = db.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+        expected = {"0005_lab_cases": LEGACY_TABLES, "0006_export_actor": LEGACY_TABLES,
+                    "0007_lab_safety": LAB_TABLES, "0008_lab_holds": TABLES}.get(version)
+        if not expected or actual != set(expected.split(", ")):
+            raise ValueError("UNSUPPORTED_LEDGER_SCHEMA")
     _configure_owners(db, database, actual)
     config = Config(str(ROOT / "alembic.ini"))
     config.set_main_option("script_location", str(ROOT / "migrations"))
@@ -82,7 +90,7 @@ def _configure_owners(db: Connection, database: str, actual: set[str]) -> None:
     db.exec_driver_sql("ALTER SCHEMA public OWNER TO nexus_migrator")
     db.exec_driver_sql("REVOKE ALL ON SCHEMA public FROM PUBLIC, nexus_app, nexus_backup")
     db.exec_driver_sql("GRANT USAGE ON SCHEMA public TO nexus_app, nexus_backup")
-    # 0005의 기존 객체만 명시적으로 이관한다. 클러스터 전체 REASSIGN OWNED는 하지 않는다.
+    # 허용 버전의 기존 객체만 명시적으로 이관한다. 클러스터 전체 REASSIGN OWNED는 하지 않는다.
     for table in sorted(actual):
         db.exec_driver_sql(f"ALTER TABLE public.{table} OWNER TO nexus_migrator")
     if actual:

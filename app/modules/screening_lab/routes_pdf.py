@@ -8,7 +8,7 @@ from fastapi.responses import RedirectResponse
 
 from app.kernel.web import audit, render, require
 
-from .routes_dashboard import Csrf, Service, case_redirect
+from .routes_dashboard import Csrf, Service, case_action, case_redirect
 from .dashboard import KST
 
 
@@ -24,18 +24,15 @@ def upload(request: Request, service: Service, case_id: UUID):
 
 
 @router.post("/lab/pdf/preview/{case_id}", dependencies=[Csrf])
-async def preview_pdf(request: Request, service: Service, case_id: UUID, file: Annotated[UploadFile, File()]):
-    actor = require(request, "ledger.result")
+def preview_pdf(request: Request, service: Service, case_id: UUID, file: Annotated[UploadFile, File()]):
+    # FastAPI의 동기 경로에서 권한 거부 감사·추출·회차 잠금·감사 대기를 모두 처리한다.
     assist = request.app.state.pdf_assist
-    try:
-        data = await file.read(assist.limits["maximum_upload_bytes"] + 1)
-    finally:
-        await file.close()
-    # 추출은 CPU 작업이므로 비동기 요청 루프를 막지 않는다.
-    from starlette.concurrency import run_in_threadpool
-    token = await run_in_threadpool(assist.create, actor, case_id, data)
-    audit(request, "IMPORT", "lab_pdf_preview", subjects=[service.subject_of(case_id)])
-    return RedirectResponse(f"/lab/pdf/preview/{token}", 303)
+    with file.file as stream:
+        actor = require(request, "ledger.result")
+        data = stream.read(assist.limits["maximum_upload_bytes"] + 1)
+    with case_action(request, service, actor, case_id), assist.issuing(actor, case_id, data) as token:
+        audit(request, "IMPORT", "lab_pdf_preview", subjects=[service.subject_of(case_id)])
+        return RedirectResponse(f"/lab/pdf/preview/{token}", 303)
 
 
 @router.get("/lab/pdf/preview/{token}")
@@ -52,12 +49,14 @@ def show_preview(request: Request, service: Service, token: str):
 def commit(request: Request, service: Service, token: str, acknowledged: Annotated[str, Form()] = "",
            no_flagged: Annotated[str, Form()] = ""):
     actor = require(request, "ledger.result")
-    with request.app.state.pdf_assist.confirmed(token, actor, acknowledged == "1", no_flagged == "1") as preview:
+    assist = request.app.state.pdf_assist
+    with (case_action(request, service, actor, preview_token=token),
+          assist.confirmed(token, actor, acknowledged == "1", no_flagged == "1") as preview):
         with service.transaction():
             parsed = preview.parsed
             service.enter_result(preview.case_id, report_ref=parsed.identity["report_ref"],
                                  report_date=parsed.report_date, rows=list(parsed.rows),
                                  qualitative=parsed.qualitative, no_flagged=not parsed.rows,
-                                 entered_by=actor.label)
+                                 version=preview.version, entered_by=actor.label)
             audit(request, "IMPORT", "lab_pdf_commit", subjects=[service.subject_of(preview.case_id)])
     return case_redirect(preview.case_id)
