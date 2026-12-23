@@ -27,6 +27,15 @@
 - 보류는 회차당 한 건이며 원기록·확인 시각과 검토·보고 이력은 그대로다. 미보고·재검토 경고를 유지하고 모든 보류는 별도 목록에서 조회한다. 건수를 서로 합산하지 않는다. 완료된 건은 최종 근거로 쓰지 않는다. 재확정·보고도 보류를 풀지 않는다. 정정 편집·승인·해제는 제공하지 않는다.
 - L18에 따라 장부와 수기 대조 날짜는 원의뢰의 원내 접수일이다. 합성 PDF는 `CLINIC_RECEIVED_DATE`, `원내접수일`, `원내 접수일`만 원내 날짜로 인정한다. 일반 접수일·검사일·수탁기관 접수일로 대신하지 않는다. 다음 날 수탁해도 원본을 고치지 않고, 날짜 출처가 모호하면 PDF를 보류한 뒤 독립 원의뢰와 수기로 대조한다.
 
+### 오류 후 원래 회차로 돌아가기
+
+`3d2b9c54`에서 정정 보류 후 과거 탭의 종결과 그 반대 순서(409), 원내 접수일 오류(422)는 조직검체로 돌아갔다. 혈액 장부를 다시 열면 다른 첫 회차가 선택됐다. 최초 검토 감사 실패(500)에는 인계 안내가 없었다.
+
+- 오류 화면에서 종결을 멈추고 **같은 혈액 회차의 최신 상태 조회**를 누른다. 이전 제출을 반복하지 않는다. DB에 저장됐는지 불명확하면 [수기 인계](lab-handover.md)를 유지하고 원본·회차·버전·이력·감사를 대조한다. 최초 검토가 이미 저장됐으면 다음 단계로 이어가고, 미검토가 확인된 경우에만 다시 검토한다.
+- 업무와 장부 조회 권한, 실제 회차를 확인한 경우에만 서버가 고정 경로의 GET 링크를 만든다. 참조 페이지·복귀 URL·신규 접수 폼의 UUID는 근거로 쓰지 않는다. PDF 확정은 현재 세션의 유효한 미리보기에서 회차를 확인한다. 권한 거부·로그인 만료·대상 불명·조회 실패 시 회차 링크를 제공하지 않는다. 복귀 시 다시 권한을 확인하고 목록과 선택한 상세 조회만 감사한다.
+- 확인 요청의 행 잠금과 버전 검사 앞에 복귀용 조회를 넣지 않는다. 실패한 트랜잭션을 닫은 뒤 UUID만 일반 조회한다. 행 경합은 즉시 409이고 조회마저 실패하면 링크 없이 중지한다.
+- 목록·단계 건수·경고·선택·상세·폼은 같은 조회의 자료를 사용한다. 선택한 회차가 현재 필터 밖으로 이동했다면 422로 폼을 숨긴다. 원회차 링크로 다시 열어 최신 단계를 확인한다. 조회 직후 다른 사용자가 처리할 수 있으므로 화면에 보이던 버전의 저장 가능 여부는 서버에서 다시 판단한다.
+
 ## 처리 경계
 
 - 합성 원의뢰 표 `lab_orders`는 앱이 작성하지 않는다. 회차 UUID와 씨젠 접수번호는 각각 유일하다. 합성 시험의 원의뢰 작성자는 접수 또는 결과 입력과 독립적으로 UUID·차트·성명·접수일·분류 집합·번호를 제공한다. 실제 연계 수단은 미구현이다. 결과지에서 원의뢰를 생성하지 않는다.
@@ -88,6 +97,7 @@ trap 'compose_lab down -v --rmi local' EXIT
 compose_lab build test
 compose_lab run --rm test python -m pyflakes app tests migrations scripts
 compose_lab run --rm test python scripts/gen_docs.py --check
+compose_lab run --rm test python -m pytest -q tests/prototype/test_auth_access_log.py -k 'error_return or moved_selection or one_snapshot or recovery_lookup or first_review_committed'
 compose_lab run --rm test python -m pytest -q -s tests/prototype/test_auth_access_log.py -k 'hold or date_requires_clinic or single_uvicorn or preview_audit_commit_failure or check_rejects_inflight or re_review_commit_race'
 compose_lab run --rm test python -m pytest -q tests/prototype/test_auth_access_log.py -k 'lab or pdf or blood'
 compose_lab run --rm test python -m pytest -q
