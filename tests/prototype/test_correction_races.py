@@ -118,3 +118,91 @@ def test_completed_handoff_replay_and_unrelated_case_during_stop(logged, clock):
             assert first.result(timeout=10).status_code == result.result(timeout=10).status_code == 303
         assert len(intake.state(service)[2]) == len(stop.events(service)) == 1
         assert service.stage_of(UUID(other)) == "CLOSED"
+
+
+def pdf_preview(client, engine, number):
+    from pdf_helpers import TEXT, pdf_bytes
+
+    key = uuid4()
+    chart, ref = f"T-PDF000{number}", f"TEST-PDF-000{number}"
+    kinds = ("일반검진6종", "추가b형간염", "추가c형간염")
+    auth.source_order(engine, key, ref, chart=chart, name="테스트PDF", kinds=kinds)
+    csrf = auth.csrf(client)
+    assert auth.lab_intake(client, csrf, intake_id=str(key), report_ref=ref, chart_no=chart,
+                           patient_name="테스트PDF", exam_kinds=list(kinds)).status_code == 303
+    result = client.post(f"/lab/pdf/preview/{key}", data={"csrf_token": csrf},
+                         files={"file": ("synthetic.pdf", pdf_bytes(TEXT.replace("0001", f"000{number}")))})
+    assert result.status_code == 303
+    url = result.headers["location"]
+    path = url.replace("/preview/", "/commit/")
+    assert path in client.get(url).text
+    return key, path, dict(csrf_token=csrf, acknowledged="1")
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_pdf_confirmation_does_not_queue_behind_unrelated_audit(logged, loopback_listener, rollback):
+    import time
+    from app.kernel.access_log import LOCK_KEY
+
+    client, service = logged
+    auth.make_staff(client.app.state.auth, "thirdshift", ["ADMIN"])
+    lab = client.app.state.lab_service
+    with (loopback_server(client.app, {}, loopback_listener) as url,
+          loopback_client(url, "firstshift", auth.PASSWORD) as a,
+          loopback_client(url, "secondshift", auth.PASSWORD) as b,
+          loopback_client(url) as anonymous):
+        x, commit_x, data_x = pdf_preview(b, service.engine, 1)
+        y, commit_y, data_y = pdf_preview(b, service.engine, 2)
+        denied = a.post(commit_x, data=dict(csrf_token=auth.csrf(a), acknowledged="1"))
+        assert denied.status_code == 404 and str(x) not in denied.text
+        path = f"/corrections/lab/{x}"
+        fields = dict(stop.form(a, path), csrf_token=auth.csrf(a))
+        before = lab.case(x)
+        assert intake.send(a, intake.REGISTER, intake.intake(a, "CLO")).status_code == 303
+        clo = intake.state(service)[0][0][0]["id"]
+        with auth.delayed_review_rollback(service.engine, "correction_correct", rollback), ThreadPoolExecutor(7) as pool:
+            with service.engine.begin() as gate:
+                first = auth.wait_for_review_commit(gate, pool, a, path, fields, "")
+                other = pool.submit(b.post, commit_y, data=data_y)
+                def waiting_for_audit(job, count):
+                    deadline = time.monotonic() + 10
+                    while gate.exec_driver_sql("""
+                        SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND objid=%s AND NOT granted
+                    """, (LOCK_KEY,)).scalar_one() != count:
+                        assert not job.done() and time.monotonic() < deadline
+                        time.sleep(0.01)
+
+                # Y, 로그인 POST, CLO 결과가 차례로 같은 감사 잠금을 기다림을 직접 확인한다.
+                waiting_for_audit(other, 1)
+                login = pool.submit(auth.login, anonymous, "thirdshift")
+                waiting_for_audit(login, 2)
+                result = pool.submit(a.post, f"/ledger/cases/{clo}/receive",
+                                     data=dict(csrf_token=fields["csrf_token"], result_notation="+"))
+                waiting_for_audit(result, 3)
+                target = pool.submit(b.post, commit_x, data=data_x)
+                replay = pool.submit(b.post, commit_y, data=data_y)
+                probe = pool.submit(anonymous.get, "/login")
+                wait([target, replay, probe], timeout=3)
+                early = [job.done() for job in (target, replay, probe)]
+                assert not any(job.done() for job in (first, other, login, result))
+            statuses = [job.result(timeout=10).status_code for job in (first, other, target, replay, probe)]
+            assert login.result().status_code == result.result().status_code == 303
+        assert service.stage_of(UUID(clo)) == "CLOSED"
+        after = lab.case(x)
+        commits = [r.subject_ref for r in auth.logs(service.engine) if r.target_type == "lab_pdf_commit"]
+        print("PDF_RACE", rollback, early, statuses, after.version, after.record.received, commits)
+        assert early == [True, True, True] and statuses == [500 if rollback else 303, 303, 409, 409, 200]
+        assert f'href="/lab?selected_id={x}"' in target.result().text
+        assert "자동 재전송하지" in target.result().text
+        assert after.record == before.record and after.version == before.version + int(not rollback)
+        assert after.correction_pending == (not rollback)
+        assert lab.case(y).version == 2 and lab.case(y).record.received and commits == ["T-PDF0002"]
+        assert b.post(commit_y, data=data_y).status_code == 404
+        page = b.get(commit_x.replace("/commit/", "/preview/"))
+        assert page.status_code == 200 and (commit_x in page.text) == rollback
+        if rollback:
+            assert b.post(commit_x, data=data_x).status_code == 303
+            assert b.post(commit_x, data=data_x).status_code == 404
+        else:
+            assert b.post(commit_x, data=data_x).status_code == 422
+            assert lab.case(x) == after
