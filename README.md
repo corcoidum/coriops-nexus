@@ -70,7 +70,7 @@ Get-Content -Encoding UTF8 .\ontology\coriops.yaml
 docker version
 ```
 
-합성 시연은 `docker-compose.prototype.yml`, DB 저장은 `docker-compose.ledger.yml`을 사용한다. DB 장부의 Alembic 0001~0008과 upgrade/downgrade 시험을 유지한다. [수기 접수와 조직 인계 1B](docs/intake-handoff-1b.md)에서 새 요청과 재전송의 차이를 확인한다. 전체 검증 계획은 [검증 계획](docs/verification-plan.md)을 참고한다. 암호화 백업·복원은 [독립 합성 리허설](docs/backup-rehearsal.md)로 확인한다.
+합성 시연은 `docker-compose.prototype.yml`, DB 저장은 `docker-compose.ledger.yml`을 사용한다. DB 장부의 Alembic 0001~0009와 이력 보호·이관 시험을 유지한다. [수기 접수와 조직 인계 1B](docs/intake-handoff-1b.md)에서 새 요청과 재전송의 차이를 확인한다. 전체 검증 계획은 [검증 계획](docs/verification-plan.md)을 참고한다. 암호화 백업·복원은 [독립 합성 리허설](docs/backup-rehearsal.md)로 확인한다.
 
 ## 테스트 DB 보호
 

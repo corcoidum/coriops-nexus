@@ -5,8 +5,8 @@ import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql as pg
 
 
-revision = "0008_form_events"
-down_revision = "0007_lab_safety"
+revision = "0009_form_events"
+down_revision = "0008_lab_holds"
 branch_labels = None
 depends_on = None
 
@@ -33,4 +33,8 @@ def upgrade():
 
 
 def downgrade():
+    # 발급만 된 폼도 이전 앱에서는 재전송·대상 확인 근거를 잃는다.
+    op.execute("LOCK TABLE form_events IN ACCESS EXCLUSIVE MODE")
+    op.execute("DO $$ BEGIN IF EXISTS (SELECT FROM form_events) THEN "
+               "RAISE EXCEPTION 'FORM_EVENTS_EXIST'; END IF; END $$")
     op.drop_table("form_events")

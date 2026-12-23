@@ -25,6 +25,14 @@ def denied(engine, statement: str) -> None:
     raise RuntimeError("ROLE_UNEXPECTEDLY_ALLOWED: " + statement)
 
 
+def schema_state(db):
+    return db.exec_driver_sql("""
+        SELECT version_num, tablename, tableowner, (SELECT count(*) FROM access_logs),
+               (SELECT count(*) FROM pg_roles WHERE rolname IN ('nexus_app','nexus_backup','nexus_migrator'))
+        FROM alembic_version CROSS JOIN pg_tables WHERE schemaname='public' ORDER BY tablename
+    """).all()
+
+
 def main() -> None:
     if (os.environ.get("CORIOPS_BACKUP_REHEARSAL"), os.environ.get("PGHOST"),
             os.environ.get("PGDATABASE")) != ("1", "source", "coriops_backup_demo"):
@@ -41,17 +49,27 @@ def main() -> None:
     before = AccessLogger(admin).verify()
     if before["count"] != 1:
         raise RuntimeError("UNEXPECTED_SEED_LOG_COUNT")
-    # 0005 직접 준비도 확인하되 원본은 롤백하고 0006도 확인하고 0007에서 실제 이관한다.
-    with admin.connect() as db:
-        prepare_db.prepare(db)
-        if db.scalar(text("SELECT version_num FROM alembic_version")) != "0008_form_events":
-            raise RuntimeError("LEGACY_UPGRADE_FAILED")
-        db.rollback()
-    command.upgrade(Config("alembic.ini"), "0006_export_actor")
-    with admin.connect() as db:
-        prepare_db.prepare(db)
-        db.rollback()
-    command.upgrade(Config("alembic.ini"), "0007_lab_safety")
+    # 전용 tmpfs에서만 각 버전의 직접 이관을 시험하고 0008에서 실제로 커밋한다.
+    for revision in ("0005_lab_cases", "0006_export_actor", "0007_lab_safety"):
+        command.upgrade(Config("alembic.ini"), revision)
+        with admin.connect() as db:
+            prepare_db.prepare(db)
+            if db.scalar(text("SELECT version_num FROM alembic_version")) != "0009_form_events":
+                raise RuntimeError("LEGACY_UPGRADE_FAILED")
+            db.rollback()
+    command.upgrade(Config("alembic.ini"), "0008_lab_holds")
+    for ddl in ("ALTER TABLE lab_holds RENAME TO form_events", "CREATE TABLE form_events (id uuid)"):
+        with admin.connect() as db:
+            db.exec_driver_sql(ddl)
+            before_reject = schema_state(db)
+            try:
+                prepare_db.prepare(db)
+            except ValueError as error:
+                if str(error) != "UNSUPPORTED_LEDGER_SCHEMA" or schema_state(db) != before_reject:
+                    raise
+            else:
+                raise RuntimeError("WRONG_SCHEMA_ACCEPTED")
+            db.rollback()
     prepare_db.main()
     prepare_db.main()
     with admin.begin() as db:
@@ -70,7 +88,11 @@ def main() -> None:
                    ('00000000-0000-0000-0000-000000003103', 'T-3103', '합성혈액3', '2026-11-05',
                     '["일반검진6종"]', 'TEST-LAB-03', now(), now()),
                    ('00000000-0000-0000-0000-000000003104', 'T-3104', '합성혈액4', '2026-11-05',
-                    '["일반검진6종"]', 'TEST-LAB-04', now(), now())
+                    '["일반검진6종"]', 'TEST-LAB-04', now(), now()),
+                   ('00000000-0000-0000-0000-000000003105', 'T-3105', '합성혈액5', '2026-11-05',
+                    '["일반검진6종"]', 'TEST-LAB-05', now(), now()),
+                   ('00000000-0000-0000-0000-000000003106', 'T-3106', '합성혈액6', '2026-11-05',
+                    '["일반검진6종"]', 'TEST-LAB-06', now(), now())
         """)
         # 업무 표는 UUID를 쓴다. 소유 시퀀스도 실제 덤프·복원하도록 시험 표에만 둔다.
         db.exec_driver_sql("CREATE TABLE future_table (id int GENERATED ALWAYS AS IDENTITY)")
@@ -191,7 +213,7 @@ def restore_roles() -> None:
                 or db.exec_driver_sql("SELECT count(*) FROM pg_database WHERE datname NOT IN "
                                       "(current_database(),'postgres','template0','template1')").scalar_one()
                 or tables != set(prepare_db.TABLES.split(", ")) | {"future_table"}
-                or db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() != "0008_form_events"):
+                or db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() != "0009_form_events"):
             raise SystemExit("UNEXPECTED_RESTORE_SCHEMA")
         # 스키마 이관을 실행하지 않고 소유자와 권한만 적용한다.
         prepare_db._configure_owners(db, "coriops_restore_test", tables)

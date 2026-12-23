@@ -21,6 +21,8 @@ RECEIPTS = {
     "T-3102": ("3102", "TEST-LAB-02", ["Hb"], 4, "CHECK_PENDING"),
     "T-3103": ("3103", "TEST-LAB-03", ["AST"], 6, "CRITICAL_PENDING"),
     "T-3104": ("3104", "TEST-LAB-04", ["AST"], 5, "REVIEW_PENDING"),
+    "T-3105": ("3105", "TEST-LAB-05", ["Hb"], 6, "HOLD"),
+    "T-3106": ("3106", "TEST-LAB-06", ["Hb"], 5, "HOLD"),
 }
 
 
@@ -38,7 +40,7 @@ def expected(chart, closed=False):
         audit.append((at(minute), actor, "UPDATE", target, len(items), "OK"))
 
     event("REVIEW", first, review, 2, 3)
-    if chart in ("T-3102", "T-3103", "T-3104"):
+    if chart in ("T-3102", "T-3103", "T-3104", "T-3105", "T-3106"):
         event("REPORT", first, report, 3, 4)
     selected, marked_at, marked_by = first, at(2), review
     if chart in ("T-3103", "T-3104"):
@@ -51,8 +53,16 @@ def expected(chart, closed=False):
         version += 1
         event("REVIEW", selected, resume, 6, version)
     pending = chart == "T-3104" and not closed
-    reported_by, reported_at = (report, at(3)) if chart == "T-3102" else ("", None)
-    if closed:
+    reported_by, reported_at = (report, at(3)) if chart in ("T-3102", "T-3105", "T-3106") else ("", None)
+    hold_reason = {"T-3105": "LATE_REPLY", "T-3106": "CORRECTION"}.get(chart)
+    checked_by, checked_at = "", None
+    if hold_reason:
+        if chart == "T-3105":
+            checked_by, checked_at = report, at(4)
+            audit.append((at(4), report, "UPDATE", "lab_check", None, "OK"))
+        audit.append((at(4), review, "CREATE", "lab_hold", None, "OK"))
+    elif closed:
+        checked_by, checked_at = resume, at(6)
         if chart != "T-3102":
             reported_by, reported_at = resume, at(6)
             version += 1
@@ -69,7 +79,9 @@ def expected(chart, closed=False):
                reviewed_by=None if pending else marked_by, reviewed_at=None if pending else marked_at,
                critical_marked_by=marked_by, critical_marked_at=marked_at,
                critical_reported_by=reported_by, critical_reported_at=reported_at, review_history=history,
-               checked_by=resume if closed else "", checked_at=at(6) if closed else None, version=version, stage=stage)
+               checked_by=checked_by, checked_at=checked_at, version=version, stage=stage,
+               hold_reason=hold_reason, held_at=at(4) if hold_reason else None,
+               held_by=review if hold_reason else None, hold_version=version if hold_reason else None)
     return row, audit
 
 
@@ -97,10 +109,12 @@ def check_lab_sql(db, closed=False):
                    l.result_received, l.report_date, l.registered_by, l.result_entered_by, l.result_entered_at,
                    l.items, l.reviewed_by, l.reviewed_at, l.critical_marked_by, l.critical_marked_at,
                    l.critical_reported_by, l.critical_reported_at, l.review_history, l.checked_by, l.checked_at,
-                   l.version, CASE WHEN l.checked_at IS NOT NULL THEN 'DONE'
+                   h.reason AS hold_reason, h.created_at AS held_at, h.held_by, h.case_version AS hold_version,
+                   l.version, CASE WHEN h.id IS NOT NULL THEN 'HOLD' WHEN l.checked_at IS NOT NULL THEN 'DONE'
                        WHEN l.review_history->-1->>'action'='REVIEW_STARTED' THEN 'REVIEW_PENDING'
                        WHEN l.critical_reported_at IS NULL THEN 'CRITICAL_PENDING' ELSE 'CHECK_PENDING' END AS stage
             FROM lab_cases l JOIN patients p ON l.patient_id=p.id
+            LEFT JOIN lab_holds h ON h.case_id=l.id
             JOIN lab_orders o ON o.id=l.id AND o.report_ref=l.report_ref AND o.chart_no=p.chart_no
                  AND o.patient_name=p.name AND o.received_date=l.received_date AND o.exam_kinds=l.exam_kinds
             WHERE p.chart_no=:chart
@@ -118,7 +132,8 @@ def check_lab_sql(db, closed=False):
 
 def check_lab_app(engine, clock, closed=False):
     store = PostgresLabStore(engine)
-    cases = LabDashboardService(clock=clock, store=store).snapshot()["cases"]
+    lab = LabDashboardService(clock=clock, store=store)
+    cases = lab.snapshot()["cases"]
     logger = AccessLogger(engine, clock)
     for chart in RECEIPTS:
         matches = [case for case in cases if case.record.chart_no == chart]
@@ -133,7 +148,10 @@ def check_lab_app(engine, clock, closed=False):
                   "critical_marked_by", "critical_marked_at", "critical_reported_by", "critical_reported_at",
                   "checked_by", "checked_at", "version", "stage")
         row = {key: getattr(case, key) for key in fields}
-        row.update(chart_no=record.chart_no, patient_name=record.patient_name, received_date=record.received_date,
+        hold = case.hold
+        row.update(hold_reason=hold and hold.reason, held_at=hold and hold.at,
+                   held_by=hold and hold.by, hold_version=hold and hold.version,
+                   chart_no=record.chart_no, patient_name=record.patient_name, received_date=record.received_date,
                    exam_kinds=list(record.exam_kinds), result_received=record.result_received,
                    report_ref=record.report_ref, report_date=record.report_date,
                    items=[asdict(item) for item in record.items], review_history=list(case.review_history))
@@ -142,3 +160,6 @@ def check_lab_app(engine, clock, closed=False):
             raise ValueError("LAB_AUDIT_MISMATCH")
         audit = [(r.at, r.actor_label, r.action, r.target_type, r.detail_count, r.outcome) for r in reversed(logs)]
         check_receipt(chart, row, audit, closed)
+    if lab.alert_counts() != dict(critical=0 if closed else 2, holds=2, unreported_reviews=0,
+                                  other_reviews=0 if closed else 1):
+        raise ValueError("LAB_ALERT_MISMATCH")

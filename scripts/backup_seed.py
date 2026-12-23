@@ -18,6 +18,9 @@ from app.modules.screening_lab.dashboard import LabDashboardService
 from app.modules.screening_lab.store import PostgresLabStore
 
 
+REVIEW_NUMBERS = (1, 2, 3, 4, 5, 6)
+
+
 class FixedClock:
     minute = 0
 
@@ -50,9 +53,9 @@ def lab_client(engine, clock, username):
             raise RuntimeError("LAB_LOGIN_FAILED")
         token = client.get("/account/password").text.split('name="csrf_token" value="')[1].split('"')[0]
 
-        # 네 폼을 먼저 연다. 이후 생성한 회차별 감사와 발급 시 전체 목록 조회를 구별한다.
+        # 원의뢰 회차마다 폼을 먼저 연다. 이후 생성한 회차별 감사와 발급 시 전체 목록 조회를 구별한다.
         requests = [client.get("/lab?new=1").text.split('name="request_id" value="')[1].split('"')[0]
-                    for _ in range(4)] if username == "lab-review" else []
+                    for _ in REVIEW_NUMBERS] if username == "lab-review" else []
 
         def post(path, expected=303, **fields):
             if path == "/lab/cases":
@@ -67,7 +70,7 @@ def seed_reviews(engine, clock):
     # 두 합성 직원이 남긴 검토·보고 시각과 버전이 서로 구별되도록 순서대로 실행한다.
     with lab_client(engine, clock, "lab-review") as review, lab_client(engine, clock, "lab-report") as report:
         paths = {}
-        for n in (1, 2, 3, 4):
+        for n in REVIEW_NUMBERS:
             receipt = f"00000000-0000-0000-0000-00000000310{n}"
             paths[n] = f"/lab/cases/{receipt}"
             review("/lab/cases", chart_no=f"T-310{n}", patient_name=f"합성혈액{n}", intake_id=receipt,
@@ -82,11 +85,18 @@ def seed_reviews(engine, clock):
         review(paths[2] + "/mark-critical", version=2, critical_items=["Hb"])
         review(paths[3] + "/mark-critical", version=2, critical_items=["AST"])
         review(paths[4] + "/mark-critical", version=2, critical_items=["AST"])
+        for n in (5, 6):
+            review(paths[n] + "/mark-critical", version=2, critical_items=["Hb"])
         clock.minute = 3
         report(paths[2] + "/report-critical", version=3, reported_items=["Hb"])
         report(paths[3] + "/report-critical", version=3, reported_items=["AST"])
         report(paths[4] + "/report-critical", version=3, reported_items=["AST"])
+        for n in (5, 6):
+            report(paths[n] + "/report-critical", version=3, reported_items=["Hb"])
         clock.minute = 4
+        report(paths[5] + "/check", version=4)
+        review(paths[5] + "/hold", version=5, reason="LATE_REPLY", confirmed="1")
+        review(paths[6] + "/hold", version=4, reason="CORRECTION", confirmed="1")
         review(paths[3] + "/mark-critical", version=4, critical_items=["AST", "Hb"])
         # 네 번째는 시작 커밋 뒤 확정 진입 시점의 중단만 모의한다. 시작과 감사는 실제 DB에 남는다.
         with patch.object(LabDashboardService, "mark_critical", side_effect=RuntimeError("SYNTHETIC_STOP")) as stop:

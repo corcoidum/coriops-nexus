@@ -40,7 +40,7 @@ from ledger_helpers import request_fields, FixedClock, biopsy_row, period_book, 
 
 ROOT = Path(__file__).resolve().parents[2]
 PASSWORD = "합성-비밀번호-0001"
-ALL_TABLES = ("form_events", "lab_orders", "tasks", "rule_runs", "rules", "access_log_reviews", "access_logs", "auth_sessions", "permission_history", "staff_roles", "staff",
+ALL_TABLES = ("form_events", "lab_holds", "lab_orders", "tasks", "rule_runs", "rules", "access_log_reviews", "access_logs", "auth_sessions", "permission_history", "staff_roles", "staff",
               "followups", "doctor_reviews", "exam_results", "specimens", "exams", "patients", "ledger_exports",
               "ledger_import_batches", "ledger_handoffs")
 
@@ -56,6 +56,10 @@ def engine():
     engine = create_engine(database_url())
     command.upgrade(alembic_config(), "head")
     yield engine
+    # 다음 모듈의 빈 DB 이관 시험에 합성 보류가 넘어가지 않도록 전용 시험 DB에서만 정리한다.
+    with engine.begin() as connection:
+        connection.execute(text("SET LOCAL session_replication_role = replica"))
+        connection.execute(text("TRUNCATE form_events, lab_holds"))
     engine.dispose()
 
 
@@ -965,7 +969,7 @@ def test_lab_reuses_patient_and_rejects_name_or_receipt_conflicts(parts):
 @pytest.mark.parametrize("operation,target", [("register", "lab_entry"), ("result", "lab_result"),
     ("mark", "lab_critical_mark"), ("report", "lab_critical_report"), ("check", "lab_check")])
 def test_lab_audit_failure_rolls_back_changes(parts, monkeypatch, operation, target):
-    app, auth, logger, _ = parts
+    app, auth, logger, service = parts
     make_staff(auth, "atomiclab", ["DOCTOR"])
     lab = app.state.lab_service
     with client_for(app) as client:
@@ -980,22 +984,33 @@ def test_lab_audit_failure_rolls_back_changes(parts, monkeypatch, operation, tar
                 lab.mark_critical(case.id, ["AST"], "atomiclab", version=2)
             if operation == "check":
                 lab.mark_critical(case.id, [], "atomiclab", version=2, none=True)
+        # 폼 발급 GET의 목록 조회 감사는 실패시킬 접수 트랜잭션보다 먼저 확정된다.
+        if operation == "register":
+            fields = request_fields(client, "/lab/cases")
         before = lab.snapshot()
+        history = logs(service.engine)
+        failures = []
         original = logger.record
         def fail(**kwargs):
             original(**kwargs)
             if kwargs["target_type"] == target:
+                failures.append(target)
                 raise RuntimeError("SYNTHETIC_AUDIT_FAILURE")
         monkeypatch.setattr(logger, "record", fail)
-        with pytest.raises(RuntimeError):
-            if operation == "register":
-                lab_intake(client, token)
-            elif operation == "result":
-                lab_result(client, token, case.id)
+        if operation == "register":
+            with pytest.raises(RuntimeError, match="SYNTHETIC_AUDIT_FAILURE"):
+                lab_intake(client, token, **fields)
+        else:
+            if operation == "result":
+                response = lab_result(client, token, case.id)
             else:
                 suffix = {"mark": "mark-critical", "report": "report-critical", "check": "check"}[operation]
-                client.post(f"/lab/cases/{case.id}/{suffix}", data={"csrf_token": token, "critical_items": ["AST"],
-                            "reported_items": ["AST"], "version": 2 if operation == "mark" else 3})
+                response = client.post(f"/lab/cases/{case.id}/{suffix}", data={"csrf_token": token,
+                                       "critical_items": ["AST"], "reported_items": ["AST"],
+                                       "version": 2 if operation == "mark" else 3})
+            assert response.status_code == 500 and "SYNTHETIC_AUDIT_FAILURE" not in response.text
+            assert f'href="/lab?selected_id={case.id}"' in response.text and "자동 재전송" in response.text
+        assert failures == [target] and logs(service.engine) == history
         assert lab.snapshot()["cases"] == before["cases"]
 
 
@@ -1123,7 +1138,8 @@ def test_pdf_mixed_flag_cannot_commit_or_create_success_log(parts, flag, column)
         assert page.status_code == 200 and "저장할 수 없습니다" in page.text
         assert "수기 입력으로 돌아가기" in page.text and "/lab/pdf/commit/" not in page.text
         path = "/lab/pdf/commit/" + location.rsplit("/", 1)[1]
-        assert client.post(path, data={"csrf_token": token, "acknowledged": "1"}).status_code == 422
+        blocked = client.post(path, data={"csrf_token": token, "acknowledged": "1"})
+        assert blocked.status_code == 422 and f'href="/lab?selected_id={case.id}"' in blocked.text
         assert app.state.lab_service.case(case.id) == case
         assert not any(row.target_type == "lab_pdf_commit" and row.outcome == "OK" for row in logs(service.engine))
 
@@ -1154,8 +1170,10 @@ def test_pdf_confirmation_audit_failure_rolls_back_and_preserves_preview(parts, 
             if kwargs["target_type"] == "lab_pdf_commit":
                 raise RuntimeError("SYNTHETIC_AUDIT_FAILURE")
         monkeypatch.setattr(logger, "record", fail)
-        with pytest.raises(RuntimeError):
-            client.post(path, data={"csrf_token": token, "acknowledged": "1"})
+        history = logs(service.engine)
+        failed = client.post(path, data={"csrf_token": token, "acknowledged": "1"})
+        assert failed.status_code == 500 and "SYNTHETIC_AUDIT_FAILURE" not in failed.text
+        assert f'href="/lab?selected_id={case.id}"' in failed.text and logs(service.engine) == history
         assert app.state.lab_service.case(case.id) == case
         assert client.get(response.headers["location"]).status_code == 200
         monkeypatch.setattr(logger, "record", original)
@@ -1742,8 +1760,10 @@ def test_lab_late_order_repeat_manual_dates_and_reference(parts, monkeypatch):
 
         with monkeypatch.context() as patch:
             patch.setattr(logger, "record", fail)
-            with pytest.raises(RuntimeError, match="SYNTHETIC_BIND_FAILURE"):
-                client.post(base, data=binding)
+            history = logs(service.engine)
+            failed = client.post(base, data=binding)
+            assert failed.status_code == 500 and "SYNTHETIC_BIND_FAILURE" not in failed.text
+            assert f'href="/lab?selected_id={first}"' in failed.text and logs(service.engine) == history
         assert not app.state.lab_service.case(first).record.report_ref
         for case_id, ref in ((first, "TEST-LAB-0101"), (second, "TEST-LAB-0202")):
             path = f"/lab/cases/{case_id}/bind-order"
@@ -1831,18 +1851,116 @@ def test_lab_two_connections_review_race(parts, clock, tmp_path):
         other.dispose()
 
 
+@pytest.mark.parametrize("closed", [False, True])
+def test_lab_explicit_hold_before_and_after_check_survives_handover(parts, clock, tmp_path, closed):
+    app, auth, logger, service = parts
+    for user, role in (("holder", "DOCTOR"), ("nextuser", "ADMIN"), ("reader", "NURSE")):
+        make_staff(auth, user, [role])
+    with client_for(app) as a, client_for(app) as b, client_for(app) as nurse:
+        login(a, "holder")
+        login(b, "nextuser")
+        login(nurse, "reader")
+        path, _, close, _ = ready_for_re_review(a, b, app, service.engine, reported=True)
+        if closed:
+            assert b.post(path + "check", data=close, follow_redirects=False).status_code == 303
+            # 확인이 먼저 확정되면 과거 화면의 보류도 거부한다. 완료 상태를 다시 보고 회신을 등록한다.
+            stale = {"version": close["version"], "csrf_token": csrf(a), "confirmed": "1", "reason": "CORRECTION"}
+            assert a.post(path + "hold", data=stale).status_code == 409
+            assert not any(r.target_type == "lab_hold" for r in logs(service.engine))
+        [old] = PostgresLabStore(service.engine).cases()
+        form = {"version": old.version, "csrf_token": csrf(a), "confirmed": "1",
+                "reason": "LATE_REPLY" if closed else "CORRECTION"}
+        # 잘못된 입력이나 선택 해제 시도만으로는 보류를 만들지 않는다.
+        assert a.post(path + "mark-critical", data={**form, "no_critical": "1"}).status_code in (400, 409)
+        assert PostgresLabStore(service.engine).cases() == [old]
+        assert a.post(path + "hold", data={**form, "confirmed": ""}).status_code == 422
+        assert a.post(path + "hold", data={**form, "reason": "OTHER"}).status_code == 422
+        assert a.post(path + "hold", data={**form, "csrf_token": ""}).status_code == 403
+        assert nurse.post(path + "hold", data={**form, "csrf_token": csrf(nurse)}).status_code == 403
+        assert a.post(path + "hold", data={**form, "version": 2}).status_code == 409
+        assert a.post(path + "hold", data=form, follow_redirects=False).status_code == 303
+        assert a.post(path + "hold", data=form).status_code == 409
+        assert b.post(path + "check", data=close).status_code == 409
+        assert b.post(path + "check", data={**close, "version": old.version + 1}).status_code == 409
+        assert "회차 보류" in nurse.get("/").text and path + "hold" not in nurse.get("/lab").text
+        make_staff(auth, "holdprivacy", ["PRIVACY_OFFICER"])
+        with client_for(app) as privacy:
+            login(privacy, "holdprivacy")
+            assert "회차 보류" not in privacy.get("/").text
+            assert privacy.get("/lab?stage=HELD").status_code == 403
+    other = create_engine(database_url())
+    try:
+        restarted = create_app(ManualDashboardService(clock=clock, store=PostgresStore(other), export_dir=tmp_path),
+                               auth=AuthService(other, clock), access_log=AccessLogger(other, clock))
+        [held] = PostgresLabStore(other).cases()
+        assert held.stage == "HOLD" and held.version == old.version + 1
+        assert held.hold.reason == form["reason"] and held.hold.by == "holder"
+        assert held.review_history == old.review_history and held.reported and held.record == old.record
+        assert (held.checked_at, held.checked_by) == (old.checked_at, old.checked_by)
+        with client_for(restarted) as handover:
+            login(handover, "nextuser")
+            page = handover.get("/lab?stage=HELD").text
+            assert "회차 보류" in page and "최종 근거" in page and path + "check" not in page
+            assert "회차 보류" in handover.get("/lab/paper").text
+            assert "확인된 기록입니다" not in page
+            assert handover.post(path + "hold", data={**form, "csrf_token": csrf(handover),
+                                 "version": held.version}).status_code == 409
+        assert sum(r.target_type == "lab_hold" for r in logs(other)) == 1
+        assert sum(r.target_type == "lab_check" for r in logs(other)) == int(closed)
+        assert logger.verify()["ok"]
+    finally:
+        other.dispose()
+
+
+@pytest.mark.parametrize("label", ["검사일", "접수일", "RECEIVED_DATE", "검체접수일", "수탁기관 접수일", "원내 접수일"])
+def test_lab_pdf_date_requires_clinic_source_and_next_day_manual(parts, label):
+    from pdf_helpers import TEXT, pdf_bytes
+    app, auth, _, service = parts
+    make_staff(auth, "dateuser", ["ADMIN"])
+    day = date(2026, 11, 4)
+    receipt = uuid4()
+    source_order(service.engine, receipt, day=day)
+    content = (TEXT.split("HBsAg")[0].replace("T-PDF0001", "T-L0101").replace("테스트PDF", "테스트혈액")
+               .replace("TEST-PDF-0001", "TEST-LAB-0101").replace("CLINIC_RECEIVED_DATE", "RECEIVED_DATE")
+               .replace("RECEIVED_DATE: 2026-11-05", label + "：2026-11-04") + "검체접수일: 2026-11-05\n")
+    with client_for(app) as client:
+        login(client, "dateuser")
+        token = csrf(client)
+        assert lab_intake(client, token, intake_id=str(receipt), report_ref="TEST-LAB-0101",
+                          received_date=str(day)).status_code == 303
+        preview = client.post(f"/lab/pdf/preview/{receipt}", data={"csrf_token": token},
+                              files={"file": ("synthetic.pdf", pdf_bytes(content))}, follow_redirects=False)
+        location = preview.headers["location"]
+        page = client.get(location).text
+        saved = client.post(location.replace("/preview/", "/commit/"), data={"csrf_token": token,
+                            "acknowledged": "1"}, follow_redirects=False)
+        if label == "원내 접수일":
+            assert saved.status_code == 303
+        else:
+            assert saved.status_code == 422 and "/lab/pdf/commit/" not in page
+            assert "원내 접수일" in page and "수기" in page
+            assert not any(r.target_type == "lab_pdf_commit" for r in logs(service.engine))
+            assert lab_result(client, token, receipt).status_code == 422
+            assert lab_result(client, token, receipt, received_date=str(day)).status_code == 303
+        case = app.state.lab_service.case(receipt)
+        assert case.record.received_date == day and case.record.report_date == date(2026, 11, 5)
+
+
 def test_lab_0006_preserves_unverified_checked_and_critical_rows(parts, clock):
     app, auth, logger, service = parts
     make_staff(auth, "oldlab", ["ADMIN"])
     with client_for(app) as client:
         login(client, "oldlab")
         token = csrf(client)
-        assert ordered_intake(client, token).status_code == 303
-        [first] = app.state.lab_service.snapshot()["cases"]
-        assert lab_result(client, token, first.id).status_code == 303
+        # 과거 자료에는 폼 이력이 없다. 현재 폼을 발급해 놓고 근거를 지우지 않는다.
         second = uuid4()
-        source_order(service.engine, second, "T-LEGACY-2")
-        assert lab_intake(client, token, repeat=True, intake_id=str(second), report_ref="T-LEGACY-2").status_code == 303
+        for case_id, ref in ((uuid4(), "TEST-LAB-0101"), (second, "T-LEGACY-2")):
+            source_order(service.engine, case_id, ref)
+            app.state.lab_service.register(chart_no="T-L0101", patient_name="테스트혈액",
+                                           received_date=date(2026, 11, 5), exam_kinds=["일반검진6종"],
+                                           registered_by="oldlab", intake_id=case_id, report_ref=ref)
+        first = next(c for c in app.state.lab_service.snapshot()["cases"] if c.record.report_ref == "TEST-LAB-0101")
+        assert lab_result(client, token, first.id).status_code == 303
         assert lab_result(client, token, second, report_ref="T-LEGACY-2").status_code == 303
     config = alembic_config()
     before = logger.verify()
@@ -2037,6 +2155,8 @@ def test_lab_re_review_commit_race(parts, clock, tmp_path, reported, failure):
                 if failure == "lab_review_start":
                     failed = a.post(path + "mark-critical", data=mark, follow_redirects=False)
                     assert failed.status_code == 500 and "재검토 시작" in failed.text
+                    for phrase in ("미저장으로 단정", "수기 중지대장", "독립 원본", "자동 재전송", "기존 미결"):
+                        assert phrase in failed.text
                     assert app2.state.lab_service.case(case.id) == old
                     assert not any(r.target_type == "lab_review_start" for r in logs(other))
                     assert sum(r.target_type == "lab_critical_mark" for r in logs(other)) == 1
@@ -2236,15 +2356,17 @@ def test_lab_unreported_alert_survives_interrupted_review_and_shift(parts, clock
 
 
 @contextmanager
-def delayed_review_rollback(other):
+def delayed_review_rollback(other, target="lab_review_start", rollback=True):
+    assert target in {"lab_review_start", "lab_hold", "lab_critical_mark"}
+    fault = "RAISE EXCEPTION 'SYNTHETIC_START_FAILURE';" if rollback else ""
     with other.begin() as db:
-        db.exec_driver_sql("""
+        db.exec_driver_sql(f"""
             CREATE FUNCTION synthetic_start_rollback() RETURNS trigger LANGUAGE plpgsql AS $$
-            BEGIN PERFORM pg_advisory_xact_lock(6149824); RAISE EXCEPTION 'SYNTHETIC_START_FAILURE'; END; $$
+            BEGIN PERFORM pg_advisory_xact_lock(6149824); {fault} RETURN NEW; END; $$
         """)
-        db.exec_driver_sql("""
+        db.exec_driver_sql(f"""
             CREATE CONSTRAINT TRIGGER synthetic_start_rollback AFTER INSERT ON access_logs
-            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.target_type='lab_review_start')
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.target_type='{target}')
             EXECUTE FUNCTION synthetic_start_rollback()
         """)
     try:
@@ -2255,9 +2377,9 @@ def delayed_review_rollback(other):
             db.exec_driver_sql("DROP FUNCTION synthetic_start_rollback()")
 
 
-def wait_for_review_commit(gate, pool, a, path, mark):
+def wait_for_review_commit(gate, pool, a, path, mark, operation="mark-critical"):
     gate.exec_driver_sql("SELECT pg_advisory_xact_lock(6149824)")
-    first = pool.submit(a.post, path + "mark-critical", data=mark, follow_redirects=False)
+    first = pool.submit(a.post, path + operation, data=mark, follow_redirects=False)
     deadline = time.monotonic() + 10
     while not gate.exec_driver_sql("""
         SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory'
@@ -2563,4 +2685,335 @@ def test_lab_committed_review_start_with_lost_response_remains_pending(parts, mo
         assert client.post(path + "check", data={**data, "version": 4}).status_code == 400
         assert [r.target_type for r in logs(service.engine) if r.target_type in (
             "lab_critical_mark", "lab_review_start", "lab_check")] == ["lab_critical_mark", "lab_review_start"]
+        assert logger.verify()["ok"]
+
+
+@pytest.mark.parametrize("rollback", [True, False])
+def test_lab_hold_commit_race_and_retry(parts, clock, tmp_path, rollback):
+    app, auth, logger, service = parts
+    make_staff(auth, "holdfirst", ["DOCTOR"])
+    make_staff(auth, "holdnext", ["ADMIN"])
+    other = create_engine(database_url())
+    second = create_app(ManualDashboardService(clock=clock, store=PostgresStore(other), export_dir=tmp_path),
+                        auth=AuthService(other, clock), access_log=AccessLogger(other, clock))
+    try:
+        with client_for(app) as a, client_for(second) as b:
+            login(a, "holdfirst")
+            login(b, "holdnext")
+            path, mark, close, before = ready_for_re_review(a, b, app, other, reported=False)
+            form = {"version": 3, "confirmed": "1", "reason": "REVIEW_UNKNOWN", "csrf_token": mark["csrf_token"]}
+            assert a.post(path + "hold", data={**form, "reason": "LATE_REPLY"}).status_code == 422
+            with delayed_review_rollback(other, "lab_hold", rollback), ThreadPoolExecutor(max_workers=2) as pool:
+                with other.begin() as gate:
+                    first = wait_for_review_commit(gate, pool, a, path, form, "hold")
+                    result = pool.submit(b.post, path + "check", data=close, follow_redirects=False)
+                    assert result.result(timeout=3).status_code == 409 and not first.done()
+                    assert PostgresLabStore(other).cases() == before
+                response = first.result(timeout=10)
+            if rollback:
+                assert response.status_code == 500 and "보류 저장 여부" in response.text
+                assert not any(r.target_type == "lab_hold" for r in logs(other))
+                assert PostgresLabStore(other).cases() == before
+                assert a.post(path + "hold", data=form, follow_redirects=False).status_code == 303
+            else:
+                assert response.status_code == 303
+            assert b.post(path + "check", data={**close, "version": 4}).status_code == 409
+            assert not any(r.target_type == "lab_check" for r in logs(other))
+            assert sum(r.target_type == "lab_hold" for r in logs(other)) == 1 and logger.verify()["ok"]
+            assert "재검토 시작 저장 여부 불명" in b.get("/lab?stage=HELD").text
+            with pytest.raises(DBAPIError, match="FORM_EVENTS_EXIST"):
+                command.downgrade(alembic_config(), "0007_lab_safety")
+            assert PostgresLabStore(other).cases()[0].hold is not None
+    finally:
+        other.dispose()
+
+
+def test_lab_hold_keeps_unreported_review_and_cannot_be_cleared_by_reporting(parts):
+    app, auth, logger, service = parts
+    make_staff(auth, "reviewer", ["ADMIN"])
+    make_staff(auth, "reporter", ["DOCTOR"])
+    with client_for(app) as a, client_for(app) as b:
+        login(a, "reviewer")
+        login(b, "reporter")
+        ta, tb = csrf(a), csrf(b)
+        assert ordered_intake(a, ta).status_code == 303
+        [case] = PostgresLabStore(service.engine).cases()
+        assert lab_result(a, ta, case.id, item_name=["AST", "Hb"], item_flag=["H", "L"],
+                          item_value=["52", "8"]).status_code == 303
+        path = f"/lab/cases/{case.id}/"
+        mark = {"csrf_token": ta, "version": 2, "critical_items": ["AST"]}
+        assert a.post(path + "mark-critical", data=mark, follow_redirects=False).status_code == 303
+        more = {**mark, "version": 3, "critical_items": ["AST", "Hb"]}
+        with delayed_review_rollback(service.engine, "lab_critical_mark"):
+            failure = a.post(path + "mark-critical", data=more)
+            assert failure.status_code == 500 and "기존 미결에서 재개" in failure.text
+        [pending] = PostgresLabStore(service.engine).cases()
+        form = {"csrf_token": ta, "version": 4, "confirmed": "1", "reason": "CORRECTION"}
+        assert a.post(path + "hold", data=form, follow_redirects=False).status_code == 303
+        [held] = PostgresLabStore(service.engine).cases()
+        assert held.review_in_progress and held.review_history == pending.review_history
+        assert held.hold and held.stage == "CRITICAL_PENDING" and held.version == 5
+        for page in ("/", "/lab?stage=HELD", "/critical"):
+            html = b.get(page).text
+            assert "회차 보류 1건" in html and "미보고 중 재검토 미결 1건" in html
+        report = {"csrf_token": tb, "version": 5, "reported_items": ["AST"]}
+        assert b.post(path + "report-critical", data=report).status_code == 400
+        assert a.post(path + "mark-critical", data={**more, "version": 5}, follow_redirects=False).status_code == 303
+        assert b.post(path + "report-critical", data={**report, "version": 6}).status_code == 422
+        assert b.post(path + "report-critical", data={**report, "version": 6, "reported_items": ["AST", "Hb"]},
+                      follow_redirects=False).status_code == 303
+        [saved] = PostgresLabStore(service.engine).cases()
+        assert saved.reported and saved.hold == held.hold and saved.stage == "HOLD"
+        assert b.post(path + "check", data={"csrf_token": tb, "version": 7}).status_code == 409
+        assert logger.verify()["ok"]
+
+
+def assert_lab_return(client, response, engine, receipt, expected_status):
+    url = f"/lab?selected_id={receipt}"
+    assert response.status_code == expected_status
+    assert f'href="{url}"' in response.text and 'href="/dashboard"' not in response.text
+    assert all(word in response.text for word in ("종결", "중지", "담당자", "대조", "자동 재전송"))
+    assert "<form" not in response.text and "example.invalid" not in response.text
+    before = PostgresLabStore(engine).cases()
+    original = next(c for c in before if c.id == receipt)
+    history = logs(engine)
+    current = client.get(url, follow_redirects=False)
+    assert current.status_code == 200
+    html = current.text
+    assert html.count("selected-row") == 1
+    assert f"회차 {receipt}" in html.split("selected-row", 1)[1].split("</tr>", 1)[0]
+    assert f"{receipt} · v{original.version}" in html
+    assert PostgresLabStore(engine).cases() == before
+    after = logs(engine)
+    assert after[:len(history)] == history
+    added = after[len(history):]
+    assert added and all(r.action in ("LIST", "VIEW") for r in added)
+    assert [r.subject_ref for r in added if r.action == "VIEW"] == [original.record.chart_no]
+    return html
+
+
+@pytest.mark.parametrize("operation", ["hold_first", "check_first", "date", "first_review"])
+def test_lab_error_return_to_original_receipt(parts, operation):
+    app, auth, logger, service = parts
+    make_staff(auth, "returna", ["ADMIN"])
+    make_staff(auth, "returnb", ["DOCTOR"])
+    engine = service.engine
+    with TestClient(app, base_url="https://testserver", client=OFFICE_PC, raise_server_exceptions=False) as a, \
+            client_for(app) as b:
+        login(a, "returna")
+        login(b, "returnb")
+        ta, tb = csrf(a), csrf(b)
+        # 같은 날 다른 회차가 장부 맨 앞에 있다.
+        first, receipt = UUID(int=100), UUID(int=200)
+        assert lab_intake(a, ta, intake_id=str(first)).status_code == 303
+        source_order(engine, receipt)
+        assert lab_intake(a, ta, repeat=True, intake_id=str(receipt), report_ref="TEST-LAB-0101").status_code == 303
+        path = f"/lab/cases/{receipt}/"
+        a.headers["referer"] = f"https://example.invalid/lab?selected_id={first}"
+        if operation == "date":
+            response = lab_result(a, ta, receipt, received_date="2026-11-04", next="https://example.invalid")
+            assert path + "result" in assert_lab_return(a, response, engine, receipt, 422)
+        assert lab_result(a, ta, receipt).status_code == 303
+        mark = {"csrf_token": ta, "no_critical": "1", "version": 2}
+        if operation == "first_review":
+            with delayed_review_rollback(engine, "lab_critical_mark"):
+                response = a.post(path + "mark-critical", data=mark)
+            assert "수기 중지대장" in response.text and "미저장으로 단정" in response.text
+            assert "최초 검토" in response.text and "재검토 시작 기록" not in response.text
+            assert path + "mark-critical" in assert_lab_return(a, response, engine, receipt, 500)
+            assert not any(r.target_type == "lab_critical_mark" for r in logs(engine))
+        assert a.post(path + "mark-critical", data=mark, follow_redirects=False).status_code == 303
+        hold = {"csrf_token": ta, "version": 3, "reason": "CORRECTION", "confirmed": "1"}
+        check = {"csrf_token": tb, "version": 3}
+        if operation == "hold_first":
+            assert a.post(path + "hold", data=hold, follow_redirects=False).status_code == 303
+            response = b.post(path + "check", data=check)
+            page = assert_lab_return(b, response, engine, receipt, 409)
+            assert "최종 근거" in page and path + "check" not in page
+        else:
+            assert b.post(path + "check", data=check, follow_redirects=False).status_code == 303
+            if operation == "check_first":
+                response = a.post(path + "hold?next=https://example.invalid", data=hold)
+                assert "확인된 기록" in assert_lab_return(a, response, engine, receipt, 409)
+        assert logger.verify()["ok"]
+
+
+def test_lab_error_return_requires_known_case_and_authorization(parts):
+    app, auth, _, service = parts
+    make_staff(auth, "labvisitor", ["NURSE"])
+    make_staff(auth, "labposter", ["DOCTOR"])
+    make_staff(auth, "nologbook", ["PRIVACY_OFFICER"])
+    with client_for(app) as actor, client_for(app) as nurse, client_for(app) as anon, client_for(app) as privacy:
+        login(actor, "labposter")
+        login(nurse, "labvisitor")
+        login(privacy, "nologbook")
+        token = csrf(actor)
+        assert ordered_intake(actor, token).status_code == 303
+        [case] = PostgresLabStore(service.engine).cases()
+        unknown = uuid4()
+        path = f"/lab/cases/{case.id}/check"
+        for response, expected in (
+            (anon.post(path, data={"csrf_token": token}), 401),
+            (nurse.post(path, data={"csrf_token": csrf(nurse)}), 403),
+            (actor.post(path, data={"csrf_token": "bad"}), 403),
+            (actor.post(f"/lab/cases/{unknown}/check", data={"csrf_token": token}), 404),
+            (privacy.get(f"/lab?stage=CRITICAL_PENDING&selected_id={case.id}", follow_redirects=False), 403),
+            (actor.get(f"/lab?stage=CRITICAL_PENDING&selected_id={unknown}", follow_redirects=False), 404),
+        ):
+            assert response.status_code == expected
+            assert all(value not in response.text + response.headers.get("location", "")
+                       for value in (str(case.id), str(unknown), "/lab?selected_id="))
+        general = actor.get("/lab?stage=INVALID")
+        assert general.status_code == 422 and 'href="/dashboard"' in general.text
+
+
+def test_lab_moved_selection_has_no_form_until_same_case_reopened(parts):
+    app, auth, _, service = parts
+    make_staff(auth, "filtera", ["ADMIN"])
+    make_staff(auth, "filterb", ["DOCTOR"])
+    with client_for(app) as a, client_for(app) as b:
+        login(a, "filtera")
+        login(b, "filterb")
+        ta, tb = csrf(a), csrf(b)
+        for n in (1, 2):
+            receipt, ref = UUID(int=n), f"TEST-FILTER-{n}"
+            source_order(service.engine, receipt, ref)
+            assert lab_intake(a, ta, repeat=n > 1, intake_id=str(receipt), report_ref=ref).status_code == 303
+            assert lab_result(a, ta, receipt, report_ref=ref).status_code == 303
+        url = f"/lab?stage=REVIEW_PENDING&selected_id={receipt}"
+        path = f"/lab/cases/{receipt}/"
+        assert path + "mark-critical" in a.get(url).text
+        assert b.post(path + "mark-critical", data={"version": 2, "critical_items": ["AST"],
+                      "csrf_token": tb}, follow_redirects=False).status_code == 303
+        for old in (url, f"/lab?stage=HELD&selected_id={receipt}", f"/lab?stage=DONE&selected_id={receipt}"):
+            response = a.get(old, follow_redirects=False)
+            assert "목록" in response.text
+            assert path + "report-critical" in assert_lab_return(a, response, service.engine, receipt, 422)
+        assert b.post(path + "report-critical", data={"version": 3, "reported_items": ["AST"],
+                      "csrf_token": tb}, follow_redirects=False).status_code == 303
+        response = a.get(f"/critical?selected_id={receipt}")
+        assert path + "check" in assert_lab_return(a, response, service.engine, receipt, 422)
+
+
+@pytest.mark.parametrize("stage", ["CHECK_PENDING", "CRITICAL_PENDING", "DONE"])
+def test_lab_one_snapshot_during_hold_commit(parts, stage, clock, tmp_path, monkeypatch):
+    app, auth, logger, service = parts
+    make_staff(auth, "snapshotview", ["ADMIN"])
+    make_staff(auth, "snapshotedit", ["DOCTOR"])
+    other = create_engine(database_url())
+    app2 = create_app(ManualDashboardService(clock=clock, store=PostgresStore(other), export_dir=tmp_path),
+                      auth=AuthService(other, clock), access_log=AccessLogger(other, clock))
+    try:
+        with client_for(app) as a, client_for(app2) as b:
+            login(a, "snapshotview")
+            login(b, "snapshotedit")
+            ta, tb = csrf(a), csrf(b)
+            assert ordered_intake(a, ta).status_code == 303
+            [case] = PostgresLabStore(other).cases()
+            path = f"/lab/cases/{case.id}/"
+            assert lab_result(a, ta, case.id).status_code == 303
+            choice = {"critical_items": ["AST"]} if stage == "CRITICAL_PENDING" else {"no_critical": "1"}
+            assert a.post(path + "mark-critical", data={"version": 2, "csrf_token": ta, **choice},
+                          follow_redirects=False).status_code == 303
+            if stage == "DONE":
+                assert a.post(path + "check", data={"version": 3, "csrf_token": ta},
+                              follow_redirects=False).status_code == 303
+            [before] = PostgresLabStore(other).cases()
+            assert before.stage == stage
+            store = app.state.lab_service._store
+            read = store.cases
+            seen, resume = Event(), Event()
+
+            def pause():
+                rows = read()
+                seen.set()
+                assert resume.wait(10)
+                return rows
+
+            url = f"/critical?selected_id={case.id}" if stage == "CRITICAL_PENDING" else (
+                f"/lab?stage={stage}&selected_id={case.id}")
+            with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+                patch.setattr(store, "cases", pause)
+                pending = pool.submit(a.get, url)
+                try:
+                    assert seen.wait(5)
+                    assert b.post(path + "hold", data={"version": before.version, "csrf_token": tb,
+                                  "confirmed": "1", "reason": "CORRECTION"}, follow_redirects=False).status_code == 303
+                finally:
+                    resume.set()
+                page = pending.result(timeout=5).text
+            assert page.count("selected-row") == 1 and f"{case.id} · v{before.version}" in page
+            assert "회차 보류 · 정정 요청" not in page and "혈액 회차 보류 1건" not in page
+            if stage == "CHECK_PENDING":
+                assert path + "check" in page
+                assert a.post(path + "check", data={"version": before.version, "csrf_token": ta}).status_code == 409
+            if stage == "CRITICAL_PENDING":
+                assert 'aria-label="보고 대기 1건"' in page and path + "report-critical" in page
+            if stage == "DONE":
+                assert "확인된 기록" in page
+            latest = a.get(f"/lab?stage=HELD&selected_id={case.id}").text
+            assert latest.count("selected-row") == 1 and f"{case.id} · v{before.version + 1}" in latest
+            assert "회차 보류 · 정정 요청" in latest and "혈액 회차 보류 1건" in latest
+            assert path + "check" not in latest and logger.verify()["ok"]
+    finally:
+        other.dispose()
+
+
+def test_lab_recovery_lookup_failure_and_foreign_preview_hide_target(parts, monkeypatch):
+    app, auth, _, service = parts
+    make_staff(auth, "returnowner", ["ADMIN"])
+    make_staff(auth, "returnpeer", ["DOCTOR"])
+    with client_for(app) as owner, client_for(app) as peer:
+        login(owner, "returnowner")
+        login(peer, "returnpeer")
+        ta, tb = csrf(owner), csrf(peer)
+        assert ordered_intake(owner, ta).status_code == 303
+        [case] = PostgresLabStore(service.engine).cases()
+        from pdf_helpers import pdf_bytes
+        preview = owner.post(f"/lab/pdf/preview/{case.id}", data={"csrf_token": ta},
+                             files={"file": ("synthetic.pdf", pdf_bytes())}, follow_redirects=False)
+        foreign = peer.post(preview.headers["location"].replace("/preview/", "/commit/"),
+                            data={"csrf_token": tb, "acknowledged": "1"})
+        assert foreign.status_code == 404 and str(case.id) not in foreign.text and "/lab?selected_id=" not in foreign.text
+
+        def unavailable(_):
+            raise RuntimeError("SYNTHETIC_LOOKUP_FAILURE")
+
+        monkeypatch.setattr(app.state.lab_service, "known_id", unavailable)
+        failed = lab_result(owner, ta, case.id, received_date="2026-11-04")
+        assert failed.status_code == 422 and "종결을 중지" in failed.text
+        assert all(value not in failed.text for value in ("SYNTHETIC_LOOKUP_FAILURE", str(case.id), "/lab?selected_id="))
+        assert PostgresLabStore(service.engine).cases() == [case]
+
+
+def test_lab_first_review_committed_before_response_loss_returns_to_saved_state(parts, monkeypatch):
+    from app.kernel.database import after_commit
+
+    app, auth, logger, service = parts
+    engine = service.engine
+    make_staff(auth, "reviewlost", ["DOCTOR"])
+    with client_for(app) as client:
+        login(client, "reviewlost")
+        token = csrf(client)
+        assert ordered_intake(client, token).status_code == 303
+        [case] = PostgresLabStore(engine).cases()
+        assert lab_result(client, token, case.id).status_code == 303
+        original = logger.record
+
+        def lost():
+            raise RuntimeError("SYNTHETIC_LOST_CONFIRMATION")
+
+        def interrupt(**values):
+            original(**values)
+            if values["target_type"] == "lab_critical_mark":
+                after_commit(engine, lost)
+
+        monkeypatch.setattr(logger, "record", interrupt)
+        path = f"/lab/cases/{case.id}/"
+        error = client.post(path + "mark-critical", data={"csrf_token": token, "version": 2,
+                            "critical_items": ["AST"]}, follow_redirects=False)
+        assert "미저장으로 단정" in error.text and "SYNTHETIC_LOST_CONFIRMATION" not in error.text
+        page = assert_lab_return(client, error, engine, case.id, 500)
+        assert path + "report-critical" in page and path + "check" not in page
+        assert sum(r.target_type == "lab_critical_mark" for r in logs(engine)) == 1
         assert logger.verify()["ok"]

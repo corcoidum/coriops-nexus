@@ -58,6 +58,9 @@
     {% if critical_count %}<a class="critical-alert" href="/critical" role="status">⚠ 위급치<span class="alert-long"> 원장 보고 대기</span> {{ critical_count }}건</a>{% endif %}
     <span class="date">{% if today %}{{ today.strftime('%Y.%m.%d') }}{% endif %}</span></header>
   <div class="page-body">
+    {% if blood_counts and blood_counts.holds %}
+    <div class="notice" role="alert"><a href="/lab?stage=HELD">혈액 회차 보류 {{ blood_counts.holds }}건</a> · 종결 중지 · 검토·보고 대기와 겹칠 수 있습니다.</div>
+    {% endif %}
     {% if blood_counts and (blood_counts.unreported_reviews or blood_counts.other_reviews) %}
     <div class="notice review-notice" role="alert">
       {% if blood_counts.unreported_reviews %}

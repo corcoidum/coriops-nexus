@@ -17,7 +17,7 @@ from scripts.backup_seed import FixedClock
 from scripts.prepare_db import TABLES
 
 
-PROTECTED_TABLES = ("access_logs", "access_log_reviews", "permission_history", "ledger_exports", "lab_orders", "form_events")
+PROTECTED_TABLES = ("access_logs", "access_log_reviews", "permission_history", "ledger_exports", "lab_orders", "lab_holds", "form_events")
 
 
 # 접수 순서와 이월·회신을 먼저 정한 대조용 원본. seed·DB·출력 파일로부터 만들지 않는다.
@@ -33,6 +33,8 @@ ORIGINAL = (
     ("LAB", "T-3102", "2026-11-05", "CHECK_PENDING", None, "2026-11-05", None, "TEST-LAB-02"),
     ("LAB", "T-3103", "2026-11-05", "CRITICAL_PENDING", None, "2026-11-05", None, "TEST-LAB-03"),
     ("LAB", "T-3104", "2026-11-05", "REVIEW_PENDING", None, "2026-11-05", None, "TEST-LAB-04"),
+    ("LAB", "T-3105", "2026-11-05", "HOLD", None, "2026-11-05", None, "TEST-LAB-05"),
+    ("LAB", "T-3106", "2026-11-05", "HOLD", None, "2026-11-05", None, "TEST-LAB-06"),
 )
 
 
@@ -64,7 +66,8 @@ def database_rows(db):
         LEFT JOIN exam_results r ON r.exam_id=e.id
         UNION ALL
         SELECT 'LAB', p.chart_no, l.received_date::text,
-          CASE WHEN NOT l.result_received AND l.items='[]' THEN 'RESULT_PENDING'
+          CASE WHEN EXISTS(SELECT FROM lab_holds WHERE case_id=l.id) THEN 'HOLD'
+               WHEN NOT l.result_received AND l.items='[]' THEN 'RESULT_PENDING'
                WHEN l.checked_at IS NULL AND l.review_history->-1->>'action'='REVIEW_STARTED'
                  THEN 'REVIEW_PENDING'
                WHEN l.checked_at IS NULL AND l.reviewed_at IS NOT NULL AND l.critical_marked_at IS NOT NULL

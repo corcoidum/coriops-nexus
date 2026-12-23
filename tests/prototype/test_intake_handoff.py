@@ -11,6 +11,7 @@ from alembic import command
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
+from sqlalchemy.exc import DBAPIError
 
 from app.kernel.access_log import AccessLogger
 from app.kernel.auth import AuthService
@@ -114,6 +115,9 @@ def test_identical_post_race_restart_and_other_actor(logged, clock, kind):
         assert responses[1].headers["location"] == location
     saved = state(service)
     assert len(saved[3 if kind == "LAB" else 0]) == len(saved[-2]) == len(saved[-1]) == 1
+    [audit] = saved[-2]
+    assert audit.action == "CREATE" and audit.outcome == "OK"
+    assert audit.target_type == ("lab_entry" if kind == "LAB" else "ledger_entry")
     with another(clock, "firstshift") as restarted:
         assert send(restarted, path, data).headers["location"] == location
         changed = send(restarted, path, {**data, "patient_name": "테스트변경"})
@@ -242,18 +246,74 @@ def test_late_mismatched_order_blocks_manual_and_pdf_without_changing_original(l
     assert not any(r.target_type == "lab_pdf_commit" for r in fixtures.logs(service.engine))
 
 
-def test_0007_rows_survive_and_old_forms_do_not_create_new_exams(logged):
+def test_form_downgrade_refuses_issued_and_completed_requests(logged):
     client, service = logged
     data = intake(client, "BIOPSY")
-    assert send(client, REGISTER, data).status_code == 303
-    before = state(service)
     config = fixtures.alembic_config()
-    command.downgrade(config, "0007_lab_safety")
-    command.upgrade(config, "head")
-    assert state(service)[:-1] == before[:-1]
-    assert send(client, REGISTER, data).status_code == 409
+    with pytest.raises(DBAPIError, match="FORM_EVENTS_EXIST"):
+        command.downgrade(config, "0008_lab_holds")
+    first = send(client, REGISTER, data)
+    assert first.status_code == 303
+    before = state(service)
+    with pytest.raises(DBAPIError, match="FORM_EVENTS_EXIST"):
+        command.downgrade(config, "0008_lab_holds")
+    assert send(client, REGISTER, data).headers["location"] == first.headers["location"]
     assert confirmation(send(client, REGISTER, intake(client, "BIOPSY")))
-    assert state(service)[:-1] == before[:-1]
+    assert state(service) == before
+
+
+def test_upgrade_0008_keeps_original_review_hold_and_audit(logged):
+    client, service = logged
+    config = fixtures.alembic_config()
+    lab = client.app.state.lab_service
+
+    def rows():
+        with service.engine.connect() as db:
+            return [db.exec_driver_sql(f"SELECT to_jsonb(t) FROM {table} t ORDER BY id").all()
+                    for table in ("patients", "lab_orders", "lab_cases", "lab_holds", "access_logs")]
+
+    # 초기화된 합성 시험 DB에서만 1A 시점의 회차를 구성한다.
+    command.downgrade(config, "0008_lab_holds")
+    try:
+        key = uuid4()
+        fixtures.source_order(service.engine, key)
+        lab.register(intake_id=key, report_ref="TEST-LAB-0101", chart_no="T-L0101", patient_name="테스트혈액",
+                     received_date=date(2026, 11, 5), exam_kinds=["일반검진6종"], registered_by="firstshift")
+        assert fixtures.lab_result(client, fixtures.csrf(client), key).status_code == 303
+        path = f"/lab/cases/{key}/"
+        assert send(client, path + "mark-critical", dict(version=2, critical_items=["AST"])).status_code == 303
+        assert send(client, path + "hold", dict(version=3, reason="CORRECTION", confirmed="1")).status_code == 303
+        before = rows()
+        assert before[2][0][0]["review_history"] and len(before[3]) == 1
+        with pytest.raises(DBAPIError, match="LAB_HOLDS_EXIST"):
+            command.downgrade(config, "0007_lab_safety")
+    finally:
+        command.upgrade(config, "head")
+    assert rows() == before
+    assert lab.alert_counts() == dict(critical=1, holds=1, unreported_reviews=0, other_reviews=0)
+    with service.engine.connect() as db:
+        assert db.exec_driver_sql("SELECT count(*) FROM form_events").scalar_one() == 0
+        assert db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0009_form_events"
+
+
+def test_repeat_without_number_keeps_13_columns_and_blank_signatures(logged):
+    client, service = logged
+    ids = []
+    for _ in range(2):
+        data = intake(client, "LAB")
+        if ids:
+            data["confirm_repeat"] = confirmation(send(client, LAB, data))
+        assert send(client, LAB, data).status_code == 303
+        ids.append(data["intake_id"])
+    html = client.get("/lab/paper?start=2026-11-05&end=2026-11-05").text
+    rows = re.findall(r"<tr>(.*?)</tr>", html.split("<tbody>")[1])
+    assert html.count('<th scope="col">') == 13 and len(rows) == 2
+    for key in ids:
+        [row] = [r for r in rows if f"번호 대조 전 · 회차 {key}" in r]
+        cells = re.findall(r"<td>(.*?)</td>", row)
+        assert len(cells) == 13 and all(cells[i] == "" for i in (6, 8, 9))
+        assert f'/lab?selected_id={key}' in cells[3]
+    assert len(state(service)[-2]) == 2
 
 
 @pytest.mark.parametrize("kind", ["BIOPSY", "CLO", "LAB", "HANDOFF"])

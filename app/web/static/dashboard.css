@@ -245,6 +245,12 @@ h1 {
   margin-bottom:26px;
 }
 
+@media (min-width: 1200px) {
+  .stat-grid.lab-stages {
+    grid-template-columns:repeat(6,minmax(0,1fr));
+  }
+}
+
 .stat-card {
   background:#fff;
   border:1px solid var(--line);

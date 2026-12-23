@@ -1,6 +1,6 @@
 # Exam 단계
 
-> 원천: `ontology/coriops.yaml` · SHA-256 `5655f52f91ad5e09205c61e2811b1be7c449c47d2bcaa56d8deba59be5b0e2a9`
+> 원천: `ontology/coriops.yaml` · SHA-256 `c9e777d3c4ce2f807b6f3105cdf4357a187743c6f901d339fc32a7829f6fd0c8`
 > `python scripts/gen_docs.py`가 만든 문서다. 직접 고치지 말고 YAML을 고친 뒤 다시 만든다.
 
 단계는 DB에 저장하지 않는다. 연결된 기록(인계·결과·원장 지시·재검 계획)이 있는지로 매번 계산하므로, 상태 값과 실제 기록이 어긋나지 않는다. 화면 버튼은 아래 전이만 허용하고 권한은 `config/security.yaml`을 따른다.
