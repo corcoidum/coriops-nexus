@@ -2,7 +2,13 @@
 {% block crumb %}별도 회차 확인{% endblock %}
 {% block content %}
 <section class="panel detail-body">
-  <h1>같은 날 접수한 검사가 {{ count }}건 있습니다</h1>
+  <h1>{{ ledger }} · 별도 회차 확인</h1>
+  <p><strong>차트 {{ masked_chart }}</strong> · 원내 접수일 {{ day }}</p>
+  <h2>기존 접수 {{ candidates|length }}건</h2>
+  <ul>{% for candidate in candidates %}<li class="lab-receipt">회차 {{ candidate }}</li>{% endfor %}</ul>
+  <h2>새 접수 요청 · 미저장</h2>
+  <p>{{ summary }}</p>
+  <p class="lab-receipt">{% if reference %}입력한 원의뢰 회차 {{ reference }}{% else %}검사 회차는 저장 후 표시됩니다.{% endif %}</p>
   <p>아직 추가로 저장하지 않았습니다. 원본과 장부를 대조해 반복 검사 또는 재채혈이 맞을 때만 별도 회차로 접수하세요.</p>
   <form method="post" action="{{ request.url.path }}">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

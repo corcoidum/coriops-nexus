@@ -1,6 +1,7 @@
 """폼의 발급·추가 확인·완료를 보존한다. 제출은 업무 트랜잭션 안에서만 처리한다."""
 
 from dataclasses import dataclass
+from datetime import date
 from hashlib import sha256
 import json
 from uuid import UUID, uuid4
@@ -11,8 +12,9 @@ from sqlalchemy.engine import Engine
 
 from .clock import Clock
 from .database import connection, transaction
+from .patients import patients
 from .security_db import form_events
-from .web import UserError, render
+from .web import UserError, audit, render
 
 
 def conflict() -> UserError:
@@ -129,10 +131,20 @@ class Submission:
                                              digest(self.fields), candidates)
         return True
 
-    def prompt(self, request: Request, back: str):
+    def prompt(self, request: Request, back: str, *, ledger: str, chart_no: str, day: date,
+               summary: str, audit_target: str, reference: UUID | None = None):
+        # 목록과 같은 조회 범위다. 접속기록에는 차트번호 대신 기존 환자 UUID만 남긴다.
+        chart = chart_no.strip()
+        if self.journal.engine is not None:
+            with connection(self.journal.engine) as db:
+                patient_id = db.scalar(select(patients.c.id).where(patients.c.chart_no == chart))
+            if patient_id is None:
+                raise conflict()
+            audit(request, "LIST", audit_target, subjects=[str(patient_id)])
         return render(request, "confirm_repeat.html", {
             "fields": self.fields, "back": back, "confirmation": self.challenge["id"],
-            "count": len(self.challenge["targets"]),
+            "candidates": self.challenge["targets"], "ledger": ledger, "day": day,
+            "masked_chart": "••" + chart[max(1, len(chart) - 4):], "summary": summary, "reference": reference,
         }, status_code=409)
 
     def complete(self, result_id: UUID) -> None:

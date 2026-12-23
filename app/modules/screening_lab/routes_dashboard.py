@@ -146,6 +146,7 @@ def register(request: Request, service: Service, fields: Annotated[dict, Depends
              age: Annotated[str, Form()] = "", report_ref: Annotated[str, Form()] = "",
              intake_id: Annotated[UUID | None, Form()] = None):
     actor = require(request, "ledger.register")
+    require(request, "ledger.view")  # 기존 후보를 표시하거나 확인하려면 조회 권한도 필요하다.
     with service.transaction():
         submission = request.app.state.forms.begin(actor.staff_id, "LAB", fields)
         if submission.result_id:
@@ -153,14 +154,17 @@ def register(request: Request, service: Service, fields: Annotated[dict, Depends
         # 구버전 완료 요청은 위에서 그대로 조회한다. 신규 HTTP 접수는 원의뢰 회차가 필요하다.
         if intake_id is None or intake_id.int == 0:
             raise UserError("원의뢰 회차 UUID를 확인해 주세요.", 422)
-        case_id = service.register(chart_no=chart_no, patient_name=patient_name, received_date=form_date(received_date),
+        day = form_date(received_date)
+        case_id = service.register(chart_no=chart_no, patient_name=patient_name, received_date=day,
                                    exam_kinds=list(exam_kinds), sex=sex, age=age, intake_id=intake_id,
                                    report_ref=report_ref, registered_by=actor.label, submission=submission)
         if case_id is not None:
             submission.complete(case_id)
             audit(request, "CREATE", "lab_entry", subjects=[service.subject_of(case_id)])
             return case_redirect(case_id)
-    return submission.prompt(request, "/lab")
+    summary = " · ".join(dict.fromkeys(exam_kinds)) + (" · 번호 대조 완료" if report_ref.strip() else " · 번호 대조 전")
+    return submission.prompt(request, "/lab", ledger="혈액 장부", chart_no=chart_no, day=day,
+                             summary=summary, audit_target="lab_list", reference=intake_id)
 
 
 @router.post("/lab/cases/{case_id}/bind-order", dependencies=[Csrf])

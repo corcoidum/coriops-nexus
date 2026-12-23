@@ -15,7 +15,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.exc import DBAPIError
 
 from app.kernel.access_log import AccessLogger
-from app.kernel.auth import AuthService
+from app.kernel.auth import Actor, AuthService
 from app.kernel.form_requests import digest
 from app.main import create_app
 from app.modules.endoscopy_pathology.ledger_db import PostgresStore, database_url
@@ -174,6 +174,84 @@ def test_shift_race_and_explicit_repeat_with_stale_candidate_set(logged, clock, 
                 assert service.snapshot()["pickup"]["pending_specimens"] == 4
             else:
                 assert [r["rut_done"] for r in paper] == ["Y"] * 2
+
+
+@pytest.mark.parametrize("kind, label, summary", [
+    ("BIOPSY", "조직검체 장부", "위내시경 조직검사 · 2병"),
+    ("CLO", "CLO 대장", "RUT(CLO) 검사"),
+    ("STOOL", "분변잠혈 대장", "분변잠혈 제출"),
+    ("LAB", "혈액 장부", "일반검진6종 · 번호 대조 전"),
+])
+def test_repeat_displays_only_verified_candidates_with_view_permission(logged, clock, monkeypatch,
+                                                                       kind, label, summary):
+    client, service = logged
+    path = LAB if kind == "LAB" else REGISTER
+    assert send(client, path, intake(client, kind)).status_code == 303
+    data = intake(client, kind)
+    before = state(service)
+    first = str(before[-1][0].result_id)
+    warning = send(client, path, data)
+    token = confirmation(warning)
+    visible = warning.text.split('<section class="panel detail-body">')[1].split("<form")[0]
+    assert all(v in visible for v in (label, "••9111", "원내 접수일 2026-11-05", f"회차 {first}",
+                                       "새 접수 요청 · 미저장", summary))
+    assert all(v not in visible for v in (data["chart_no"], data["patient_name"], data["request_id"], token))
+    if kind == "LAB":
+        assert f'입력한 원의뢰 회차 {data["intake_id"]}' in visible
+    else:
+        assert "검사 회차는 저장 후" in visible
+    with service.engine.connect() as db:
+        assert db.exec_driver_sql("SELECT count(*) FROM access_logs a JOIN patients p "
+                                  "ON a.subject_ref=p.id::text WHERE action='LIST'").scalar_one() == 1
+    with monkeypatch.context() as patch:
+        can = Actor.can
+        patch.setattr(Actor, "can", lambda self, key: key != "ledger.view" and can(self, key))
+        for attempt in (data, {**data, "confirm_repeat": token}):
+            denied = send(client, path, attempt)
+            assert denied.status_code == 403 and first not in denied.text
+    confirmed = {**data, "confirm_repeat": token}
+    with another(clock, "secondshift") as other:
+        denied = send(other, path, confirmed)
+        assert denied.status_code == 409 and first not in denied.text
+    changed = send(client, path, {**confirmed, "patient_name": "합성변경"})
+    assert changed.status_code == 409 and first not in changed.text
+    assert state(service) == before
+    second = send(client, path, confirmed).headers["location"]
+    assert send(client, path, confirmed).headers["location"] == second
+    after = state(service)
+    assert len(after[-1]) == len(after[-2]) == 2
+    third = send(client, path, intake(client, kind))
+    assert third.status_code == 409 and "기존 접수 2건" in third.text
+    assert all(f"회차 {r.result_id}" in third.text for r in after[-1])
+
+
+@pytest.mark.parametrize("kind", ["CLO", "BIOPSY"])
+def test_result_form_and_selected_row_show_same_repeat_id(logged, kind):
+    client, service = logged
+    locations = []
+    for _ in range(2):
+        data = intake(client, kind)
+        if kind == "BIOPSY":
+            data["specimen_count"] = "5"
+        if locations:
+            data["confirm_repeat"] = confirmation(send(client, REGISTER, data))
+        locations.append(send(client, REGISTER, data).headers["location"])
+        if kind == "BIOPSY":
+            assert send(client, HANDOFF, handoff(client, "5")).status_code == 303
+    first, second = [url.split("selected_id=")[1].split("&")[0] for url in locations]
+    page = client.get(locations[1]).text
+    selected = page.split('<tr class="selected-row">')[1].split("</tr>")[0]
+    assert f"회차 {second}" in selected and f"회차 {first}" not in selected
+    assert page.count(f"회차 {first}") == 1 and page.count(f"회차 {second}") == 2
+    path = f"/ledger/cases/{second}/receive"
+    assert f"결과 입력 대상 · {second}" in page.split(f'action="{path}"')[1].split("</form>")[0]
+    result = (dict(report_ref="T9899999", result_notation="H#1", site_summary="합성위치")
+              if kind == "BIOPSY" else dict(result_notation="+"))
+    assert send(client, path, result).status_code == 303
+    with service.engine.connect() as db:
+        assert db.exec_driver_sql("SELECT exam_id::text FROM exam_results").scalars().all() == [second]
+        assert db.exec_driver_sql("SELECT count(*) FROM access_logs WHERE action='UPDATE' "
+                                  "AND target_type='ledger_result'").scalar_one() == 1
 
 
 def test_stool_requires_issued_key_for_correct_ledger_and_preserves_repeat(logged):

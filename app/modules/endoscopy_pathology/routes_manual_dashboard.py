@@ -16,7 +16,7 @@ from app.kernel.form_requests import conflict, digest, submitted_fields
 from app.kernel.web import audit, check_csrf, client_ip, render, require
 
 from .excel_io import PAPER_FORMS
-from .ledger_model import KINDS, KST, STAGE_LABELS
+from .ledger_model import KINDS, KST, PROCEDURE_LABELS, STAGE_LABELS
 from .manual_dashboard import DashboardError, ExportAudit, ManualDashboardService, form_date, parse_sex_age
 
 
@@ -136,6 +136,7 @@ def register(request: Request, service: Service, fields: Annotated[dict, Depends
              procedure_type: Annotated[str, Form()] = "", specimen_count: Annotated[str, Form()] = "",
              site: Annotated[str, Form()] = "", biopsy: Annotated[str, Form()] = ""):
     actor = require(request, "ledger.register")
+    require(request, "ledger.view")  # 기존 후보를 표시하거나 확인하려면 조회 권한도 필요하다.
     with service.transaction():
         operation = "BIOPSY" if kind == "ENDOSCOPY" else kind
         if operation not in KINDS:
@@ -147,14 +148,23 @@ def register(request: Request, service: Service, fields: Annotated[dict, Depends
                 raise DashboardError("조직검사를 선택해 주세요. RUT는 CLO 대장에서 접수합니다.", 422)
             if kind == "ENDOSCOPY" or sex_age.strip():
                 sex, age = parse_sex_age(sex_age)
-            entry_id = service.register(operation, chart_no, patient_name, form_date(exam_date), sex, age.strip(),
+            day = form_date(exam_date)
+            entry_id = service.register(operation, chart_no, patient_name, day, sex, age.strip(),
                                         procedure_type, specimen_count.strip(), site, submission=submission)
             if entry_id is not None:
                 submission.complete(entry_id)
                 audit(request, "CREATE", "ledger_entry", subjects=[service.subject_of(entry_id)])
         if entry_id is not None:
             return redirect(service.ledger_path_of(entry_id), selected_id=entry_id, notice="registered")
-    return submission.prompt(request, {"BIOPSY": "/dashboard", "CLO": "/clo", "STOOL": "/fobt"}[operation])
+    back, ledger, summary = {
+        "BIOPSY": ("/dashboard", "조직검체 장부", "조직검사"),
+        "CLO": ("/clo", "CLO 대장", "RUT(CLO) 검사"),
+        "STOOL": ("/fobt", "분변잠혈 대장", "분변잠혈 제출"),
+    }[operation]
+    if operation == "BIOPSY":
+        summary = f"{PROCEDURE_LABELS[procedure_type]} 조직검사 · {int(specimen_count)}병"
+    return submission.prompt(request, back, ledger=ledger, chart_no=chart_no, day=day,
+                             summary=summary, audit_target="ledger_list")
 
 
 @router.post("/ledger/handoff", dependencies=[Csrf])

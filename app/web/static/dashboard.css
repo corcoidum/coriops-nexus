@@ -1305,6 +1305,12 @@ input:focus,select:focus {
   white-space:normal;
 }
 
+.cell-sub.lab-receipt {
+  max-width:22ch;
+  font-size:11px;
+  color:#475569;
+}
+
 .stage-pill.critical_pending {
   background:#fdecea;
   color:#b33a31;
