@@ -21,7 +21,7 @@ from app.kernel.web import UserError
 
 from .ledger import NOTE_MAX, LabItem, LabLedgerPolicy, LabRecord, load_policy
 from .ledger_demo import synthetic_records
-from .model import LabCase
+from .model import LabCase, LabOrder
 from .store import MemoryLabStore, PostgresLabStore
 
 
@@ -49,7 +49,10 @@ class LabDashboardService:
         self._clock = clock or SystemClock()
         self._policy = policy or load_policy()
         self._lock = RLock()
-        self._store = store or MemoryLabStore()
+        self._store = store or MemoryLabStore(orders=(
+            LabOrder(UUID(int=6), "00009006", "테스트수진자6", date(2026, 10, 19),
+                     ("간검진(AFP)", "추가b형간염"), "TEST-L00006"),
+        ))
         self._registration = yaml.safe_load((Path(__file__).resolve().parents[3] / "config" / "lab_workflow.yaml").read_text(encoding="utf-8"))["registration"]
         if not self.persistent:
             self.reset()
@@ -76,7 +79,7 @@ class LabDashboardService:
 
     def register(self, *, chart_no: str, patient_name: str, received_date: date | None,
                  exam_kinds: list[str], registered_by: str, sex: str = "", age: str = "",
-                 intake_id: UUID | None = None) -> UUID:
+                 intake_id: UUID | None = None, report_ref: str = "") -> UUID:
         chart_no, patient_name, sex, age = (v.strip() for v in (chart_no, patient_name, sex, age))
         if not chart_no or len(chart_no) > self._registration["chart_max_length"]:
             raise UserError("차트번호 길이를 확인해 주세요.", 422)
@@ -91,17 +94,19 @@ class LabDashboardService:
             raise UserError("성별을 목록에서 선택해 주세요.", 422)
         if age and (not age.isascii() or not age.isdigit() or int(age) > self._registration["maximum_age"]):
             raise UserError("나이를 확인해 주세요.", 422)
-        record = LabRecord("", chart_no, patient_name, received_date=received_date, sex=sex or None,
+        record = LabRecord(report_ref.strip(), chart_no, patient_name, received_date=received_date, sex=sex or None,
                            age=age or None, exam_kinds=tuple(dict.fromkeys(exam_kinds)))
         case_id = intake_id or uuid4()
         with self._lock:
             existing = next((case for case in self._store.cases() if case.id == case_id), None)
             if existing is not None:
                 old = existing.record
-                if (old.chart_no, old.patient_name, old.received_date, old.exam_kinds, old.sex, old.age) != (
+                if record.report_ref != old.report_ref or (old.chart_no, old.patient_name, old.received_date, old.exam_kinds, old.sex, old.age) != (
                         record.chart_no, record.patient_name, record.received_date, record.exam_kinds, record.sex, record.age):
                     raise UserError("이미 사용한 접수 요청입니다. 기존 기록을 확인해 주세요.", 409)
                 return case_id
+            if record.report_ref:
+                self._match_order(case_id, record, record.report_ref)
             self._store.write(LabCase(case_id, record, registered_by=self._name(registered_by, "접수 직원")), now)
         return case_id
 
@@ -167,21 +172,48 @@ class LabDashboardService:
             raise UserError(f"{label}을(를) 1~{maximum}자로 입력해 주세요.", 422)
         return clean
 
+    @staticmethod
+    def _version(case: LabCase, expected: int | None) -> None:
+        if expected != case.version:
+            raise UserError("접수 버전이 바뀌었거나 누락됐습니다. 다시 조회해 주세요.", 409)
+
+    def _match_order(self, case_id: UUID, record: LabRecord, ref: str) -> None:
+        if not ref or len(ref) > REF_MAX:
+            raise UserError(f"씨젠 접수번호를 1~{REF_MAX}자로 입력해 주세요.", 422)
+        order = self._store.order(case_id, ref)
+        if not order or not order.matches(case_id, record):
+            raise UserError("원의뢰와 일치하지 않습니다. 장부에서 접수일·분류·회차·번호를 다시 선택해 주세요.", 422)
+
+    def bind_order(self, case_id: UUID, ref: str, version: int | None) -> None:
+        with self._lock:
+            case = self._get(case_id)
+            self._version(case, version)
+            if case.record.report_ref or case.stage != "RESULT_PENDING":
+                raise UserError("이미 대조했거나 결과가 있는 접수입니다. 다시 조회해 주세요.", 409)
+            self._match_order(case_id, case.record, ref.strip())
+            self._save(case, replace(case, record=replace(case.record, report_ref=ref.strip())))
+
+    def validate_result(self, case: LabCase, ref: str, reported: date | None) -> None:
+        if case.stage != "RESULT_PENDING":
+            raise UserError("이미 결과가 입력됐습니다. 새로 고친 뒤 확인해 주세요.", 409)
+        if ref and ref != case.record.report_ref and any(c.record.report_ref == ref for c in self._store.cases()):
+            raise UserError("다른 접수 회차의 번호입니다. 원의뢰를 대조해 주세요.", 409)
+        if not case.record.report_ref or ref != case.record.report_ref:
+            raise UserError("원의뢰 접수번호를 대조하고 올바른 회차를 선택해 주세요.", 422)
+        self._match_order(case.id, case.record, ref)
+        if not reported or not case.record.received_date <= reported <= self.now().astimezone(KST).date():
+            raise UserError("결과보고일은 접수일부터 오늘 사이여야 합니다.", 422)
+
     def enter_result(self, case_id: UUID, *, report_ref: str, report_date: date | None,
                      rows: list[tuple[str, str, str]], qualitative: dict[str, str], no_flagged: bool,
-                     entered_by: str) -> None:
+                     entered_by: str, version: int | None, extra_confirmed: bool = False) -> None:
         """결과지에서 H/L 항목과 정성 검사만 옮겨 적는다. 값을 판정하거나 계산하지 않는다."""
         with self._lock:
             case = self._get(case_id)
-            if case.stage != "RESULT_PENDING":
-                raise UserError("이미 결과가 입력됐습니다. 새로 고친 뒤 확인해 주세요.", 409)
-            name = self._name(entered_by, "입력한 직원")
+            self._version(case, version)
             ref = report_ref.strip()
-            if not ref or len(ref) > REF_MAX:
-                raise UserError(f"씨젠 접수번호를 1~{REF_MAX}자로 입력해 주세요.", 422)
-            today = self._clock.now().astimezone(KST).date()
-            if report_date is None or report_date > today:
-                raise UserError("결과지의 결과보고일(회신날짜)을 오늘 이전 날짜로 입력해 주세요.", 422)
+            self.validate_result(case, ref, report_date)
+            name = self._name(entered_by, "입력한 직원")
             items: list[LabItem] = []
             for item_name, value, flag in rows:
                 item_name, value, flag = item_name.strip(), value.strip(), flag.strip()
@@ -202,6 +234,11 @@ class LabDashboardService:
             if not items and not no_flagged:
                 raise UserError("H/L 항목을 입력하거나 'H/L 표시 없음'을 체크해 주세요.", 422)
             required_qualitative = self._policy.qualitative_for(case.record.exam_kinds)
+            supplied = {key for key, value in qualitative.items() if value}
+            if not supplied <= self._policy.qualitative_names:
+                raise UserError("등록된 간염 항목만 입력해 주세요.", 422)
+            if supplied - set(required_qualitative) and not extra_confirmed:
+                raise UserError("접수 분류 외 추가 간염 검사는 원의뢰와 직접 대조해 주세요.", 422)
             for qualitative_name in self._policy.qualitative_for(self._policy.exam_kinds):
                 value = qualitative.get(qualitative_name, "")
                 if not value and qualitative_name not in required_qualitative:

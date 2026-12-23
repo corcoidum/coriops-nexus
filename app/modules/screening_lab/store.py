@@ -18,7 +18,7 @@ from app.kernel.patients import PatientConflict, ensure_patient, patients
 from app.kernel.web import UserError
 
 from .ledger import LabItem, LabRecord
-from .model import LabCase
+from .model import LabCase, LabOrder
 
 
 metadata = MetaData()
@@ -56,9 +56,14 @@ Index("ix_lab_received_date", lab_cases.c.received_date)
 class MemoryLabStore:
     persistent = False
 
-    def __init__(self):
+    def __init__(self, orders: tuple[LabOrder, ...] = ()):
+        self._orders = orders
         self._cases: dict[UUID, LabCase] = {}
         self._lock = RLock()
+
+    def order(self, case_id: UUID, ref: str) -> LabOrder | None:
+        matches = [o for o in self._orders if o.id == case_id or o.report_ref == ref]
+        return matches[0] if len(matches) == 1 and matches[0].report_ref == ref else None
 
     @contextmanager
     def transaction(self):
@@ -106,6 +111,16 @@ class PostgresLabStore:
 
     def __init__(self, engine: Engine):
         self.engine = engine
+
+    def order(self, case_id: UUID, ref: str) -> LabOrder | None:
+        # 두 유일 키가 같은 원의뢰를 가리킬 때만 꺼낸다. 앱에는 SELECT만 허용한다.
+        query = select(lab_orders).where(lab_orders.c.id == case_id, lab_orders.c.report_ref == ref)
+        with connection(self.engine) as connected:
+            row = connected.execute(query).one_or_none()
+            if row:
+                return LabOrder(row.id, row.chart_no, row.patient_name, row.received_date,
+                                tuple(row.exam_kinds), row.report_ref)
+        return None
 
     def transaction(self):
         return transaction(self.engine)

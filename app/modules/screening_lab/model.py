@@ -1,10 +1,24 @@
 """혈액 접수와 직원 처리 사실. 임상 판정 규칙은 포함하지 않는다."""
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from uuid import UUID
 
 from .ledger import LabRecord
+
+
+@dataclass(frozen=True, repr=False)
+class LabOrder:
+    id: UUID
+    chart_no: str
+    patient_name: str
+    received_date: date
+    exam_kinds: tuple[str, ...]
+    report_ref: str
+
+    def matches(self, case_id: UUID, record: LabRecord) -> bool:
+        return (self.id == case_id and self.chart_no == record.chart_no and self.patient_name == record.patient_name
+                and self.received_date == record.received_date and sorted(self.exam_kinds) == sorted(record.exam_kinds))
 
 
 @dataclass(frozen=True, repr=False)

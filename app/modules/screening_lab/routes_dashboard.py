@@ -83,13 +83,24 @@ def form_date(value: str) -> date | None:
 def register(request: Request, service: Service, chart_no: Annotated[str, Form()] = "",
              patient_name: Annotated[str, Form()] = "", received_date: Annotated[str, Form()] = "",
              exam_kinds: Annotated[list[str], Form()] = (), sex: Annotated[str, Form()] = "",
-             age: Annotated[str, Form()] = "", intake_id: Annotated[UUID | None, Form()] = None):
+             age: Annotated[str, Form()] = "", report_ref: Annotated[str, Form()] = "",
+             intake_id: Annotated[UUID | None, Form()] = None):
     actor = require(request, "ledger.register")
     with service.transaction():
         case_id = service.register(chart_no=chart_no, patient_name=patient_name, received_date=form_date(received_date),
                                    exam_kinds=list(exam_kinds), sex=sex, age=age, intake_id=intake_id,
-                                   registered_by=actor.label)
+                                   report_ref=report_ref, registered_by=actor.label)
         audit(request, "CREATE", "lab_entry", subjects=[service.subject_of(case_id)])
+    return case_redirect(case_id)
+
+
+@router.post("/lab/cases/{case_id}/bind-order", dependencies=[Csrf])
+def bind_order(request: Request, case_id: UUID, service: Service, report_ref: Annotated[str, Form()] = "",
+               version: Annotated[int | None, Form()] = None):
+    require(request, "ledger.result")
+    with service.transaction():
+        service.bind_order(case_id, report_ref, version)
+        audit(request, "UPDATE", "lab_order", subjects=[service.subject_of(case_id)])
     return case_redirect(case_id)
 
 
@@ -99,12 +110,20 @@ def enter_result(request: Request, case_id: UUID, service: Service,
                  item_name: Annotated[list[str], Form()] = (), item_value: Annotated[list[str], Form()] = (),
                  item_flag: Annotated[list[str], Form()] = (), qual_name: Annotated[list[str], Form()] = (),
                  qual_value: Annotated[list[str], Form()] = (), no_flagged: Annotated[str, Form()] = "",
+                 received_date: Annotated[str, Form()] = "", exam_kinds: Annotated[list[str], Form()] = (),
+                 version: Annotated[int | None, Form()] = None, extra_confirmed: Annotated[str, Form()] = "",
                  entered_by: Annotated[str, Form()] = ""):
     actor = require(request, "ledger.result")
+    if len(qual_name) != len(qual_value) or len(set(qual_name)) != len(qual_name):
+        raise UserError("간염 항목과 결과를 다시 대조해 주세요.", 422)
     rows = [(name or "", value or "", flag or "") for name, value, flag in zip_longest(item_name, item_value, item_flag)]
     with service.transaction():
+        record = service.case(case_id).record
+        if form_date(received_date) != record.received_date or sorted(exam_kinds) != sorted(record.exam_kinds):
+            raise UserError("접수일·분류가 일치하지 않습니다. 원의뢰 회차를 다시 선택해 주세요.", 422)
         service.enter_result(case_id, report_ref=report_ref, report_date=form_date(report_date), rows=rows,
                              qualitative=dict(zip(qual_name, qual_value)), no_flagged=no_flagged == "1",
+                             version=version, extra_confirmed=extra_confirmed == "1",
                              entered_by=actor.label if service.persistent else entered_by)
         audit(request, "UPDATE", "lab_result", subjects=[service.subject_of(case_id)])
     return case_redirect(case_id)

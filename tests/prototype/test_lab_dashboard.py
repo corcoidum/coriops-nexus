@@ -278,7 +278,8 @@ def test_lab_routes_do_not_touch_pathology_module():
 # ---------- 결과 직접 입력(B14·B16)·관리자 위급치 표기(B15)
 
 def result_form(**changes):
-    data = {"report_ref": "2026.11.04-0000001", "report_date": "2026-11-05", "entered_by": "테스트직원",
+    data = {"version": "0", "received_date": "2026-10-19", "exam_kinds": ["간검진(AFP)", "추가b형간염"],
+            "report_ref": "TEST-L00006", "report_date": "2026-11-05", "entered_by": "테스트직원",
             "item_name": ["AST", "GGT"], "item_value": ["52", "70"], "item_flag": ["H", "H"],
             "qual_name": ["HBsAg", "Anti-HBs"], "qual_value": ["Neg", "Pos"]}
     data.update(changes)
@@ -301,6 +302,9 @@ def test_pending_case_shows_entry_form_with_hepatitis_choices(client, app):
 def test_additional_anti_hcv_is_saved_only_when_selected(client, app, hcv):
     case = first_in(app, "RESULT_PENDING")
     data = result_form(qual_name=["HBsAg", "Anti-HBs", "Anti-HCV"], qual_value=["Neg", "Pos", hcv])
+    if hcv:
+        assert post(client, app, f"/lab/cases/{case.id}/result", **data).status_code == 422
+        data["extra_confirmed"] = "1"
     assert post(client, app, f"/lab/cases/{case.id}/result", **data).status_code == 303
     entered = next(c for c in lab(app).snapshot()["cases"] if c.id == case.id)
     hcv_items = [item.value for item in entered.record.items if item.name == "Anti-HCV"]
@@ -324,7 +328,7 @@ def test_entered_result_lists_flagged_and_hepatitis_then_waits_for_check(client,
     entered = next(c for c in lab(app).snapshot()["cases"] if c.id == case.id)
     assert entered.stage == "CHECK_PENDING" and entered.result_entered_by == "테스트직원"
     assert lab(app).result_text(entered) == "AST 52 H, GGT 70 H, HBsAg Neg, Anti-HBs Pos"
-    assert entered.record.report_ref == "2026.11.04-0000001"
+    assert entered.record.report_ref == "TEST-L00006"
 
 
 def test_no_flagged_items_is_recorded_as_normal(client, app):

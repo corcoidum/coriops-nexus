@@ -38,7 +38,7 @@
         <div class="table-scroll"><table><thead><tr><th scope="col">대상</th><th scope="col">분류</th><th scope="col">진행 상태</th><th scope="col">결과</th><th scope="col">다음 업무</th></tr></thead><tbody>
         {% for case in cases %}
           <tr class="{% if selected and case.id == selected.id %}selected-row{% endif %} {% if case.critical %}critical-row{% endif %}">
-            <td><a class="patient-link" href="{{ link(stage, case.id) }}">{{ case.display_name }}</a><span class="cell-sub">{{ case.record.chart_no }} · {{ case.record.report_ref }}</span></td>
+            <td><a class="patient-link" href="{{ link(stage, case.id) }}">{{ case.display_name }}</a><span class="cell-sub">{{ case.record.chart_no }} · {{ case.record.report_ref or "번호 대조 전" }}</span><span class="cell-sub">회차 {{ case.id }}</span></td>
             <td><span>{{ case.record.exam_kinds|join(', ') }}</span>{% if case.record.received_date %}<span class="cell-sub">접수 {{ case.record.received_date.strftime('%Y.%m.%d') }}</span>{% endif %}</td>
             <td><span class="stage-pill {{ case.stage|lower }}">{{ stage_labels[case.stage] }}</span>{% if case.critical %}<span class="cell-sub alert-text danger">위급치</span>{% endif %}</td>
             <td>{% if results[case.id] %}<span class="finding-text">{{ results[case.id] }}</span>{% else %}<span class="cell-sub">—</span>{% endif %}</td>
@@ -53,7 +53,12 @@
       {% if new %}
         <div class="detail-header"><span class="eyebrow">NEW LAB</span><h2 id="detail-title">혈액 새 검사 접수</h2></div>
         <div class="detail-body"><form action="/lab/cases" method="post">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="intake_id" value="{{ intake_id }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <label for="intake_id">원의뢰 회차 UUID</label>
+          <input id="intake_id" name="intake_id" value="{{ intake_id }}" required autocomplete="off">
+          <p class="field-help">원의뢰에 회차가 있으면 그대로 입력하세요. 없으면 이 UUID를 의뢰에 기록하세요.</p>
+          <label for="new-ref">씨젠 접수번호 (선택)</label><input id="new-ref" name="report_ref" maxlength="30" autocomplete="off">
+          <p class="field-help">독립 원의뢰 대조표와 일치할 때만 번호를 고정합니다. 아직 모르면 비워 두세요.</p>
           <label for="received_date">접수일 <span class="required">필수</span></label><input type="date" id="received_date" name="received_date" value="{{ today.isoformat() }}" max="{{ today.isoformat() }}" required>
           <label for="chart_no">차트번호 <span class="required">필수</span></label><input id="chart_no" name="chart_no" maxlength="{{ registration.chart_max_length }}" required autocomplete="off">
           <label for="patient_name">성명 <span class="required">필수</span></label><input id="patient_name" name="patient_name" maxlength="{{ registration.patient_name_max_length }}" required autocomplete="off">
@@ -66,6 +71,8 @@
         <div class="detail-header"><span class="eyebrow">NEXT ACTION</span><h2 id="detail-title">{{ stage_actions[sel] }}</h2><div class="detail-person">{{ r.patient_name }}<span>{{ r.chart_no }} · {{ r.sex or '-' }} · {{ r.age or '-' }}세</span></div></div>
         <div class="detail-body">
           <dl class="result-preview">
+            <div><dt>접수일</dt><dd>{{ r.received_date }}</dd></div>
+            <div><dt>회차</dt><dd>{{ selected.id }} · v{{ selected.version }}</dd></div>
             <div><dt>접수번호</dt><dd>{{ r.report_ref }}</dd></div>
             <div><dt>분류</dt><dd>{{ r.exam_kinds|join(', ') or '—' }}</dd></div>
             {% if r.entrusted_date %}<div><dt>위탁날짜</dt><dd>{{ r.entrusted_date.strftime('%Y.%m.%d') }}</dd></div>{% endif %}
@@ -73,13 +80,26 @@
             <div><dt>결과</dt><dd>{% if results[selected.id] %}<span class="finding-text">{{ results[selected.id] }}</span>{% else %}미수신{% endif %}</dd></div>
           </dl>
           {% if not actor.can('ledger.result') and sel != 'DONE' %}<p class="form-intro">조회 가능한 기록입니다. 결과·보고·확인은 담당 권한의 계정으로 기록합니다.</p>{% else %}
-          {% if sel == 'RESULT_PENDING' %}
+          {% if sel == 'RESULT_PENDING' and not r.report_ref %}
+          <p>원의뢰 대조 전에는 저장할 수 없습니다. 접수일·분류·회차를 원의뢰와 대조하세요. 근거가 없거나 다르면 미결로 두세요.</p>
+          <form action="/lab/cases/{{ selected.id }}/bind-order" method="post">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="version" value="{{ selected.version }}">
+            <label for="source-ref">원의뢰의 씨젠 접수번호</label><input id="source-ref" name="report_ref" maxlength="30" required autocomplete="off">
+            <button class="button primary" type="submit">원의뢰 대조 후 번호 고정</button>
+          </form>
+          {% elif sel == 'RESULT_PENDING' %}
           <p class="form-intro">씨젠 결과지(PDF)를 보고 <strong>판정이 H·L인 항목만</strong> 옮겨 적습니다. 값을 판단하거나 계산하지 않습니다.</p>
           <p><a class="button secondary" href="/lab/pdf/{{ selected.id }}">PDF 결과 입력 보조 →</a></p>
           <form action="/lab/cases/{{ selected.id }}/result" method="post" class="lab-result-form">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <div class="field-row"><div><label for="report_ref">씨젠 접수번호 <span class="required">필수</span></label><input id="report_ref" name="report_ref" maxlength="30" required value="{{ r.report_ref }}" autocomplete="off"></div>
-              <div><label for="report_date">회신날짜(결과보고일) <span class="required">필수</span></label><input type="date" id="report_date" name="report_date" required max="{{ today.isoformat() }}" value="{{ today.isoformat() }}"></div></div>
+            <input type="hidden" name="version" value="{{ selected.version }}">
+            <label for="source-date">결과지의 접수일</label><input type="date" id="source-date" name="received_date" required>
+            <fieldset class="lab-rows"><legend>원의뢰 분류 대조</legend>
+            {% for kind in exam_kinds %}<label class="check-line"><input type="checkbox" name="exam_kinds" value="{{ kind }}">{{ kind }}</label>{% endfor %}
+            </fieldset>
+            <div class="field-row"><div><label for="report_ref">씨젠 접수번호 <span class="required">필수</span></label><input id="report_ref" name="report_ref" maxlength="30" required autocomplete="off"></div>
+              <div><label for="report_date">회신날짜(결과보고일) <span class="required">필수</span></label><input type="date" id="report_date" name="report_date" required min="{{ r.received_date }}" max="{{ today.isoformat() }}" value="{{ today.isoformat() }}"></div></div>
             <fieldset class="lab-rows"><legend>H·L 항목</legend>
               <div data-lab-result-rows>
               <div class="lab-row">
@@ -102,6 +122,7 @@
               {% for name in qualitative_items %}<div class="lab-qual-row"><input type="hidden" name="qual_name" value="{{ name }}"><label for="qual_{{ loop.index }}">{{ name }}</label>
                 <select id="qual_{{ loop.index }}" name="qual_value" {% if name in required_quals %}required{% endif %}><option value="">결과 선택</option>{% for value in qualitative_values %}<option value="{{ value }}">{{ value }}</option>{% endfor %}</select></div>{% endfor %}
             </fieldset>{% endif %}
+            <label class="check-line"><input type="checkbox" name="extra_confirmed" value="1">분류 외 추가 간염 항목을 같은 회차의 원의뢰와 대조했습니다.</label>
             {% if not lab_persistent %}<label for="entered_by">입력한 직원 <span class="required">필수</span></label><input id="entered_by" name="entered_by" maxlength="20" required autocomplete="off">{% else %}<p class="field-help">기록 계정: {{ actor.label }}</p>{% endif %}
             <button class="button primary full" type="submit">결과 저장 <span aria-hidden="true">→</span></button>
           </form>

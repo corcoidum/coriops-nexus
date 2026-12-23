@@ -32,12 +32,13 @@ from app.modules.endoscopy_pathology import ledger, manual_dashboard
 from app.modules.endoscopy_pathology.ledger_db import PostgresStore, database_url, exports
 from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
 from app.modules.screening_lab.dashboard import LabDashboardService
-from app.modules.screening_lab.store import PostgresLabStore
+from app.modules.screening_lab.model import LabOrder
+from app.modules.screening_lab.store import MemoryLabStore, PostgresLabStore, lab_orders
 from ledger_helpers import FixedClock, biopsy_row, period_book, workbook_bytes
 
 ROOT = Path(__file__).resolve().parents[2]
 PASSWORD = "합성-비밀번호-0001"
-ALL_TABLES = ("tasks", "rule_runs", "rules", "access_log_reviews", "access_logs", "auth_sessions", "permission_history", "staff_roles", "staff",
+ALL_TABLES = ("lab_orders", "tasks", "rule_runs", "rules", "access_log_reviews", "access_logs", "auth_sessions", "permission_history", "staff_roles", "staff",
               "followups", "doctor_reviews", "exam_results", "specimens", "exams", "patients", "ledger_exports",
               "ledger_import_batches", "ledger_handoffs")
 
@@ -871,6 +872,20 @@ def test_lab_db_mode_starts_empty_without_synthetic_seed(parts):
         assert "혈액검체 장부 열기" in home and "critical-alert" not in home
 
 
+def source_order(engine, case_id, ref="TEST-LAB-0101", *, chart="T-L0101", name="테스트혈액",
+                 day=date(2026, 11, 5), kinds=("일반검진6종",)):
+    now = FixedClock().now()
+    with engine.begin() as db:
+        db.execute(lab_orders.insert().values(id=case_id, chart_no=chart, patient_name=name, received_date=day,
+                   exam_kinds=kinds, report_ref=ref, created_at=now, updated_at=now))
+
+
+def ordered_intake(client, token, **changes):
+    case_id = uuid4()
+    source_order(client.app.state.lab_service._store.engine, case_id)
+    return lab_intake(client, token, intake_id=str(case_id), report_ref="TEST-LAB-0101", **changes)
+
+
 def lab_intake(client, token, **changes):
     data = {"csrf_token": token, "chart_no": "T-L0101", "patient_name": "테스트혈액",
             "received_date": "2026-11-05", "exam_kinds": ["일반검진6종"], "sex": "F", "age": "45"}
@@ -879,7 +894,8 @@ def lab_intake(client, token, **changes):
 
 
 def lab_result(client, token, case_id, **changes):
-    data = {"csrf_token": token, "report_ref": "TEST-LAB-0101", "report_date": "2026-11-05",
+    data = {"csrf_token": token, "version": 1, "received_date": "2026-11-05", "exam_kinds": ["일반검진6종"],
+            "report_ref": "TEST-LAB-0101", "report_date": "2026-11-05",
             "item_name": ["AST"], "item_value": ["52"], "item_flag": ["H"], "entered_by": "FORGED"}
     data.update(changes)
     return client.post(f"/lab/cases/{case_id}/result", data=data, follow_redirects=False)
@@ -891,7 +907,7 @@ def test_lab_persistent_workflow_survives_new_service_and_ignores_forged_staff(p
     with client_for(app) as client:
         login(client, "labdoctor")
         token = csrf(client)
-        response = lab_intake(client, token)
+        response = ordered_intake(client, token)
         assert response.status_code == 303
         case = app.state.lab_service.snapshot()["cases"][0]
         assert case.registered_by == "labdoctor" and case.stage == "RESULT_PENDING"
@@ -926,9 +942,9 @@ def test_lab_reuses_patient_and_rejects_name_or_receipt_conflicts(parts):
         token = csrf(client)
         assert lab_intake(client, token, patient_name="테스트다른이름").status_code == 409
         assert app.state.lab_service.snapshot()["total"] == 0
-        assert lab_intake(client, token).status_code == 303
+        assert ordered_intake(client, token).status_code == 303
         assert lab_intake(client, token, chart_no="T-L0102").status_code == 303
-        first, second = app.state.lab_service.snapshot()["cases"]
+        first, second = sorted(app.state.lab_service.snapshot()["cases"], key=lambda c: c.record.chart_no)
         assert lab_result(client, token, first.id).status_code == 303
         assert lab_result(client, token, second.id).status_code == 409
         assert app.state.lab_service.snapshot(selected_id=second.id)["selected"].stage == "RESULT_PENDING"
@@ -946,7 +962,7 @@ def test_lab_audit_failure_rolls_back_changes(parts, monkeypatch, operation, tar
         login(client, "atomiclab")
         token = csrf(client)
         if operation != "register":
-            lab_intake(client, token)
+            ordered_intake(client, token)
             case = lab.snapshot()["cases"][0]
             if operation in {"mark", "report", "check"}:
                 lab_result(client, token, case.id)
@@ -989,10 +1005,16 @@ def test_lab_nurse_can_register_but_not_result_and_repeat_intake_is_idempotent(p
 
 @pytest.mark.parametrize("persistent", [False, True], ids=["memory", "postgres"])
 def test_lab_serializes_result_through_audit_and_commit(request, clock, persistent):
-    store = PostgresLabStore(request.getfixturevalue("clean")) if persistent else None
+    order = LabOrder(uuid4(), "T-L0101", "테스트혈액", date(2026, 11, 5), ("일반검진6종",), "TEST-LAB-FIRST")
+    if persistent:
+        store = PostgresLabStore(request.getfixturevalue("clean"))
+        source_order(store.engine, order.id, order.report_ref)
+    else:
+        store = MemoryLabStore((order,))
     lab = LabDashboardService(clock=clock, store=store)
     day = date(2026, 11, 5)
-    case_id = lab.register(chart_no="T-L0101", patient_name="테스트혈액", received_date=day,
+    case_id = lab.register(intake_id=order.id, report_ref=order.report_ref,
+                           chart_no="T-L0101", patient_name="테스트혈액", received_date=day,
                            exam_kinds=["일반검진6종"], registered_by="테스트접수")
     wrote_result = Event()
     second_started = Event()
@@ -1000,7 +1022,7 @@ def test_lab_serializes_result_through_audit_and_commit(request, clock, persiste
 
     def save_first():
         with lab.transaction():
-            lab.enter_result(case_id, report_ref="TEST-LAB-FIRST", report_date=day,
+            lab.enter_result(case_id, version=1, report_ref="TEST-LAB-FIRST", report_date=day,
                              rows=[("AST", "52", "H")], qualitative={}, no_flagged=False, entered_by="테스트직원1")
             wrote_result.set()
             assert finish_audit.wait(10)
@@ -1011,7 +1033,7 @@ def test_lab_serializes_result_through_audit_and_commit(request, clock, persiste
         from app.kernel.web import UserError
         with pytest.raises(UserError) as error:
             with lab.transaction():
-                lab.enter_result(case_id, report_ref="TEST-LAB-SECOND", report_date=day,
+                lab.enter_result(case_id, version=1, report_ref="TEST-LAB-SECOND", report_date=day,
                                  rows=[("AST", "53", "H")], qualitative={}, no_flagged=False, entered_by="테스트직원2")
         return error.value.status_code
 
@@ -1065,10 +1087,14 @@ def test_pdf_mixed_flag_cannot_commit_or_create_success_log(parts, flag, column)
     with client_for(app) as client:
         login(client, "pdfadmin")
         token = csrf(client)
-        lab_intake(client, token, chart_no="T-PDF0001", patient_name="테스트PDF",
+        receipt = uuid4()
+        source_order(service.engine, receipt, "TEST-PDF-0001", chart="T-PDF0001", name="테스트PDF",
+                     kinds=("일반검진6종", "추가b형간염", "추가c형간염"))
+        lab_intake(client, token, intake_id=str(receipt), report_ref="TEST-PDF-0001",
+                   chart_no="T-PDF0001", patient_name="테스트PDF",
                    exam_kinds=["일반검진6종", "추가b형간염", "추가c형간염"])
         case = app.state.lab_service.snapshot()["cases"][0]
-        assert not case.record.report_ref
+        assert case.record.report_ref == "TEST-PDF-0001"
         content = TEXT.replace("Hb 13.8 g/dL", "CHOL 220 mg/dL")
         if column.startswith("REPORT_REF:"):
             content = content.replace("REPORT_REF: TEST-PDF-0001", f"{column} {flag}")
@@ -1094,7 +1120,11 @@ def test_pdf_confirmation_audit_failure_rolls_back_and_preserves_preview(parts, 
     with client_for(app) as client:
         login(client, "pdfadmin")
         token = csrf(client)
-        lab_intake(client, token, chart_no="T-PDF0001", patient_name="테스트PDF",
+        receipt = uuid4()
+        source_order(service.engine, receipt, "TEST-PDF-0001", chart="T-PDF0001", name="테스트PDF",
+                     kinds=("일반검진6종", "추가b형간염", "추가c형간염"))
+        lab_intake(client, token, intake_id=str(receipt), report_ref="TEST-PDF-0001",
+                   chart_no="T-PDF0001", patient_name="테스트PDF",
                    exam_kinds=["일반검진6종", "추가b형간염", "추가c형간염"])
         case = app.state.lab_service.snapshot()["cases"][0]
         content = TEXT + "CHOL 220 mg/dL L\nD1890 28 U/L H\n"
@@ -1332,10 +1362,13 @@ def test_blood_recovery_previous_month_duplicate_and_recheck(parts, clock):
     original = date(2026, 10, 31)
     intake = dict(chart_no="T-8800", patient_name="합성보충", received_date=original,
                   exam_kinds=["일반검진6종"], registered_by="테스트접수")
-    case_id = lab.register(**intake)
+    case_id = uuid4()
+    source_order(service.engine, case_id, "T880001", chart="T-8800", name="합성보충", day=original)
+    intake["report_ref"] = "T880001"
+    assert lab.register(**intake, intake_id=case_id) == case_id
     assert lab.register(**intake, intake_id=case_id) == case_id
     assert not lab.paper_snapshot()["rows"]
-    report = dict(report_ref="T880001", report_date=date(2026, 11, 2), rows=[], qualitative={},
+    report = dict(version=1, report_ref="T880001", report_date=date(2026, 11, 2), rows=[], qualitative={},
                   no_flagged=True, entered_by="테스트입력")
     lab.enter_result(case_id, **report)
     from app.kernel.web import UserError
@@ -1575,6 +1608,7 @@ def test_lab_same_day_pdf_cannot_take_another_receipt(parts):
         ids = [uuid4(), uuid4()]
         for case_id, kinds, ref in zip(ids, (["일반검진6종"], ["일반검진6종", "추가b형간염", "추가c형간염"]),
                                        ("TEST-PDF-OTHER", "TEST-PDF-0001")):
+            source_order(service.engine, case_id, ref, chart="T-PDF0001", name="테스트PDF", kinds=kinds)
             assert lab_intake(client, token, chart_no="T-PDF0001", patient_name="테스트PDF",
                               exam_kinds=kinds, intake_id=str(case_id), report_ref=ref).status_code == 303
         previews = []
@@ -1601,7 +1635,7 @@ def test_lab_two_sessions_failed_review_cannot_close(parts, monkeypatch):
         login(a, "reviewera")
         login(b, "reviewerb")
         ta, tb = csrf(a), csrf(b)
-        assert lab_intake(a, ta, report_ref="TEST-LAB-0101").status_code == 303
+        assert ordered_intake(a, ta).status_code == 303
         [case] = app.state.lab_service.snapshot()["cases"]
         assert lab_result(a, ta, case.id, item_name=["AST", "Hb"], item_flag=["H", "L"],
                           item_value=["52", "8"]).status_code == 303
@@ -1625,3 +1659,47 @@ def test_lab_two_sessions_failed_review_cannot_close(parts, monkeypatch):
         retry = a.post(base + "mark-critical", data=mark, follow_redirects=False)
         assert (closed.status_code, retry.status_code, app.state.lab_service.case(case.id).stage) == (
             400, 303, "CRITICAL_PENDING")
+
+
+def test_lab_late_order_repeat_manual_dates_and_reference(parts, monkeypatch):
+    app, auth, logger, service = parts
+    make_staff(auth, "laborder", ["ADMIN"])
+    with client_for(app) as client:
+        login(client, "laborder")
+        token = csrf(client)
+        first, second = uuid4(), uuid4()
+        for case_id in (first, second):
+            assert lab_intake(client, token, intake_id=str(case_id), received_date="2026-01-01").status_code == 303
+        base = f"/lab/cases/{first}/bind-order"
+        binding = {"csrf_token": token, "version": 1, "report_ref": "TEST-LAB-0101"}
+        assert client.post(base, data=binding).status_code == 422
+        assert lab_result(client, token, first, received_date="2026-01-01").status_code == 422
+        for case_id, ref in ((first, "TEST-LAB-0101"), (second, "TEST-LAB-0202")):
+            source_order(service.engine, case_id, ref, day=date(2026, 1, 1))
+        assert client.post(base, data={**binding, "report_ref": "TEST-LAB-0202"}).status_code == 422
+        assert client.post(base, data={**binding, "csrf_token": "wrong"}).status_code == 403
+        original = logger.record
+
+        def fail(**kwargs):
+            original(**kwargs)
+            if kwargs["target_type"] == "lab_order":
+                raise RuntimeError("SYNTHETIC_BIND_FAILURE")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(logger, "record", fail)
+            with pytest.raises(RuntimeError, match="SYNTHETIC_BIND_FAILURE"):
+                client.post(base, data=binding)
+        assert not app.state.lab_service.case(first).record.report_ref
+        for case_id, ref in ((first, "TEST-LAB-0101"), (second, "TEST-LAB-0202")):
+            path = f"/lab/cases/{case_id}/bind-order"
+            data = {**binding, "report_ref": ref}
+            assert client.post(path, data=data, follow_redirects=False).status_code == 303
+            assert client.post(path, data=data).status_code == 409
+        args = dict(version=2, received_date="2026-01-01")
+        assert lab_result(client, token, first, **args, report_date="2025-12-31").status_code == 422
+        assert lab_result(client, token, first, **args, exam_kinds=["일반검진9종"]).status_code == 422
+        assert lab_result(client, token, first, **args, report_ref="TEST-LAB-0202").status_code == 409
+        assert lab_result(client, token, first, **args, report_date="2026-01-01").status_code == 303
+        assert lab_result(client, token, second, **args, report_ref="TEST-LAB-0202").status_code == 303
+        assert [row.target_type for row in logs(service.engine) if row.target_type in {"lab_order", "lab_result"}] == [
+            "lab_order", "lab_order", "lab_result", "lab_result"]

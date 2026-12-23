@@ -5,6 +5,7 @@ from io import BytesIO
 import json
 import os
 import sys
+from uuid import UUID
 
 from openpyxl import Workbook
 from sqlalchemy import create_engine, text
@@ -144,8 +145,9 @@ def rehearse(engine, anchor, baseline, *, intake=INTAKE, excel=EXCEL):
         holds.extend(["취소 근거 확인", "과거 인계일 보존 불가"])
         staff = db.execute(text("SELECT id FROM staff WHERE username='backup-check'")).scalar_one()
         case = lab.register(chart_no=intake[0], patient_name="합성보충", received_date=intake[1],
-                            exam_kinds=["일반검진6종"], registered_by="backup-check")
-        lab.enter_result(case, report_ref=excel[2], report_date=excel[3],
+                            exam_kinds=["일반검진6종"], registered_by="backup-check",
+                            intake_id=UUID("00000000-0000-0000-0000-000000003002"), report_ref=ref)
+        lab.enter_result(case, version=1, report_ref=excel[2], report_date=excel[3],
                          rows=[], qualitative={}, no_flagged=True, entered_by="backup-check")
         logger.record(actor_id=staff, actor_label="backup-check", client_ip="local",
                       action="CREATE", target_type="synthetic_supplement", subjects=[intake[0]], detail_count=1)

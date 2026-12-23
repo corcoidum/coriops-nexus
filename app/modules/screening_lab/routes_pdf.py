@@ -58,6 +58,6 @@ def commit(request: Request, service: Service, token: str, acknowledged: Annotat
             service.enter_result(preview.case_id, report_ref=parsed.identity["report_ref"],
                                  report_date=parsed.report_date, rows=list(parsed.rows),
                                  qualitative=parsed.qualitative, no_flagged=not parsed.rows,
-                                 entered_by=actor.label)
+                                 version=preview.version, entered_by=actor.label)
             audit(request, "IMPORT", "lab_pdf_commit", subjects=[service.subject_of(preview.case_id)])
     return case_redirect(preview.case_id)
