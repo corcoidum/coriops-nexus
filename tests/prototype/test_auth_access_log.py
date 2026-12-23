@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from datetime import date, timedelta
 from io import BytesIO
 from itertools import permutations
@@ -2223,6 +2224,81 @@ def test_lab_unreported_alert_survives_interrupted_review_and_shift(parts, clock
         other.dispose()
 
 
+@contextmanager
+def delayed_review_rollback(other):
+    with other.begin() as db:
+        db.exec_driver_sql("""
+            CREATE FUNCTION synthetic_start_rollback() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM pg_advisory_xact_lock(6149824); RAISE EXCEPTION 'SYNTHETIC_START_FAILURE'; END; $$
+        """)
+        db.exec_driver_sql("""
+            CREATE CONSTRAINT TRIGGER synthetic_start_rollback AFTER INSERT ON access_logs
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.target_type='lab_review_start')
+            EXECUTE FUNCTION synthetic_start_rollback()
+        """)
+    try:
+        yield
+    finally:
+        with other.begin() as db:
+            db.exec_driver_sql("DROP TRIGGER synthetic_start_rollback ON access_logs")
+            db.exec_driver_sql("DROP FUNCTION synthetic_start_rollback()")
+
+
+def wait_for_review_commit(gate, pool, a, path, mark):
+    gate.exec_driver_sql("SELECT pg_advisory_xact_lock(6149824)")
+    first = pool.submit(a.post, path + "mark-critical", data=mark, follow_redirects=False)
+    deadline = time.monotonic() + 10
+    while not gate.exec_driver_sql("""
+        SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory'
+            AND objid=6149824 AND NOT granted)
+    """).scalar_one():
+        assert time.monotonic() < deadline and not first.done()
+        time.sleep(0.01)
+    return first
+
+
+def ready_for_re_review(a, b, app, other, reported):
+    ta, tb = csrf(a), csrf(b)
+    receipt = uuid4()
+    source_order(other, receipt)
+    assert lab_intake(a, ta, intake_id=str(receipt), report_ref="TEST-LAB-0101").status_code == 303
+    [case] = app.state.lab_service.snapshot()["cases"]
+    assert lab_result(a, ta, case.id, item_name=["AST", "Glu"], item_value=["52", "55"],
+                      item_flag=["H", "L"]).status_code == 303
+    path = f"/lab/cases/{case.id}/"
+    choice = {"critical_items": ["AST"]} if reported else {"no_critical": "1"}
+    assert a.post(path + "mark-critical", data={"csrf_token": ta, "version": 2, **choice},
+                  follow_redirects=False).status_code == 303
+    if reported:
+        assert a.post(path + "report-critical", data={"csrf_token": ta, "version": 3,
+                      "reported_items": ["AST"]}, follow_redirects=False).status_code == 303
+    current = 4 if reported else 3
+    mark = {"version": current, "critical_items": ["AST", "Glu"], "csrf_token": ta}
+    close = {"version": current, "csrf_token": tb}
+    assert path + "check" in b.get(f"/lab?selected_id={case.id}").text
+    before = PostgresLabStore(other).cases()
+    assert before[0].stage == "CHECK_PENDING"
+    return path, mark, close, before
+
+
+def retry_after_rollback(a, b, other, logger, path, mark, close, before):
+    current = close["version"]
+    assert PostgresLabStore(other).cases() == before
+    assert not any(r.target_type in ("lab_review_start", "lab_check") for r in logs(other))
+    assert a.post(path + "mark-critical", data=mark, follow_redirects=False).status_code == 303
+    assert b.post(path + "check", data=close).status_code == 409
+    latest = {**close, "version": current + 2}
+    assert b.post(path + "check", data=latest).status_code == 400
+    assert b.post(path + "report-critical", data={**latest, "reported_items": ["AST"]}).status_code == 422
+    assert b.post(path + "report-critical", data={**latest, "reported_items": ["AST", "Glu"]},
+                  follow_redirects=False).status_code == 303
+    assert b.post(path + "check", data={**close, "version": current + 3}, follow_redirects=False).status_code == 303
+    assert PostgresLabStore(other).cases()[0].stage == "DONE"
+    assert [r.target_type for r in logs(other) if r.target_type in ("lab_review_start", "lab_check")] == [
+        "lab_review_start", "lab_check"]
+    assert logger.verify()["ok"]
+
+
 @pytest.mark.parametrize("reported", [False, True])
 @pytest.mark.parametrize("same_app", [False, True])
 def test_lab_check_rejects_inflight_review_before_start_rollback(parts, clock, tmp_path, reported, same_app):
@@ -2237,75 +2313,106 @@ def test_lab_check_rejects_inflight_review_before_start_rollback(parts, clock, t
         with client_for(app) as a, client_for(app2) as b:
             login(a, "starting")
             login(b, "closing")
-            ta, tb = csrf(a), csrf(b)
-            assert ordered_intake(a, ta).status_code == 303
-            [case] = app.state.lab_service.snapshot()["cases"]
-            assert lab_result(a, ta, case.id, item_name=["AST", "Glu"], item_value=["52", "55"],
-                              item_flag=["H", "L"]).status_code == 303
-            path = f"/lab/cases/{case.id}/"
-            choice = {"critical_items": ["AST"]} if reported else {"no_critical": "1"}
-            assert a.post(path + "mark-critical", data={"csrf_token": ta, "version": 2, **choice},
-                          follow_redirects=False).status_code == 303
-            if reported:
-                assert a.post(path + "report-critical", data={"csrf_token": ta, "version": 3,
-                              "reported_items": ["AST"]}, follow_redirects=False).status_code == 303
-            current = 4 if reported else 3
-            mark = {"version": current, "critical_items": ["AST", "Glu"], "csrf_token": ta}
-            close = {"version": current, "csrf_token": tb}
-            assert path + "check" in b.get(f"/lab?selected_id={case.id}").text
-            before = PostgresLabStore(other).cases()
-            assert before[0].stage == "CHECK_PENDING"
-            with other.begin() as db:
-                db.exec_driver_sql("""
-                    CREATE FUNCTION synthetic_start_rollback() RETURNS trigger LANGUAGE plpgsql AS $$
-                    BEGIN PERFORM pg_advisory_xact_lock(6149824); RAISE EXCEPTION 'SYNTHETIC_START_FAILURE'; END; $$
-                """)
-                db.exec_driver_sql("""
-                    CREATE CONSTRAINT TRIGGER synthetic_start_rollback AFTER INSERT ON access_logs
-                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.target_type='lab_review_start')
-                    EXECUTE FUNCTION synthetic_start_rollback()
-                """)
-            try:
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    with other.begin() as gate:
-                        gate.exec_driver_sql("SELECT pg_advisory_xact_lock(6149824)")
-                        first = pool.submit(a.post, path + "mark-critical", data=mark, follow_redirects=False)
-                        deadline = time.monotonic() + 10
-                        while not gate.exec_driver_sql("""
-                            SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory'
-                                AND objid=6149824 AND NOT granted)
-                        """).scalar_one():
-                            assert time.monotonic() < deadline and not first.done()
-                            time.sleep(0.01)
-                        second = pool.submit(b.post, path + "check", data=close, follow_redirects=False)
-                        returned = Event()
-                        second.add_done_callback(lambda _: returned.set())
-                        # A가 보유한 행 잠금과 감사 잠금을 해제하기 전에 B가 응답해야 한다.
-                        early = returned.wait(3)
-                        assert not first.done()
-                    failure, blocked = first.result(timeout=10), second.result(timeout=10)
-                    assert (failure.status_code, blocked.status_code, early) == (500, 409, True)
-                    assert "담당자" in blocked.text and "다시 조회" in blocked.text
-            finally:
-                with other.begin() as db:
-                    db.exec_driver_sql("DROP TRIGGER synthetic_start_rollback ON access_logs")
-                    db.exec_driver_sql("DROP FUNCTION synthetic_start_rollback()")
-            assert PostgresLabStore(other).cases() == before
-            assert not any(r.target_type in ("lab_review_start", "lab_check") for r in logs(other))
-            assert a.post(path + "mark-critical", data=mark, follow_redirects=False).status_code == 303
-            assert b.post(path + "check", data=close).status_code == 409
-            latest = {**close, "version": current + 2}
-            assert b.post(path + "check", data=latest).status_code == 400
-            assert b.post(path + "report-critical", data={**latest, "reported_items": ["AST"]}).status_code == 422
-            assert b.post(path + "report-critical", data={**latest, "reported_items": ["AST", "Glu"]},
-                          follow_redirects=False).status_code == 303
-            assert b.post(path + "check", data={**close, "version": current + 3}, follow_redirects=False).status_code == 303
-            assert PostgresLabStore(other).cases()[0].stage == "DONE"
-            assert [r.target_type for r in logs(other) if r.target_type in ("lab_review_start", "lab_check")] == [
-                "lab_review_start", "lab_check"]
-            assert logger.verify()["ok"]
+            path, mark, close, before = ready_for_re_review(a, b, app, other, reported)
+            with delayed_review_rollback(other), ThreadPoolExecutor(max_workers=2) as pool:
+                with other.begin() as gate:
+                    first = wait_for_review_commit(gate, pool, a, path, mark)
+                    second = pool.submit(b.post, path + "check", data=close, follow_redirects=False)
+                    returned = Event()
+                    second.add_done_callback(lambda _: returned.set())
+                    # A가 보유한 행 잠금과 감사 잠금을 해제하기 전에 B가 응답해야 한다.
+                    early = returned.wait(3)
+                    assert not first.done()
+                failure, blocked = first.result(timeout=10), second.result(timeout=10)
+                assert (failure.status_code, blocked.status_code, early) == (500, 409, True)
+                assert "담당자" in blocked.text and "다시 조회" in blocked.text
+            retry_after_rollback(a, b, other, logger, path, mark, close, before)
     finally:
         other.dispose()
+
+
+def competing_upload(client, mode, receipt, token):
+    from pdf_helpers import pdf_bytes
+    if mode == "login":
+        return login(client, "uploader")
+    if mode in ("pdf", "denied_pdf"):
+        return client.post(f"/lab/pdf/preview/{receipt}", data={"csrf_token": token},
+                           files={"file": ("synthetic.pdf", pdf_bytes())})
+    url = "/ledger/reconcile" if mode == "reconcile" else "/ledger/import/preview"
+    data = {"ledger": "tissue", "start": "2026-11-01", "end": "2026-11-05", "csrf_token": token}
+    row = biopsy_row(date(2026, 11, 3), "TEST-U01", "T-U001", "합성미리보기")
+    return client.post(url, data=data, files={"ledger_file": ("synthetic.xlsx", period_book("tissue", [row]))})
+
+
+@pytest.mark.parametrize("reported", [False, True])
+@pytest.mark.parametrize("mode", ["control", "pdf", "import", "reconcile", "denied_pdf", "denied_excel", "login"])
+def test_lab_single_uvicorn_during_review_rollback(parts, monkeypatch, reported, mode, loopback_listener):
+    from app.kernel.access_log import LOCK_KEY
+    from uvicorn_helpers import check_once, loopback_client, loopback_server
+
+    app, auth, logger, service = parts
+    engine = service.engine
+    make_staff(auth, "starting", ["DOCTOR"])
+    make_staff(auth, "closing", ["ADMIN"])
+    make_staff(auth, "uploader", ["NURSE" if mode.startswith("denied") else "ADMIN"])
+    times = {}
+
+    def login_page(client):
+        response = client.get("/login")
+        times["login_response"] = time.monotonic_ns()
+        return response.status_code
+
+    with (loopback_server(app, times, loopback_listener) as url,
+          loopback_client(url, "starting", PASSWORD) as a, loopback_client(url, "closing", PASSWORD) as b,
+          loopback_client(url, "uploader", PASSWORD) as c, loopback_client(url) as anonymous):
+        path, mark, close, before = ready_for_re_review(a, b, app, engine, reported)
+        token = csrf(c)
+        with delayed_review_rollback(engine), ThreadPoolExecutor(max_workers=4) as pool:
+            with engine.begin() as gate:
+                first = wait_for_review_commit(gate, pool, a, path, mark)
+                times["held"] = time.monotonic_ns()
+                if mode != "control":
+                    # PDF는 서비스 잠금 직전, 다른 요청은 실제 감사 순번 잠금 대기까지 확인한다.
+                    subject = app.state.lab_service.subject_of
+                    entered = Event()
+
+                    def observe(receipt):
+                        entered.set()
+                        return subject(receipt)
+
+                    monkeypatch.setattr(app.state.lab_service, "subject_of", observe)
+                    upload = pool.submit(competing_upload, c, mode, before[0].id, token)
+                    if mode == "pdf":
+                        assert entered.wait(10)
+                    else:
+                        deadline = time.monotonic() + 10
+                        while not gate.execute(text("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory'"
+                                                    " AND objid=:key AND NOT granted)"), {"key": LOCK_KEY}).scalar_one():
+                            assert not upload.done() and time.monotonic() < deadline
+                            time.sleep(0.01)
+                    assert not upload.done()
+                    times["waiting"] = time.monotonic_ns()
+                second = pool.submit(check_once, b, path + "check", close, times)
+                probe = pool.submit(login_page, anonymous)
+                wait([second, probe], timeout=3)
+                assert not first.done()
+                times["release"] = time.monotonic_ns()
+            failure = first.result(timeout=10)
+            status, body = second.result(timeout=10)
+            assert probe.result(timeout=10) == 200
+            if mode != "control":
+                expected = 403 if mode.startswith("denied") else 200 if mode == "reconcile" else 303
+                assert upload.result(timeout=10).status_code == expected
+            stage = PostgresLabStore(engine).cases()[0].stage
+            count = sum(r.target_type == "lab_check" for r in logs(engine))
+            elapsed = {k: (v - times["held"]) // 1000 for k, v in sorted(times.items(), key=lambda e: e[1])}
+            print("UVICORN", mode, close["version"], failure.status_code, status, stage, count, elapsed)
+            assert (failure.status_code, status, stage, count) == (500, 409, "CHECK_PENDING", 0)
+            assert "담당자" in body and "다시 조회" in body
+            assert times["held"] <= times["send"] <= times["check_asgi"] < times["check_response"] < times["release"]
+            assert times["sent"] < times["release"]
+            assert times["held"] < times["login_asgi"] < times["login_response"] < times["release"]
+        retry_after_rollback(a, b, engine, logger, path, mark, close, before)
 
 
 def test_lab_check_locks_only_the_target_through_audit_and_propagates_other_db_errors(parts, monkeypatch):
