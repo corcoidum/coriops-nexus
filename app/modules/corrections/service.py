@@ -150,16 +150,16 @@ class CorrectionService:
             db.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             return self._load(db, domain, key)
 
-    def recovery_target(self, actor, domain, key, fields):
+    def recovery_version(self, actor, domain, key, request_id):
         # 다른 실제 UUID로 경로만 바꾼 제출은 잘못된 회차로 복귀시키지 않는다.
-        request_id = UUID(fields["request_id"][0])
         table = lab_cases if domain == "lab" else exams
         c = form_events.c
-        issued = select(c.id).where(c.request_id == request_id, c.phase == "ISSUED",
-                                    c.actor_id == actor.staff_id, c.operation == "STOP_" + domain,
-                                    c.targets[0].astext == str(key)).exists()
+        issued = select(c.targets[1]).where(c.request_id == request_id, c.phase == "ISSUED",
+                                           c.actor_id == actor.staff_id, c.operation == "STOP_" + domain,
+                                           c.targets[0].astext == str(key),
+                                           select(table.c.id).where(table.c.id == key).exists())
         with connection(self.engine) as db:
-            return db.scalar(select(table.c.id).where(table.c.id == key, issued)) is not None
+            return db.scalar(issued)
 
     @staticmethod
     def _binding(target, history):

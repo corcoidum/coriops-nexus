@@ -23,23 +23,29 @@ def permission(domain):
 
 @router.get("/corrections")
 def queue(request: Request):
-    require(request, "ledger.view")
-    rows = request.app.state.corrections.queue()
+    actor = require(request, "ledger.view")
+    rows = [(target, last) for target, last in request.app.state.corrections.queue()
+            if actor.can(permission(target.domain))]
     audit(request, "LIST", "correction_list", subjects=[t.chart for t, _ in rows])
-    return render(request, "corrections.html", dict(LABELS, rows=rows))
+    restricted = not any(actor.can(permission(kind)) for kind in ("lab", "exam"))
+    return render(request, "corrections.html", dict(LABELS, rows=rows, restricted=restricted))
 
 
 @router.get("/corrections/{domain}/{key}")
-def detail(request: Request, domain: Domain, key: UUID):
+def detail(request: Request, domain: Domain, key: UUID, prior: UUID | None = None):
     actor = require(request, "ledger.view")
+    require(request, permission(domain))
     service = request.app.state.corrections
+    version = service.recovery_version(actor, domain, key, prior) if prior else None
+    if prior and version is None:
+        raise UserError("이 계정과 원접수에서 제출 번호를 확인할 수 없습니다.", 409)
     target, history = service.read(domain, key)
     audit(request, "VIEW", "correction_entry", subjects=[target.chart])
-    permitted = actor.can(permission(domain))
-    choices = actions(history, actor) if permitted else []
+    choices = actions(history, actor) if not prior else []
     form = service.issue(actor, target, history) if choices else None
     return render(request, "corrections.html", dict(LABELS, target=target, history=history,
-                  permitted=permitted, choices=choices, form=form))
+                  prior=prior, prior_version=version, recorded=any(e.id == prior for e in history),
+                  choices=choices, form=form))
 
 
 @router.post("/corrections/{domain}/{key}")
@@ -60,10 +66,12 @@ def submit(request: Request, domain: Domain, key: UUID, fields: Annotated[dict, 
     except Exception:
         failure = UserError("미결 저장 여부를 확인할 수 없습니다.", 500)
     # 쓰기 트랜잭션 종료 후 실제 원접수만 재조회한다. 장애 중에는 수기 인계를 유지한다.
-    request.state.correction_failure = True
     try:
-        if service.recovery_target(actor, domain, key, fields):
-            request.state.correction_path = path
+        prior = UUID(fields["request_id"][0])
+        version = service.recovery_version(actor, domain, key, prior)
+        if version is not None:
+            request.state.correction_path = f"{path}?prior={prior}"
+            request.state.correction_ref = (key, version, prior)
     except Exception:
         pass
     raise failure from None

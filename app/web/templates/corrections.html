@@ -1,23 +1,31 @@
 {% extends "ledger_base.html" %}
 {% block title %}정정·취소 미결{% endblock %}
 {% block crumb %}정정·취소 미결{% endblock %}
-{% block footer %}<span>CoriOps Nexus · 정정·취소 미결</span><span>중지 유지 · 승인 및 해제 미제공</span>{% endblock %}
+{% block footer %}<span>CoriOps Nexus · 정정·취소 미결</span><span>승인 및 해제 미제공</span>{% endblock %}
 {% block content %}
 <div class="page-heading">
   <div><h1>정정·취소 미결</h1>
-    <p>원본은 그대로 보존합니다. 교대 인수와 재확인 후에도 중지는 유지됩니다. 위급치 검토·보고는 계속하세요.</p>
+    <p>원본은 그대로 보존합니다. 요청이 저장되면 교대 인수와 재확인 후에도 중지는 유지됩니다. 위급치 검토·보고는 계속하세요.</p>
   </div>
 </div>
-{% if target %}
+{% if restricted %}
+<p class="notice">정정·취소 대상과 사유는 업무 권한자에게 확인하세요. 수기 중지와 교대 인수를 유지하세요.</p>
+{% elif target %}
 <section class="panel detail-body">
   <h2>{{ kinds[target.kind] }} · {{ target.day }} · {{ target.chart }}</h2>
   <p class="lab-receipt">원접수 {{ target.id }} · v{{ target.version }}</p>
   <p><a class="text-link" href="{{ target.original }}">원접수 대조</a> · <a class="text-link" href="/corrections">미결 목록</a></p>
+  {% if prior %}
+  <p class="lab-receipt">기존 제출 번호 {{ prior }} · 발급 당시 v{{ prior_version }}</p>
+  <p class="notice" role="alert">{% if recorded %}해당 번호의 처리 이력이 있습니다. 재등록하지 마세요.{% else %}해당 번호의 이력을 현재 찾을 수 없습니다. 미저장으로 단정하지 말고 수기 중지를 유지하세요.{% endif %}</p>
+  {% endif %}
   {% if target.basis.flags or history %}
   <div class="notice" role="alert">
     {% for flag in target.basis.flags %}{{ reasons[flag] }} · {% endfor %}
     {% if history %}{{ actions[history[0].action] }} 미결 · {{ actions[history[-1].action] }} 기록됨{% else %}요청 미등록 · 원자료 대조 필요{% endif %}
   </div>
+  {% else %}
+  <p>현재 등록된 요청 없음 · 저장 불명 시 수기 중지 유지. 새 폼 번호는 이전 제출의 증빙이 아닙니다.</p>
   {% endif %}
   {% if target.kind == "lab" %}
   <p>원의뢰 {{ {"MATCH":"일치", "MISMATCH":"불일치", "ABSENT":"대조표 없음"}[target.basis.order] }} · 결과 {{ "수신" if target.basis.received else "미수신" }} · {{ "기존 확인 있음" if target.basis.checked else "확인 전" }}</p>
@@ -32,7 +40,7 @@
   <p class="notice" role="alert">정정·취소 요청을 저장하면 다른 대기 검체까지 전체 인계가 중지됩니다. 교대 인수와 재확인만으로는 해제되지 않습니다.</p>
   {% endif %}
   {% endif %}
-  {% if permitted and history %}
+  {% if history %}
   <h3>처리 이력</h3>
   <ol>{% for event in history %}
     <li>{{ event.created_at.astimezone(kst).strftime('%Y.%m.%d %H:%M:%S') }} · {{ event.actor_label }} · {{ actions[event.action] }} · {{ reasons[event.reason] }} · {{ evidence[event.evidence] }}
@@ -41,6 +49,13 @@
       {% for flag in event.basis.flags %}{{ reasons[flag] }} {% endfor %}
     </li>
   {% endfor %}</ol>
+  {% endif %}
+  {% if not prior %}
+  <form action="{{ target.path }}" method="get">
+    <label for="prior">내 계정의 기존 제출 번호 대조</label>
+    <input id="prior" name="prior" required autocomplete="off" maxlength="36">
+    <button class="button secondary" type="submit">기존 제출 이력 조회</button>
+  </form>
   {% endif %}
   {% if form %}
   <form action="{{ target.path }}" method="post">
@@ -57,12 +72,14 @@
     <label for="evidence">직접 대조한 근거</label>
     <select id="evidence" name="evidence" required><option value="">선택</option>{% for code in target.sources %}<option value="{{ code }}">{{ evidence[code] }}</option>{% endfor %}</select>
     <label class="check-line"><input type="checkbox" name="confirmed" value="1" required>이 원접수와 근거를 대조했습니다. 승인·해제 없이 중지 상태로 남깁니다.</label>
-    <p class="field-help lab-receipt">기록 계정 {{ actor.label }} · 요청 {{ form }}</p>
+    <p class="field-help lab-receipt">기록 계정 {{ actor.label }} · 새 폼 번호 (미제출) {{ form }}</p>
+    <p>제출 전에 장부·원접수·버전·이 번호와 작업·사유·근거 위치를 수기 중지대장에 적으세요. 무응답이면 같은 원회차에서 기존 제출 번호를 조회하세요.</p>
     <button class="button primary" type="submit">미결 이력에 기록</button>
   </form>
-  {% elif permitted %}<p>다음 직원의 교대 인수 대기 중입니다.</p>{% else %}<p>담당 권한자에게 인계하세요.</p>{% endif %}
-  <p>저장 불명 시 자동으로 재전송하지 마세요. 수기 중지대장에서 인수를 확인하고 원접수·버전·요청 번호와 권한자의 감사 기록을 대조하세요. 미저장이 확인된 경우에만 다시 요청하세요.</p>
-  <a class="button secondary" href="{{ target.path }}">같은 원접수의 미결·이력 재조회</a>
+  {% elif not prior %}<p>다음 직원의 교대 인수 대기 중입니다.</p>{% endif %}
+  {% include "correction_recovery.html" %}
+  <a class="button secondary" href="{{ target.path }}{% if prior %}?prior={{ prior }}{% endif %}">같은 원접수의 미결·이력 재조회</a>
+  {% if prior %}<a class="text-link" href="{{ target.path }}">대조 후 원접수의 요청·교대 화면으로</a>{% endif %}
 </section>
 {% else %}
 <section class="panel">

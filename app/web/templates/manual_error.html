@@ -2,12 +2,16 @@
 <html lang="ko">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>입력 확인 · CoriOps Nexus</title><link rel="stylesheet" href="/static/dashboard.css"></head>
 <body><main class="error-page"><span class="eyebrow">CORIOPS NEXUS · 합성 시연</span>
-<h1>{% if request.state.correction_failure %}처리 중지 · 미결 이력 확인{% elif request.state.lab_failure == 500 %}종결 중지 · 저장 여부 확인 필요{% else %}입력을 확인해 주세요{% endif %}</h1>
+<h1>{% if request.url.path.startswith('/corrections/') %}처리 중지 · 미결 이력 확인{% elif request.state.lab_failure == 500 %}종결 중지 · 저장 여부 확인 필요{% else %}입력을 확인해 주세요{% endif %}</h1>
 <p>{{ message }}</p>
 {% set receipt = lab_case_id or request.state.lab_case_id %}
-{% if request.state.correction_failure %}
-<p>처리를 중지하고 수기 중지대장과 교대 인수를 유지하세요. 응답이 없어도 자동 재전송하지 마세요. 원본·최신 버전·요청 번호와 권한자의 감사를 대조하고 미저장이 확인된 경우에만 다시 요청하세요.</p>
-{% if request.state.correction_path %}<a class="button primary" href="{{ request.state.correction_path }}">같은 원접수의 미결·이력 재조회</a>{% endif %}
+{% if request.url.path.startswith('/corrections/') %}
+{% include "correction_recovery.html" %}
+{% if request.state.correction_ref %}
+{% set key, version, prior = request.state.correction_ref %}
+<p class="lab-receipt">원접수 {{ key }} · 발급 당시 v{{ version }} · 기존 제출 번호 {{ prior }}</p>
+<a class="button primary" href="{{ request.state.correction_path }}">같은 원접수의 미결·이력 재조회</a>
+{% endif %}
 {% elif request.method == "POST" and request.url.path.startswith("/ledger/cases/") %}
 <p>업무를 중지하고 원접수와 수기 중지대장을 담당자와 대조하세요. 자동 재전송하지 마세요.</p>
 {% if request.state.entry_path %}<a class="button primary" href="{{ request.state.entry_path }}">같은 장부·원회차의 최신 상태 조회</a>{% endif %}

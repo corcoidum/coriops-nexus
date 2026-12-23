@@ -117,7 +117,7 @@ def test_late_mismatch_detected_without_submit_and_rollback_recovery(logged):
     try:
         failed = send(a, path, data)
         assert failed.status_code == 500 and "SYNTHETIC_STOP_FAIL" not in failed.text
-        assert "수기 중지대장" in failed.text and f'href="{path}"' in failed.text
+        assert "수기 중지대장" in failed.text and f'href="{path}?prior={data["request_id"]}"' in failed.text
         assert "요청 미등록" in a.get(path).text and str(key) in a.get("/corrections").text
         assert not events(service) and intake.state(service) == before
     finally:
@@ -184,7 +184,7 @@ def test_missing_response_after_real_commit_returns_to_saved_event(logged, monke
     with monkeypatch.context() as patch:
         patch.setattr(corrections, "submit", lose_response)
         failed = send(a, path, data)
-    assert failed.status_code == 500 and f'href="{path}"' in failed.text
+    assert failed.status_code == 500 and f'href="{path}?prior={data["request_id"]}"' in failed.text
     assert data["request_id"] in a.get(path).text
     saved = intake.state(service)
     assert send(a, path, data).status_code == 303
@@ -504,3 +504,54 @@ def test_held_completed_biopsy_preserves_readonly_details_after_takeover(logged,
         for client in (a, b, nurse):
             verify(client)
         assert source() == snapshot and len(events(service)) == 2
+
+
+@pytest.mark.parametrize("kind", ["BIOPSY", "CLO", "STOOL", "LAB"])
+def test_recovery_without_source_flags_disambiguates_old_and_new_numbers(logged, parts, clock, monkeypatch, kind):
+    a, service = logged
+    if kind == "LAB":
+        key, path = lab(a)
+    else:
+        assert send(a, intake.REGISTER, intake.intake(a, kind)).status_code == 303
+        key = intake.state(service)[0][0][0]["id"]
+        path = f"/corrections/exam/{key}"
+    auth.make_staff(parts[1], "observer", ["NURSE"])
+    corrections = a.app.state.corrections
+    assert str(key) not in a.get("/corrections").text
+    original = form(a, path, action="CANCEL", reason="DUPLICATE")
+    prior = original["request_id"]
+    link = f"{path}?prior={prior}"
+    saved = intake.state(service)
+    with monkeypatch.context() as patch:
+        patch.setattr(parts[2], "record", lambda **kwargs: None)
+        failed = send(a, path, original)
+        assert failed.status_code == 500 and f'href="{link}"' in failed.text
+    assert saved == intake.state(service) and not events(service)
+    page = a.get(link).text
+    assert prior in page and "미저장으로 단정하지" in page and 'name="request_id"' not in page
+    assert "현재 등록된 요청 없음" in page and "수기 중지대장" in page and "개인정보 책임자" in page
+    fresh = form(a, path, action="CANCEL", reason="DUPLICATE")
+    assert prior != fresh["request_id"] and "새 폼 번호 (미제출)" in a.get(path).text
+    submit = corrections.submit
+
+    def lost(*args):
+        submit(*args)
+        raise ConnectionError("SYNTHETIC_RESPONSE_LOSS")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(corrections, "submit", lost)
+        assert send(a, path, fresh).status_code == 500
+    saved = intake.state(service)
+    verified = a.get(path, params={"prior": fresh["request_id"]}).text
+    assert "해당 번호의 처리 이력이 있습니다" in verified and "재등록하지" in verified
+    assert "해당 번호의 이력을 현재 찾을 수 없습니다" in a.get(link).text
+    with intake.another(clock, "observer") as nurse, intake.another(clock, "secondshift") as b:
+        with auth.client_for(a.app) as expired:
+            bad = [expired.post(path, data=original), send(nurse, path, original), nurse.get(path), nurse.get(link),
+                   a.post(path, data={**original, "csrf_token": "wrong"}), b.get(link), send(b, path, original)]
+        for reply in bad:
+            assert reply.status_code in (401, 403, 409)
+            assert "수기 중지대장" in reply.text and "별도 보고" in reply.text
+            assert all(v not in reply.text for v in (str(key), prior, fresh["request_id"], "중복 의심", path))
+        assert all(v not in nurse.get("/corrections").text for v in (str(key), "중복 의심", prior))
+    assert saved == intake.state(service) and len(events(service)) == 1
