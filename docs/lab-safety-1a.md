@@ -18,6 +18,15 @@
 | 선택과 보고 변경 | 이전 화면의 버전 검사 없음 | Hb만 1건 보고한 v4를 v2에서 종결하면 409. AST 추가 후 2건 전체 재보고 전 종결 불가. 두 보고 이력 보존 |
 | 독립 앱·DB 연결 2개의 동시 검토 | — | 같은 v2에서 303 한 건과 409 한 건, 감사와 업무 이력 각 한 건 |
 
+## 교대 시 종결 중지와 보류
+
+`476f1088`에서는 명시적 보류 요청이 404였고 PDF의 검사일을 장부 날짜로 받아 저장할 수 있었다. [수기 중지대장 두 양식과 복구 절차](lab-handover.md)를 따른다. 합성 시험의 변경 순서는 날짜 출처 분리, 보류 영속화와 종결 차단, 복원본 검증이다.
+
+- 500·무응답을 미저장으로 단정하지 않는다. 인수 확인 전까지 종결을 멈추고 독립 원본·최신 회차·검토 이력·권한자 감사 기록을 대조한다. 시작 기록이 없다고 확인한 뒤에만 재제출한다. 시작만 저장됐다면 기존 미결에서 재개한다.
+- 기존 `lab.critical_mark` 권한자가 수신한 결과의 시작 불명, 실제 정정 요청, 확인 후 추가·정정 회신을 등록할 수 있다. 잘못된 입력 거부만으로는 보류하지 않는다. 최신 버전 조건부 변경과 `lab_holds` 추가, `lab_hold` 감사는 함께 커밋한다. 종결이 먼저 확정되면 구버전 보류도 거절하므로 완료 상태를 다시 조회해 등록한다.
+- 보류는 회차당 한 건이며 원기록·확인 시각과 검토·보고 이력은 그대로다. 미보고·재검토 경고를 유지하고 모든 보류는 별도 목록에서 조회한다. 건수를 서로 합산하지 않는다. 완료된 건은 최종 근거로 쓰지 않는다. 재확정·보고도 보류를 풀지 않는다. 정정 편집·승인·해제는 제공하지 않는다.
+- L18에 따라 장부와 수기 대조 날짜는 원의뢰의 원내 접수일이다. 합성 PDF는 `CLINIC_RECEIVED_DATE`, `원내접수일`, `원내 접수일`만 원내 날짜로 인정한다. 일반 접수일·검사일·수탁기관 접수일로 대신하지 않는다. 다음 날 수탁해도 원본을 고치지 않고, 날짜 출처가 모호하면 PDF를 보류한 뒤 독립 원의뢰와 수기로 대조한다.
+
 ## 처리 경계
 
 - 합성 원의뢰 표 `lab_orders`는 앱이 작성하지 않는다. 회차 UUID와 씨젠 접수번호는 각각 유일하다. 합성 시험의 원의뢰 작성자는 접수 또는 결과 입력과 독립적으로 UUID·차트·성명·접수일·분류 집합·번호를 제공한다. 실제 연계 수단은 미구현이다. 결과지에서 원의뢰를 생성하지 않는다.
@@ -54,12 +63,13 @@ PDF의 파일 읽기·추출·조회·감사를 FastAPI 동기 경로에서 실�
 
 **한계** — NOWAIT는 대상 행 잠금을 시도할 때 충돌한 요청을 거부한다. 네트워크 지연, 작업 스레드·DB 연결 고갈 등으로 시작 롤백 이후에야 행에 도달한 모든 요청을 판별하지 않는다. 클라이언트 연결 종료는 서버 작업의 취소를 보장하지 않는다. 감사가 커밋된 뒤 응답을 받지 못한 경우에는 새로 조회해 상태를 대조한다.
 
-[복원 시험](backup-rehearsal.md#혈액-회차별-복원-대조)은 재검토 시작 직후 중단한 건도 포함한다. 0007의 기존 JSONB 이력을 사용하며 별도 이관과 권한 추가는 없다. 재검토 미결을 이해하지 못하는 구버전 앱과 혼용하지 않는다.
+[복원 시험](backup-rehearsal.md#혈액-회차별-복원-대조)은 재검토 시작 직후 중단한 건도 포함한다. 재검토는 0007의 JSONB 이력을 사용한다. 회차 보류는 별도 표에 두며 재검토의 마지막 사건을 바꾸지 않는다. 재검토 미결을 이해하지 못하는 구버전 앱과 혼용하지 않는다.
 
 ## 이관과 복구
 
-- 단일 계보 `0005_lab_cases → 0006_export_actor → 0007_lab_safety`. 준비는 빈 DB와 각 버전의 정확한 표 목록만 허용한다. 기동은 0007과 원의뢰 조회 전용 앱 역할을 요구한다. 복원 리허설에서 시험용 표 포함 22개 표 및 10개 보호 트리거를 확인한다.
+- 단일 계보 `0005_lab_cases → 0006_export_actor → 0007_lab_safety → 0008_lab_holds`. 준비는 빈 DB와 각 버전의 정확한 표 목록만 허용한다. 기동은 0008과 원의뢰 조회 전용·보류 조회 및 추가 전용 앱 역할을 요구한다. 복원 리허설에서 시험용 표 포함 23개 표 및 12개 보호 트리거를 확인한다.
 - 과거 검토자를 추정하지 않는다. 검토 근거 없는 기존 확인 건은 정정 검토 전 보류한다. 기존 미보고 위급 알림은 유지한다. 미검토 건의 구버전 표기·보고는 재검토 시 이력에 보존한다. 기존 결과가 없는 건은 별도 원의뢰가 있어야 입력할 수 있다.
+- 0008은 기존 행에 보류를 추정하지 않는다. 보류가 있으면 0007로의 downgrade를 거부한다. 보류를 인식하지 못하는 앱을 혼용하지 않는다. 별도 Draft #30의 `0008_form_events`는 통합 전에 이 계보 다음으로 재정렬하고 기동·권한·복원 시험을 다시 맞춰야 한다.
 - 0006 downgrade는 원의뢰와 검토 이력을 제거한다. 폐기 가능한 시험 DB에만 사용한다. 복구는 쓰기를 중단한 뒤 별도 격리 환경에 검증한 사본을 복원하고 전환 후 접수·결과·검토·보고·감사까지 독립 대조한다. 미해결이면 엑셀을 유지한다.
 - 대표님 미결은 [Q25·Q26](open-questions.md)이다. 실제 PDF·원의뢰 공급, 원내 Windows·네트워크·권한 운영, 의료 정책·법적 적합성은 검증하지 않았다.
 
@@ -78,7 +88,7 @@ trap 'compose_lab down -v --rmi local' EXIT
 compose_lab build test
 compose_lab run --rm test python -m pyflakes app tests migrations scripts
 compose_lab run --rm test python scripts/gen_docs.py --check
-compose_lab run --rm test python -m pytest -q -s tests/prototype/test_auth_access_log.py -k 'single_uvicorn or preview_audit_commit_failure or check_rejects_inflight or re_review_commit_race'
+compose_lab run --rm test python -m pytest -q -s tests/prototype/test_auth_access_log.py -k 'hold or date_requires_clinic or single_uvicorn or preview_audit_commit_failure or check_rejects_inflight or re_review_commit_race'
 compose_lab run --rm test python -m pytest -q tests/prototype/test_auth_access_log.py -k 'lab or pdf or blood'
 compose_lab run --rm test python -m pytest -q
 python scripts/ledger_smoke.py
