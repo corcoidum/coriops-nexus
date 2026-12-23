@@ -189,3 +189,38 @@ def test_optional_summary_is_excluded_but_real_duplicate_columns_block(logged, r
         assert (COMMIT in page.text) == (path == PREVIEW)
     safety.intake.send(client, COMMIT, dict(token=import_token(page)))
     assert service._store.imports()[0].sheet_counts == {f"시트 {2 if reverse else 1}": 1}
+
+
+def test_visible_targets_follow_the_selected_form_and_batch(logged):
+    client, service = logged
+    def issue(*records):
+        content = excel(("합성내부시트", BIOPSY_HEADERS, records))
+        page = upload(client, content)
+        token = import_token(page)
+        details = page.context["preview"]
+        again = safety.intake.send(client, safety.REVIEW, dict(token=token))
+        for response in (page, again):
+            assert response.status_code == 200 and "기간 대조와 무관하게 파일 전체" in response.text
+            assert "조직검체 장부" in response.text and "시트 1 2행" in response.text
+            assert details["reference"] in response.text and details["reference"] not in token
+            assert all(marker not in response.text for marker in ("합성내부시트", "합성대조", "T-68", "합성.xlsx"))
+            assert details["reference"] not in response.text.split("</title>")[0]
+            assert response.context["preview"]["destinations"] == details["destinations"]
+        return token, details
+
+    first, a = issue(row(chart="T-6801"))
+    second, b = issue(row(chart="T-6811"))
+    other = row(chart="T-6901")
+    _, c = issue(other)
+    earlier = row(chart="T-6808")
+    earlier[0] = earlier[6] = earlier[13] = DAY.replace(month=8)
+    _, multi = issue(earlier, other)
+    assert len({m["reference"] for m in (a, b, c, multi)}) == 4
+    assert len({m["destinations"][0][-1] for m in (a, b, c)}) == 3
+    assert multi["earliest"] == earlier[0] and multi["latest"] == DAY
+    assert multi["destinations"][1][2:] == (3, DAY, c["destinations"][0][-1])
+    safety.intake.send(client, COMMIT, dict(token=second))
+    saved = state(service)
+    assert len(saved[0]) == len(saved[2]) == len(saved[-1]) == 1 and first != second
+    assert saved[2][0]["id"].replace("-", "").startswith(b["reference"])
+    assert service._store.entries()[0].chart_no == "T-6811"

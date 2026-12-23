@@ -12,7 +12,7 @@ from collections import Counter, defaultdict
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
-from hashlib import sha256
+from hashlib import blake2s, sha256
 import json
 import os
 from pathlib import Path
@@ -117,6 +117,7 @@ class Alert:
 
 @dataclass
 class _Preview:
+    batch_id: UUID
     owner: str
     expires_at: datetime
     targets: dict
@@ -162,6 +163,7 @@ class ManualDashboardService:
         self._preview_lock = RLock()
         self._previews: dict[bytes, _Preview] = {}
         self._confirming: set[bytes] = set()
+        self._marker_key = secrets.token_bytes(32)
         self._store = store if store is not None else MemoryStore()
         # 규칙·할 일(Stage B). 저장은 커널 실행기가, 후보 계산은 이 모듈의 rules.py가 맡는다.
         if task_store is None:
@@ -1071,11 +1073,23 @@ class ManualDashboardService:
         """조회 전용 경로는 저장용 발급·예약에 접근하지 않는다."""
         return self._import_state(self._read_excel(data, ledger))[0]
 
+    def _target_marker(self, chart: str) -> str:
+        # 끝 두 자가 같거나 차트가 짧아도 구별한다. 재시작 후에는 같은 표식을 재사용하지 않는다.
+        suffix = chart[-2:] if len(chart) > 2 else ""
+        tag = blake2s(chart.encode(), key=self._marker_key, digest_size=4).hexdigest()
+        return f"••{suffix} · {tag}"
+
     @contextmanager
     def issuing_import(self, data: bytes, ledger: str, owner: str):
         parsed = self._read_excel(data, ledger)
         summary, rows, targets = self._import_state(parsed)
         token = secrets.token_urlsafe(32)
+        batch_id = uuid4()
+        if owner and rows and not summary["blocked"]:
+            days = [row.exam_date for row in rows]
+            summary.update(reference=batch_id.hex[:12], earliest=min(days), latest=max(days),
+                           destinations=[(self._config.kind_ledger(r.kind)["label"], r.sheet, r.row,
+                                          r.exam_date, self._target_marker(r.chart_no)) for r in rows])
         # 감사 COMMIT과 화면 생성까지 성공한 뒤에만 공개한다. 기존 폼은 교체하지 않는다.
         yield token, summary
         if owner and (summary["blocked"] or not rows):
@@ -1086,7 +1100,7 @@ class ManualDashboardService:
             if len(self._previews) >= self._security.maximum_previews:
                 raise DashboardError("미리보기 한도에 도달했습니다. 만료 후 다시 대조하세요.", 409)
             expires = now + timedelta(minutes=self._security.preview_ttl_minutes)
-            self._previews[sha256(token.encode()).digest()] = _Preview(owner, expires, targets, parsed, summary, rows)
+            self._previews[sha256(token.encode()).digest()] = _Preview(batch_id, owner, expires, targets, parsed, summary, rows)
 
     def preview_import(self, data: bytes, ledger: str = "") -> str:
         """HTTP 발급과 분리된 내부 합성 시험용."""
@@ -1162,7 +1176,7 @@ class ManualDashboardService:
         digest = sha256(json.dumps(sorted((d.normalized() for d in preview.new_rows), key=repr), default=str,
                                    ensure_ascii=False).encode()).hexdigest()
         now = self._clock.now()
-        batch = ImportBatch(uuid4(), now, digest, accepted=len(preview.new_rows),
+        batch = ImportBatch(preview.batch_id, now, digest, accepted=len(preview.new_rows),
                             skipped=preview.summary["issue_total"],
                             sheet_counts={s["sheet"]: s["counts"]["new"] for s in preview.summary["sheets"]})
         rows = [LedgerEntry(
