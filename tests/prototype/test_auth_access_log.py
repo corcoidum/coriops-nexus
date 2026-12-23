@@ -1563,3 +1563,65 @@ def test_ambiguous_result_is_one_unconfirmed_row_even_outside_recent(parts, clea
                 assert listing.status_code == 403 and str(record.id) not in listing.text
     assert any(r.action == "LOG_VIEW" and r.target_type == "unconfirmed_exports" for r in logs(clean))
     assert logger.verify()["ok"]
+
+
+def test_lab_same_day_pdf_cannot_take_another_receipt(parts):
+    from pdf_helpers import pdf_bytes
+    app, auth, _, service = parts
+    make_staff(auth, "pairlab", ["ADMIN"])
+    with client_for(app) as client:
+        login(client, "pairlab")
+        token = csrf(client)
+        ids = [uuid4(), uuid4()]
+        for case_id, kinds, ref in zip(ids, (["일반검진6종"], ["일반검진6종", "추가b형간염", "추가c형간염"]),
+                                       ("TEST-PDF-OTHER", "TEST-PDF-0001")):
+            assert lab_intake(client, token, chart_no="T-PDF0001", patient_name="테스트PDF",
+                              exam_kinds=kinds, intake_id=str(case_id), report_ref=ref).status_code == 303
+        previews = []
+        for case_id in ids:
+            response = client.post(f"/lab/pdf/preview/{case_id}", data={"csrf_token": token},
+                                   files={"file": ("synthetic.pdf", pdf_bytes())}, follow_redirects=False)
+            previews.append(response.headers["location"])
+        visible = ["/lab/pdf/commit/" in client.get(path).text for path in previews]
+        responses = [client.post(path.replace("/preview/", "/commit/"),
+                     data={"csrf_token": token, "acknowledged": "1"}, follow_redirects=False).status_code
+                     for path in previews]
+        with service.engine.connect() as db:
+            received = dict(db.exec_driver_sql("SELECT id, result_received FROM lab_cases").all())
+        assert (visible, responses, [received[i] for i in ids]) == ([False, True], [422, 303], [False, True])
+        assert sum(row.target_type == "lab_pdf_commit" for row in logs(service.engine)) == 1
+
+
+def test_lab_two_sessions_failed_review_cannot_close(parts, monkeypatch):
+    app, auth, logger, service = parts
+    make_staff(auth, "reviewera", ["DOCTOR"])
+    make_staff(auth, "reviewerb", ["ADMIN"])
+    with TestClient(app, base_url="https://testserver", client=OFFICE_PC, raise_server_exceptions=False) as a, \
+            client_for(app) as b:
+        login(a, "reviewera")
+        login(b, "reviewerb")
+        ta, tb = csrf(a), csrf(b)
+        assert lab_intake(a, ta, report_ref="TEST-LAB-0101").status_code == 303
+        [case] = app.state.lab_service.snapshot()["cases"]
+        assert lab_result(a, ta, case.id, item_name=["AST", "Hb"], item_flag=["H", "L"],
+                          item_value=["52", "8"]).status_code == 303
+        base = f"/lab/cases/{case.id}/"
+        mark = {"csrf_token": ta, "version": 2, "critical_items": ["Hb"]}
+        check = {"csrf_token": tb, "version": 2}
+        original = logger.record
+
+        def fail(**kwargs):
+            original(**kwargs)
+            if kwargs["target_type"] == "lab_critical_mark":
+                raise RuntimeError("SYNTHETIC_AUDIT_FAILURE")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(logger, "record", fail)
+            assert a.post(base + "mark-critical", data=mark, follow_redirects=False).status_code == 500
+        with service.engine.connect() as db:
+            assert db.exec_driver_sql("SELECT version, critical_marked_at FROM lab_cases").one() == (2, None)
+        assert not any(row.target_type == "lab_critical_mark" for row in logs(service.engine))
+        closed = b.post(base + "check", data=check, follow_redirects=False)
+        retry = a.post(base + "mark-critical", data=mark, follow_redirects=False)
+        assert (closed.status_code, retry.status_code, app.state.lab_service.case(case.id).stage) == (
+            400, 303, "CRITICAL_PENDING")
