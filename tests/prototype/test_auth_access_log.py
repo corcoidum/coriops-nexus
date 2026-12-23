@@ -1921,3 +1921,48 @@ def test_lab_wrong_source_cannot_bind_later(parts, mismatch):
             "csrf_token": token, "version": 1, "report_ref": "TEST-LAB-0101"}).status_code == 422
         assert app.state.lab_service.case(receipt) == original
         assert not any(row.target_type == "lab_order" for row in logs(service.engine))
+
+
+@pytest.mark.parametrize("delimiter, extra, valid", [
+    (":", "INTAKE_ID: {wrong}", False),
+    (":", "회차：{wrong}", False),
+    (":", "검사분류: 일반검진9종", False),
+    (":", "회차: {wrong}\n분류: 일반검진9종", False),
+    (":", "검사분류： 일반검진9종", False),
+    (":", "INTAKE_ID：{wrong}\nEXAM_KINDS：일반검진9종", False),
+    (":", "회차: {receipt}\nINTAKE_ID：{wrong}", False),
+    (":", "분류： 일반검진9종\nEXAM_KINDS: 일반검진6종", False),
+    (":", "회차 {wrong}", False),
+    (":", "EXAM_KINDS =", False),
+    (":", "회차：", False),
+    (":", "INTAKE_ID: {receipt}\n검사분류：일반검진6종", True),
+    ("：", "회차：{receipt}\n분류：일반검진6종", True),
+])
+def test_lab_pdf_explicit_headers_through_worker(parts, delimiter, extra, valid):
+    from pdf_helpers import TEXT, pdf_bytes
+    app, auth, logger, service = parts
+    make_staff(auth, "pdfheader", ["ADMIN"])
+    receipt, wrong = uuid4(), uuid4()
+    source_order(service.engine, receipt)
+    content = (TEXT.split("HBsAg")[0].replace("T-PDF0001", "T-L0101").replace("테스트PDF", "테스트혈액")
+               .replace("TEST-PDF-0001", "TEST-LAB-0101").replace(":", delimiter)
+               + extra.format(receipt=receipt, wrong=wrong))
+    with client_for(app) as client:
+        login(client, "pdfheader")
+        token = csrf(client)
+        assert lab_intake(client, token, intake_id=str(receipt), report_ref="TEST-LAB-0101").status_code == 303
+        before = app.state.lab_service.case(receipt)
+        response = client.post(f"/lab/pdf/preview/{receipt}", data={"csrf_token": token},
+                               files={"file": ("synthetic.pdf", pdf_bytes(content))}, follow_redirects=False)
+        path = response.headers["location"]
+        page = client.get(path).text
+        saved = client.post(path.replace("/preview/", "/commit/"), data={"csrf_token": token, "acknowledged": "1"},
+                            follow_redirects=False)
+        assert ("/lab/pdf/commit/" in page, saved.status_code) == (valid, 303 if valid else 422)
+        assert str(wrong) not in page + saved.text and "일반검진9종" not in page + saved.text
+        if valid:
+            assert app.state.lab_service.case(receipt).record.received
+        else:
+            assert app.state.lab_service.case(receipt) == before
+        assert sum(r.target_type == "lab_pdf_commit" for r in logs(service.engine)) == int(valid)
+        assert logger.verify()["ok"]

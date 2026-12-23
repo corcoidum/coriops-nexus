@@ -42,6 +42,9 @@ def parse_text(content: str) -> ParsedResult:
     policy = load_policy()
     headers = {alias: key for key, aliases in config["headers"].items() for alias in aliases}
     headers.update({alias: key for key, aliases in config["optional_headers"].items() for alias in aliases})
+    # 값·검사 항목은 그대로 두고 알려진 헤더의 구분자만 동일하게 해석한다.
+    header = re.compile(r"(?<!\w)((?ai:" + "|".join(map(re.escape, headers)) + r"))(?!\w)")
+    headers = {alias.casefold(): field for alias, field in headers.items()}
     names = {name.casefold(): name for name in (*policy.item_names, *policy.qualitative_names)}
     names.update({code.casefold(): name for code, name in config["insurance_codes"].items()})
     identity: dict[str, str] = {}
@@ -54,13 +57,18 @@ def parse_text(content: str) -> ParsedResult:
         match = re.fullmatch(r"([A-Za-z][A-Za-z0-9_-]*)\s*:?\s+(.+)", line)
         name = names.get(match[1].casefold()) if match else None
         # 등록 항목 끝의 판정만 아래에서 검증한다. 다른 열·머리글에 섞인 독립 H/L은 추측하지 않는다.
-        tokens = line.replace(":", " ").split()
+        tokens = line.replace(":", " ").replace("：", " ").split()
         if {"H", "L"}.intersection(tokens[:-1] if name else tokens):
             issues.append("배치를 해석할 수 없는 H/L 항목이 있습니다.")
-        key, delimiter, value = line.partition(":")
-        if delimiter and key.strip() in headers:
-            field = headers[key.strip()]
-            value = value.strip()
+        label = header.search(line)
+        if label:
+            body = line[label.end():].lstrip()
+            if (label.start() or not body.startswith((":", "：")) or not body[1:].strip()
+                    or header.search(body)):
+                issues.append("식별정보 머리글과 값의 배치를 확인해 주세요.")
+                continue
+            field = headers[label[1].casefold()]
+            value = body[1:].strip()
             if field in identity and identity[field] != value:
                 issues.append("서로 다른 식별정보가 함께 있습니다.")
             identity[field] = value
