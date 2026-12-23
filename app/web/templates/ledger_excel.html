@@ -67,6 +67,7 @@
     {% endif %}
     {% if preview %}
     <section class="panel preview-panel" aria-labelledby="preview-title">
+      {% if preview.other_sheets %}<p class="table-footer">읽지 않은 시트: {{ preview.other_sheets|join(', ') }}</p>{% endif %}
       {% if reconciling %}
       <div class="panel-header"><div>
         <h2 id="preview-title">{{ preview.label }} 기간 대조 · 저장 없음</h2>
@@ -87,8 +88,8 @@
         <h2 id="preview-title">{{ "저장용 가져오기 · 발급 시점 분류" if saving else "파일 미리보기 · 저장 없음" }}</h2>
         <p>시트 번호는 워크시트 순서입니다. 차이 행은 덮어쓰지 않습니다. 중복은 첫 행도 포함합니다.</p>
       </div><a class="button secondary" href="/ledger/excel">다시 대조</a></div>
-      {% if preview.blocked %}<p class="alert-text danger" role="alert">파일 전체 저장 보류 · 아래 항목을 원접수와 확인하고 다시 대조하세요.</p>
       {% if preview.pending_total %}<p>DB 대조 보류 {{ preview.pending_total }}건 · 원장부에서 확인하세요.</p>{% endif %}
+      {% if preview.blocked %}<p class="alert-text danger" role="alert">파일 전체 저장 보류 · 아래 항목을 원접수와 확인하고 다시 대조하세요.</p>
       {% elif not preview.new_total %}<p class="alert-chip">새로 저장할 행 없음</p>
       {% elif saving %}
       <h3 class="preview-sub">대조 번호 {{ preview.reference }}</h3>
@@ -113,7 +114,6 @@
       <div class="table-scroll"><table><thead><tr><th>시트</th><th>{{ "엑셀에만" if reconciling else "신규" }}</th><th>동일</th><th>차이</th><th>{{ "중복(첫 행 포함)" if reconciling else "중복" }}</th><th>제외</th>{% if reconciling %}<th>범위 밖</th><th>형식 오류(항목)</th>{% endif %}<th>결과 검토</th><th>저장하지 않는 열</th></tr></thead><tbody>
         {% for sheet in preview.sheets %}<tr><td>{{ sheet.sheet }}{% if sheet.skipped %} <span class="alert-chip danger">건너뜀</span>{% endif %}</td><td>{{ sheet.counts.new }}</td><td>{{ sheet.counts.same }}</td><td>{{ sheet.counts.different }}</td><td>{{ sheet.counts.duplicates }}</td><td>{{ sheet.counts.invalid }}</td>{% if reconciling %}<td>{{ sheet.counts.outside }}</td><td>{{ sheet.counts.errors }}</td>{% endif %}<td>{{ sheet.review }}</td><td class="cell-sub">{% if reconciling %}무시 {{ sheet.ignored_headers|length }}열 · 미확인 {{ sheet.unknown_headers|length }}열{% else %}{{ (sheet.ignored_headers + sheet.unknown_headers)|join(', ') or '—' }}{% endif %}</td></tr>{% endfor %}
       </tbody></table></div>
-      {% if preview.other_sheets %}<p class="table-footer">읽지 않은 시트: {{ preview.other_sheets|join(', ') }}</p>{% endif %}
 
       {% if preview.differences %}<h3 class="preview-sub">DB와 다른 행 {{ preview.difference_total }}건</h3>
       <div class="table-scroll"><table><thead><tr><th>시트·행</th>{% if reconciling %}<th>차트번호</th><th>대상</th>{% endif %}<th>다른 항목</th></tr></thead><tbody>

@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from io import BytesIO
+from itertools import chain
 from pathlib import Path
 import re
 import zipfile
@@ -44,17 +45,19 @@ ISSUE_LABELS = {
     "INVALID_REQUIRED": "필수 값 형식 오류(가져오지 않음)",
     "NAME_MISMATCH": "같은 차트번호에 다른 이름(가져오지 않음)",
     "IDENTITY_MISMATCH": "접수번호는 같지만 환자·검사 정보가 다름(가져오지 않음)",
-    "MISSING_HEADER": "필수 열 없음(시트 전체 건너뜀)",
+    "MISSING_HEADER": "첫 행에 필수 열 없음(시트 전체 건너뜀)",
+    "UNASSIGNED_SHEET": "장부 또는 머리글 위치 불명 · 원본의 시트 종류와 첫 행 머리글을 수정하세요",
+    "HEADER_VARIANT": "등록되지 않은 열 표기 · 원본 첫 행의 공백과 대소문자를 확인하세요",
     "TOO_MANY_ROWS": "행 수 초과(시트 전체 건너뜀)",
     "UNNAMED_COLUMN": "머리글 없는 열에 값이 있음 · 원본 확인 필요",
     "REVIEW_SYDNEY": "위내시경 Sydney 표기 외 특이소견은 원본 수동 확인 필요",
-    "WRONG_RESULT_HEADER": "선택한 장부의 결과 열이 아님",
+    "WRONG_RESULT_HEADER": "선택한 장부의 결과 열이 아님 · 원본의 첫 행을 확인하세요",
     "DUPLICATE_REVIEW": "같은 키의 모든 행 대조 보류 · 원본과 정정본 확인 필요",
     "REVIEW_RESULT": "결과·특이소견 표기 확인 필요",
     "OUTSIDE": "검사일이 선택 기간 밖임",
     "UNREADABLE_CELL": "수식 또는 오류 셀 확인 필요 · 접수번호는 문자나 숫자만 사용하세요",
     "DUPLICATE_HEADER": "같은 항목의 열이 여러 개임",
-    "OTHER_LEDGER": "선택한 장부와 열 구성이 다름",
+    "OTHER_LEDGER": "선택한 장부와 열 구성이 다름 · 원본의 첫 행을 확인하세요",
     "INCOMPLETE_HEADER": "대조할 열 없음",
     "AMBIGUOUS": "DB 후보가 여러 개이거나 이미 대조·보류된 건 · 원본 확인 필요",
     "MIXED_IDENTITY": "번호 또는 검사종류가 비어 별도 회차인지 불명확함",
@@ -249,10 +252,16 @@ def _int(value, low: int, high: int) -> int | None:
     return number
 
 
+def _header_key(value: str) -> str:
+    """충돌 탐지 전용. 실제 열 배정에는 등록된 별칭만 사용한다."""
+    return "".join(value.split()).casefold()
+
+
 class LedgerReader:
     def __init__(self, config: LedgerAppConfig, codebook: ResultCodeBook):
         self.config = config
         self.codebook = codebook
+        self._risk_fields = {_header_key(k): v for k, v in config.header_to_field().items()}
 
     def read(self, data: bytes, today: date, kind: str | None = None, *,
              period: tuple[date, date] | None = None) -> ParsedWorkbook:
@@ -273,8 +282,8 @@ class LedgerReader:
                     result.other_sheets.append(label)
                     continue
                 sheet_kind = kind or named_kind
-                sheet = None if sheet_kind is None else self._read_sheet(
-                    worksheet, label, sheet_kind, today, result.issues,
+                sheet = self._read_sheet(
+                    worksheet, label, sheet_kind or "", today, result.issues,
                     optional=kind is not None and not period, period=period, named_kind=named_kind)
                 if sheet is None:
                     result.other_sheets.append(label)
@@ -286,12 +295,42 @@ class LedgerReader:
             workbook.close()
         if period and not result.sheets:
             raise WorkbookError("선택한 장부와 일치하는 시트가 없습니다. 장부와 파일을 확인해 주세요.")
-        if not result.sheets:
+        if not any(s.kind for s in result.sheets):
             if kind:
                 raise WorkbookError("필수 열(검사일·차트번호·수진자명)이 있는 시트를 찾지 못했습니다. 첫 줄의 열 이름을 확인해 주세요.")
             raise WorkbookError("Biopsy·CLO·Stool 시트를 찾지 못했습니다. 시트 이름을 확인하거나 장부 종류를 골라 주세요.")
         self._check_names_in_file(result)
         return result
+
+    def _check_summary(self, sheet, header, rows, issues) -> SheetResult | None:
+        """제목·빈 행 뒤에 업무 표가 있으면 자동으로 옮겨 읽지 않고 파일 전체를 보류한다."""
+        date_summary = False
+        for position, values in enumerate(chain([header], ([c.value for c in row] for row in rows)), 1):
+            if position - 1 > self.config.max_rows_per_sheet:
+                issues.append(Issue(sheet.sheet, 0, "TOO_MANY_ROWS"))
+                break
+            content = [value for value in values if _text(value)]
+            if not content:
+                continue
+            fields = {self._risk_fields.get(_header_key(_text(value))) for value in content}
+            if fields == {"exam_date"}:
+                date_summary = True
+                continue
+            if fields == {None}:
+                if len(content) == 1:
+                    continue
+                if date_summary:
+                    try:
+                        if all(_date(value) for value in content):
+                            continue
+                    except ValueError:
+                        pass
+            issues.append(Issue(sheet.sheet, position, "UNASSIGNED_SHEET"))
+            break
+        else:
+            return None
+        sheet.skipped = True
+        return sheet
 
     def _read_sheet(self, worksheet, label: str, kind: str, today: date, issues: list[Issue],
                     optional: bool = False, period: tuple[date, date] | None = None,
@@ -303,45 +342,46 @@ class LedgerReader:
         header = [_text(cell.value) for cell in next(rows, ())]
         mapping = self.config.header_to_field()
         columns: dict[int, str] = {}
-        duplicates = []
+        seen: set[str] = set()
+        warnings = []
         for index, name in enumerate(header):
             if not name:
                 continue
+            risk = self._risk_fields.get(_header_key(name))
+            if risk:
+                if risk in seen:
+                    warnings.append(Issue(label, 0, "DUPLICATE_HEADER", FIELD_LABELS[risk]))
+                seen.add(risk)
+                if name not in mapping:
+                    warnings.append(Issue(label, 0, "HEADER_VARIANT", f"{get_column_letter(index + 1)}열"))
             if name in self.config.ignored_headers:
                 sheet.ignored_headers.append(name)
             elif name in mapping:
-                if mapping[name] in columns.values():
-                    duplicates.append(Issue(sheet.sheet, 0, "DUPLICATE_HEADER", FIELD_LABELS[mapping[name]]))
-                    sheet.skipped = True
                 columns[index] = mapping[name]
             else:
                 sheet.unknown_headers.append(f"{get_column_letter(index + 1)}열")
         present = set(columns.values())
         missing = [FIELD_LABELS[f] for f in self.config.required_fields if f not in present]
-        # 손상된 타 장부를 단순 요약으로 제외하면 다른 시트만 저장될 수 있다.
-        # 값이나 결과의 의미를 추정하지 않는다. 일반 별칭과 기존 단축 장부는 유지한다.
+        # 이름이 불명확한 탭도 장부 단서나 밀린 머리글이 있으면 요약으로 버리지 않는다.
+        if not kind or (optional and not named_kind and missing and not seen - {"exam_date"}):
+            return self._check_summary(sheet, header, rows, issues)
         tissue_fields = {"procedure_type", "site", "specimen_count", "sydney"}
+        result_owners = {"조직검사결과": "BIOPSY", "CLO결과": "CLO"}
+        keys = {_header_key(name) for name in header}
+        owners = {owner for title, owner in result_owners.items() if _header_key(title) in keys}
         if ((named_kind and named_kind != kind)
-                or (kind != "BIOPSY" and present & tissue_fields)
-                or (period and kind == "CLO" and present - {*self.config.required_fields, "sex", "result"})):
-            issues.append(Issue(sheet.sheet, 0, "OTHER_LEDGER"))
+                or (kind != "BIOPSY" and seen & tissue_fields)
+                or (period and kind == "CLO" and seen - {*self.config.required_fields, "sex", "result"})):
+            warnings.append(Issue(label, 0, "OTHER_LEDGER"))
+        elif owners - {kind}:
+            warnings.append(Issue(label, 0, "WRONG_RESULT_HEADER", "결과"))
+        elif not named_kind and not owners and not seen & tissue_fields:
+            # 날짜·차트·이름·일반 결과만으로는 종류를 확인할 수 없다.
+            warnings.append(Issue(label, 0, "UNASSIGNED_SHEET"))
+        warnings.extend(Issue(label, 0, "MISSING_HEADER", column) for column in missing)
+        if warnings:
+            issues.extend(warnings)
             sheet.skipped = True
-            return sheet
-        for result_header, owner in (("조직검사결과", "BIOPSY"), ("CLO결과", "CLO")):
-            if result_header in header and kind != owner:
-                issues.append(Issue(sheet.sheet, 0, "WRONG_RESULT_HEADER", result_header))
-                sheet.skipped = True
-                return sheet
-        # 제외된 요약 시트는 장부의 오류 목록과 정렬 대상에 섞지 않는다.
-        ledger_columns = tissue_fields | {"chart_no", "patient_name", "report_ref", "result"}
-        if missing and optional and not named_kind and not present & ledger_columns:
-            return None
-        issues.extend(duplicates)
-        if missing:
-            issues.extend(Issue(sheet.sheet, 0, "MISSING_HEADER", label) for label in missing)
-            sheet.skipped = True
-            return sheet
-        if sheet.skipped:
             return sheet
         if period:
             expected = ("sex", "result") if kind == "CLO" else (

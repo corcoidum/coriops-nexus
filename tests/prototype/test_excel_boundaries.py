@@ -472,3 +472,70 @@ def test_other_ledger_and_outside_error_do_not_claim_number(logged):
         assert page.context["preview"]["sheets"][0]["counts"]["same"] == 1
         assert COMMIT not in page.text
     assert state(service) == before
+
+
+@pytest.mark.parametrize("ledger", ["tissue", "clo"])
+@pytest.mark.parametrize("prefix", [[["합성 월별 장부"]], [[]], [[], ["합성 제목"], [], [], ["합성 안내"]]])
+@pytest.mark.parametrize("clue", ["full", "exclusive", "uncertain"])
+def test_shifted_work_sheets_never_become_summaries(logged, ledger, prefix, clue):
+    tissue = ("Biopsy", BIOPSY_HEADERS, [row("X001")])
+    clo = ("CLO", CLO, [SHORT])
+    normal, (_, headers, rows) = (tissue, clo) if ledger == "tissue" else (clo, tissue)
+    if clue == "exclusive":
+        headers = ["CLO결과" if ledger == "tissue" else "검체수량"]
+    if clue == "uncertain":
+        headers = ["열가", "열나", "열다", "열라"]
+    hidden = ("합성월별", prefix[0], [*prefix[1:], headers, *rows])
+    for sheets in ((normal, hidden), (hidden, normal)):
+        content = excel(*sheets)
+        for choice in ("", ledger):
+            blocked(logged, content, choice)
+            page = upload(logged[0], content, choice)
+            assert "첫 행" in page.text and "합성월별" not in page.text and "합성 제목" not in page.text
+
+
+@pytest.mark.parametrize("header", ["CLO 결과", "clo결과", "CLO결과"])
+@pytest.mark.parametrize("result", ["-", ""])
+def test_foreign_result_variants_never_silently_map_to_tissue(logged, header, result):
+    normal = ("Biopsy", BIOPSY_HEADERS, [row("X001", "T-2098")])
+    other = ("합성월별", [*CLO[:-1], header], [[*SHORT[:-1], result]])
+    client, service = logged
+    before = state(service)
+    for sheets in ((normal, other), (other, normal)):
+        content = excel(*sheets)
+        blocked(logged, content, "tissue")
+        assert safety.intake.send(client, COMMIT, dict(token="invalid")).status_code == 410
+        assert state(service) == before
+
+
+@pytest.mark.parametrize("ledger", ["tissue", "clo", "fobt"])
+@pytest.mark.parametrize("result", ["결과", "검사결과"])
+def test_monthly_common_fields_cannot_establish_ledger_from_choice_alone(logged, ledger, result):
+    blocked(logged, excel(("합성월별", [*CLO[:-1], result], [SHORT])), ledger)
+
+
+@pytest.mark.parametrize("header", ["clo 결과", "C L O 결 과", "검사 일", "시행 날짜", "차트 번호", "성 별"])
+def test_risk_normalization_detects_duplicate_or_shifted_headers_without_mapping(logged, header):
+    client, service = logged
+    repeated = excel(("CLO", [*CLO, header], [[*SHORT, "합성숨김"]]))
+    blocked(logged, repeated, "clo")
+    page = upload(client, repeated, "clo", INSPECT)
+    assert "같은 항목의 열" in page.text and "합성숨김" not in page.text
+    held = excel(("CLO", [*CLO[:-1], "clo 결과"], [SHORT]))
+    blocked(logged, held, "")
+    blocked(logged, held, "clo")
+    shifted = excel(("Biopsy", BIOPSY_HEADERS, [row("X001")]),
+                    ("합성월별", ["제목"], [[], ["c Lo 결 과"], ["-"]]))
+    for ledger in ("", "tissue"):
+        blocked(logged, shifted, ledger)
+    assert not service._store.entries()
+
+
+def test_summary_scan_respects_row_limit_and_normal_monthly_tissue(logged):
+    client, service = logged
+    good = ("합성월별", BIOPSY_HEADERS, [row("X001")])
+    too_long = ("합성요약", ["합성제목"], [["합성"]] * (service._config.max_rows_per_sheet + 1))
+    blocked(logged, excel(good, too_long), "tissue")
+    summary = ("합성요약", ["검사일", "시행날짜"], [[DAY, DAY]])
+    page = upload(client, excel(good, summary), "tissue")
+    assert "읽지 않은 시트: 시트 2" in page.text and import_token(page)
