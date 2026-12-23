@@ -1820,6 +1820,92 @@ def test_lab_two_connections_review_race(parts, clock, tmp_path):
         other.dispose()
 
 
+@pytest.mark.parametrize("closed", [False, True])
+def test_lab_explicit_hold_before_and_after_check_survives_handover(parts, clock, tmp_path, closed):
+    app, auth, logger, service = parts
+    for user, role in (("holder", "DOCTOR"), ("nextuser", "ADMIN"), ("reader", "NURSE")):
+        make_staff(auth, user, [role])
+    with client_for(app) as a, client_for(app) as b, client_for(app) as nurse:
+        login(a, "holder")
+        login(b, "nextuser")
+        login(nurse, "reader")
+        path, _, close, _ = ready_for_re_review(a, b, app, service.engine, reported=True)
+        if closed:
+            assert b.post(path + "check", data=close, follow_redirects=False).status_code == 303
+        [old] = PostgresLabStore(service.engine).cases()
+        form = {"version": old.version, "csrf_token": csrf(a), "confirmed": "1",
+                "reason": "LATE_REPLY" if closed else "CORRECTION"}
+        # 잘못된 입력이나 선택 해제 시도만으로는 보류를 만들지 않는다.
+        assert a.post(path + "mark-critical", data={**form, "no_critical": "1"}).status_code in (400, 409)
+        assert PostgresLabStore(service.engine).cases() == [old]
+        assert a.post(path + "hold", data={**form, "confirmed": ""}).status_code == 422
+        assert a.post(path + "hold", data={**form, "reason": "OTHER"}).status_code == 422
+        assert a.post(path + "hold", data={**form, "csrf_token": ""}).status_code == 403
+        assert nurse.post(path + "hold", data={**form, "csrf_token": csrf(nurse)}).status_code == 403
+        assert a.post(path + "hold", data={**form, "version": 2}).status_code == 409
+        assert a.post(path + "hold", data=form, follow_redirects=False).status_code == 303
+        assert a.post(path + "hold", data=form).status_code == 409
+        assert b.post(path + "check", data=close).status_code == 409
+        assert b.post(path + "check", data={**close, "version": old.version + 1}).status_code == 409
+        assert "회차 보류" in nurse.get("/").text and path + "hold" not in nurse.get("/lab").text
+    other = create_engine(database_url())
+    try:
+        restarted = create_app(ManualDashboardService(clock=clock, store=PostgresStore(other), export_dir=tmp_path),
+                               auth=AuthService(other, clock), access_log=AccessLogger(other, clock))
+        [held] = PostgresLabStore(other).cases()
+        assert held.stage == "HOLD" and held.version == old.version + 1
+        assert held.hold.reason == form["reason"] and held.hold.by == "holder"
+        assert held.review_history == old.review_history and held.reported and held.record == old.record
+        assert (held.checked_at, held.checked_by) == (old.checked_at, old.checked_by)
+        with client_for(restarted) as handover:
+            login(handover, "nextuser")
+            page = handover.get("/lab?stage=HELD").text
+            assert "회차 보류" in page and "최종 근거" in page and path + "check" not in page
+            assert "회차 보류" in handover.get("/lab/paper").text
+            assert "확인된 기록입니다" not in page
+            assert handover.post(path + "hold", data={**form, "csrf_token": csrf(handover),
+                                 "version": held.version}).status_code == 409
+        assert sum(r.target_type == "lab_hold" for r in logs(other)) == 1
+        assert sum(r.target_type == "lab_check" for r in logs(other)) == int(closed)
+        assert logger.verify()["ok"]
+    finally:
+        other.dispose()
+
+
+@pytest.mark.parametrize("label", ["검사일", "접수일", "RECEIVED_DATE", "검체접수일", "수탁기관 접수일", "원내 접수일"])
+def test_lab_pdf_date_requires_clinic_source_and_next_day_manual(parts, label):
+    from pdf_helpers import TEXT, pdf_bytes
+    app, auth, _, service = parts
+    make_staff(auth, "dateuser", ["ADMIN"])
+    day = date(2026, 11, 4)
+    receipt = uuid4()
+    source_order(service.engine, receipt, day=day)
+    content = (TEXT.split("HBsAg")[0].replace("T-PDF0001", "T-L0101").replace("테스트PDF", "테스트혈액")
+               .replace("TEST-PDF-0001", "TEST-LAB-0101").replace("CLINIC_RECEIVED_DATE", "RECEIVED_DATE")
+               .replace("RECEIVED_DATE: 2026-11-05", label + "：2026-11-04") + "검체접수일: 2026-11-05\n")
+    with client_for(app) as client:
+        login(client, "dateuser")
+        token = csrf(client)
+        assert lab_intake(client, token, intake_id=str(receipt), report_ref="TEST-LAB-0101",
+                          received_date=str(day)).status_code == 303
+        preview = client.post(f"/lab/pdf/preview/{receipt}", data={"csrf_token": token},
+                              files={"file": ("synthetic.pdf", pdf_bytes(content))}, follow_redirects=False)
+        location = preview.headers["location"]
+        page = client.get(location).text
+        saved = client.post(location.replace("/preview/", "/commit/"), data={"csrf_token": token,
+                            "acknowledged": "1"}, follow_redirects=False)
+        if label == "원내 접수일":
+            assert saved.status_code == 303
+        else:
+            assert saved.status_code == 422 and "/lab/pdf/commit/" not in page
+            assert "원내 접수일" in page and "수기" in page
+            assert not any(r.target_type == "lab_pdf_commit" for r in logs(service.engine))
+            assert lab_result(client, token, receipt).status_code == 422
+            assert lab_result(client, token, receipt, received_date=str(day)).status_code == 303
+        case = app.state.lab_service.case(receipt)
+        assert case.record.received_date == day and case.record.report_date == date(2026, 11, 5)
+
+
 def test_lab_0006_preserves_unverified_checked_and_critical_rows(parts, clock):
     app, auth, logger, service = parts
     make_staff(auth, "oldlab", ["ADMIN"])
