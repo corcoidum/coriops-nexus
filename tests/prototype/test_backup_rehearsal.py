@@ -28,7 +28,7 @@ def test_correction_history_missing_or_wrong_actor(index):
         check_corrections(rows)
 
 
-@pytest.mark.parametrize("index", [0, 2, 4, 6, 7, 8, 9, 10, 11])
+@pytest.mark.parametrize("index", [0, 2, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14])
 def test_same_omission_in_both_copies_still_fails(index):
     before = ORIGINAL[:index] + ORIGINAL[index + 1:]
     restored = tuple(reversed(before))
@@ -270,10 +270,48 @@ def test_correction_register_rejects_swapped_and_extra_rows():
     from scripts.backup_corrections import expected_rows, negative_controls, verify_rows
 
     rows = expected_rows()
-    assert verify_rows(list(reversed(rows))) == 4
-    assert negative_controls(rows) == 9
+    assert verify_rows(list(reversed(rows))) == 7
+    assert negative_controls(rows) == 10
     for index in range(len(rows)):
         with pytest.raises(ValueError, match="CORRECTION_KEY_MISMATCH"):
             verify_rows(rows[:index] + rows[index + 1:])
         with pytest.raises(ValueError, match="CORRECTION_KEY_MISMATCH"):
             verify_rows(rows + [rows[index]])
+
+
+@pytest.mark.parametrize("chart, version, stage, starts", [
+    ("T-3107", 6, "CRITICAL_PENDING", 1),
+    ("T-3108", 8, "REVIEW_PENDING", 2),
+    ("T-3109", 7, "CRITICAL_PENDING", 2),
+])
+def test_held_interrupted_register(chart, version, stage, starts):
+    from scripts.backup_lab_check import check_receipt, expected
+
+    row, audit = expected(chart)
+    assert row["version"] == version and row["stage"] == stage
+    assert row["reviewed_at"] is row["critical_reported_at"] is None
+    assert sum(e["action"] == "REVIEW_STARTED" for e in row["review_history"]) == starts
+    for change in ({"stage": "HOLD"}, {"correction_pending": False}, {"hold_version": None}):
+        with pytest.raises(ValueError, match="LAB_REVIEW_MISMATCH"):
+            check_receipt(chart, {**row, **change}, audit)
+    for confirmed, closed in ((True, False), (False, True)):
+        after, logs = expected(chart, closed, resumed=confirmed)
+        assert after["version"] == version + (2 if closed else 1)
+        assert after["stage"] == ("HOLD" if closed else "CRITICAL_PENDING")
+        assert after["correction_pending"] and after["hold_version"] == row["hold_version"]
+        assert after["review_history"][:len(row["review_history"])] == row["review_history"]
+        assert logs[:len(audit)] == audit
+
+
+def test_boolean_is_not_integer_evidence():
+    from scripts.backup_corrections import expected_rows, verify_rows
+    from scripts.backup_lab_check import check_receipt, expected
+
+    rows = expected_rows()
+    rows[0][4][2] = False
+    with pytest.raises(ValueError, match="CORRECTION_DATA_MISMATCH"):
+        verify_rows(rows)
+    row, audit = expected("T-3107")
+    row["items"][1]["critical"] = 1
+    with pytest.raises(ValueError, match="LAB_REVIEW_MISMATCH"):
+        check_receipt("T-3107", row, audit)

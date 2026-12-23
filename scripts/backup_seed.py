@@ -19,7 +19,7 @@ from app.modules.screening_lab.dashboard import LabDashboardService
 from app.modules.screening_lab.store import PostgresLabStore
 
 
-REVIEW_NUMBERS = (1, 2, 3, 4, 5, 6)
+REVIEW_NUMBERS = (1, 2, 3, 4, 5, 6, 7, 8, 9)
 
 
 class FixedClock:
@@ -85,26 +85,29 @@ def seed_reviews(engine, clock):
                    received_date="2026-11-05", exam_kinds=["일반검진6종"], report_ref=f"TEST-LAB-0{n}")
         clock.minute = 1
         for n, path in paths.items():
+            extra = n in (8, 9)
             review(path + "/result", version=1, received_date="2026-11-05", exam_kinds=["일반검진6종"],
-                   report_ref=f"TEST-LAB-0{n}", report_date="2026-11-05", item_name=["AST", "Hb"],
-                   item_value=["52", "8"], item_flag=["H", "L"])
+                   report_ref=f"TEST-LAB-0{n}", report_date="2026-11-05", item_name=["AST", "Hb", "GGT"] if extra else ["AST", "Hb"],
+                   item_value=["52", "8", "28"] if extra else ["52", "8"],
+                   item_flag=["H", "L", "H"] if extra else ["H", "L"])
         clock.minute = 2
         review(paths[1] + "/mark-critical", version=2, critical_items=["AST", "Hb"])
         review(paths[2] + "/mark-critical", version=2, critical_items=["Hb"])
         review(paths[3] + "/mark-critical", version=2, critical_items=["AST"])
         review(paths[4] + "/mark-critical", version=2, critical_items=["AST"])
-        for n in (5, 6):
+        for n in (5, 6, 7, 8, 9):
             review(paths[n] + "/mark-critical", version=2, critical_items=["Hb"])
         clock.minute = 3
         report(paths[2] + "/report-critical", version=3, reported_items=["Hb"])
         report(paths[3] + "/report-critical", version=3, reported_items=["AST"])
         report(paths[4] + "/report-critical", version=3, reported_items=["AST"])
-        for n in (5, 6):
+        for n in (5, 6, 8):
             report(paths[n] + "/report-critical", version=3, reported_items=["Hb"])
         clock.minute = 4
         report(paths[5] + "/check", version=4)
         review(paths[5] + "/hold", version=5, reason="LATE_REPLY", confirmed="1")
-        review(paths[6] + "/hold", version=4, reason="CORRECTION", confirmed="1")
+        for n in (6, 7, 8, 9):
+            review(paths[n] + "/hold", version=4 if n in (6, 8) else 3, reason="CORRECTION", confirmed="1")
         review(paths[6] + "/mark-critical", version=5, critical_items=["AST", "Hb"])
         review(paths[3] + "/mark-critical", version=4, critical_items=["AST", "Hb"])
         # 네 번째는 시작 커밋 뒤 확정 진입 시점의 중단만 모의한다. 시작과 감사는 실제 DB에 남는다.
@@ -126,6 +129,25 @@ def seed_reviews(engine, clock):
         review("/corrections/lab/00000000-0000-0000-0000-000000003106",
                request_key="00000000-0000-4000-8000-000000000004",
                version=7, action="CORRECT", reason="HOLD", evidence="REPORT", confirmed="1")
+
+        for n in (7, 8, 9):
+            review(paths[n].replace("/lab/cases", "/corrections/lab"),
+                   request_key=f"00000000-0000-4000-8000-00000000000{n - 2}",
+                   version=5 if n == 8 else 4, action="CORRECT", reason="HOLD", evidence="REPORT", confirmed="1")
+        # 시작은 실제로 커밋한다. 확정 행과 성공 감사를 쓴 직후 오류를 내서 둘 다 롤백한다.
+        original = AccessLogger.record
+
+        def interrupt(logger, **values):
+            original(logger, **values)
+            if values["target_type"] == "lab_critical_mark":
+                raise RuntimeError("SYNTHETIC_CONFIRMATION_FAILURE")
+
+        with patch.object(AccessLogger, "record", interrupt):
+            for n in (7, 8, 9):
+                version = 6 if n == 8 else 5
+                review(paths[n] + "/mark-critical", 500, version=version, critical_items=["AST", "Hb"])
+                if n != 7:
+                    review(paths[n] + "/mark-critical", 500, version=version + 1, critical_items=["AST", "Hb", "GGT"])
 
 
 def seed_legacy():

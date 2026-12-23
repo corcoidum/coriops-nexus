@@ -555,3 +555,26 @@ def test_recovery_without_source_flags_disambiguates_old_and_new_numbers(logged,
             assert all(v not in reply.text for v in (str(key), prior, fresh["request_id"], "중복 의심", path))
         assert all(v not in nurse.get("/corrections").text for v in (str(key), "중복 의심", prior))
     assert saved == intake.state(service) and len(events(service)) == 1
+
+
+@pytest.mark.parametrize("critical, previous, expected", [
+    ([], [], "REVIEW_PENDING"),
+    (["AST"], [], "CRITICAL_PENDING"),
+    (["AST", "Hb"], [("REPORT", ["AST"])], "CRITICAL_PENDING"),
+    (["AST", "Hb"], [("REPORT", ["AST", "Hb"]), ("REVIEW", ["AST", "Hb"])], "CRITICAL_PENDING"),
+    (["AST", "Hb"], [("REPORT", ["Hb", "AST"])], "CRITICAL_PENDING"),
+    (["AST", "Hb"], [("REPORT", ["AST", "Hb"])], "REVIEW_PENDING"),
+])
+def test_backup_sql_uses_last_confirmed_items_before_consecutive_starts(engine, critical, previous, expected):
+    from psycopg.types.json import Jsonb
+    from scripts.backup_lab_check import REVIEW_STAGE_SQL
+
+    items = [dict(name=name, critical=name in critical) for name in ("AST", "Hb", "GGT", "ALT")]
+    history = [dict(action=action, items=names) for action, names in previous]
+    history.extend(dict(action="REVIEW_STARTED", items=critical + extra) for extra in (["GGT"], ["GGT", "ALT"]))
+    with engine.connect() as db:
+        stage = db.exec_driver_sql(f"""
+            SELECT CASE {REVIEW_STAGE_SQL} ELSE 'HOLD' END
+            FROM (SELECT %s::jsonb AS items, %s::jsonb AS review_history) l
+        """, (Jsonb(items), Jsonb(history))).scalar_one()
+    assert stage == expected

@@ -13,7 +13,7 @@ from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardServ
 from app.modules.screening_lab.dashboard import LabDashboardService
 from app.modules.screening_lab.store import PostgresLabStore
 from scripts.backup_corrections import negative_controls, read_rows, verify_rows
-from scripts.backup_lab_check import check_lab_app, check_lab_sql
+from scripts.backup_lab_check import RECEIPTS, REVIEW_STAGE_SQL, check_lab_app, check_lab_sql
 from scripts.backup_seed import FixedClock
 from scripts.prepare_db import TABLES
 
@@ -36,6 +36,9 @@ ORIGINAL = (
     ("LAB", "T-3104", "2026-11-05", "REVIEW_PENDING", None, "2026-11-05", None, "TEST-LAB-04"),
     ("LAB", "T-3105", "2026-11-05", "HOLD", None, "2026-11-05", None, "TEST-LAB-05"),
     ("LAB", "T-3106", "2026-11-05", "CRITICAL_PENDING", None, "2026-11-05", None, "TEST-LAB-06"),
+    ("LAB", "T-3107", "2026-11-05", "CRITICAL_PENDING", None, "2026-11-05", None, "TEST-LAB-07"),
+    ("LAB", "T-3108", "2026-11-05", "REVIEW_PENDING", None, "2026-11-05", None, "TEST-LAB-08"),
+    ("LAB", "T-3109", "2026-11-05", "CRITICAL_PENDING", None, "2026-11-05", None, "TEST-LAB-09"),
 )
 
 
@@ -71,8 +74,12 @@ def database_rows(db):
         SELECT h.case_count, h.specimen_count, count(s.exam_id), sum(s.specimen_count)
         FROM ledger_handoffs h LEFT JOIN specimens s ON s.handoff_id=h.id GROUP BY h.id
     """))
+    return ledger_rows(db)
+
+
+def ledger_rows(db):
     # 합성 사례의 단계 근거를 원표에서 직접 읽는다. 앱의 단계 함수와 공유하지 않는다.
-    return db.exec_driver_sql("""
+    return db.exec_driver_sql(f"""
         SELECT e.kind, p.chart_no, e.exam_date::text,
           CASE WHEN e.kind='BIOPSY' AND s.entrusted_on IS NULL THEN 'HANDOFF_PENDING'
                WHEN r.id IS NULL THEN 'RESULT_PENDING'
@@ -82,13 +89,13 @@ def database_rows(db):
         LEFT JOIN exam_results r ON r.exam_id=e.id
         UNION ALL
         SELECT 'LAB', p.chart_no, l.received_date::text,
-          CASE WHEN l.reviewed_at IS NOT NULL AND l.critical_marked_at IS NOT NULL
+          CASE {REVIEW_STAGE_SQL}
+               WHEN l.reviewed_at IS NOT NULL AND l.critical_marked_at IS NOT NULL
                     AND l.critical_reported_at IS NULL THEN 'CRITICAL_PENDING'
                WHEN EXISTS(SELECT FROM correction_events WHERE lab_id=l.id) THEN 'HOLD'
                WHEN EXISTS(SELECT FROM lab_holds WHERE case_id=l.id) THEN 'HOLD'
                WHEN NOT l.result_received AND l.items='[]' THEN 'RESULT_PENDING'
-               WHEN l.checked_at IS NULL AND l.review_history->-1->>'action'='REVIEW_STARTED'
-                 THEN 'REVIEW_PENDING'
+               WHEN l.checked_at IS NOT NULL THEN 'DONE'
                WHEN l.checked_at IS NULL AND l.reviewed_at IS NOT NULL AND l.critical_marked_at IS NOT NULL
                  THEN CASE WHEN l.critical_reported_at IS NULL THEN 'CRITICAL_PENDING' ELSE 'CHECK_PENDING' END
                WHEN l.checked_at IS NULL AND l.reviewed_at IS NULL AND l.reviewed_by IS NULL
@@ -234,6 +241,8 @@ def snapshot(db):
         raise ValueError("BACKUP_GRANT_MISMATCH")
     evidence = read_rows(db)
     return {"correction_events_verified": verify_rows(evidence), "correction_negative_controls": negative_controls(evidence),
+            "lab_receipts_verified": sum(row[0] == "LAB" and row[1] in RECEIPTS for row in rows),
+            "critical_pending": sum(row[3] == "CRITICAL_PENDING" for row in rows),
             "counts": dict(Counter(row[0] for row in rows)), "tables": tables, "owners": owners,
             "fk": [tuple(row) for row in foreign_keys]}
 

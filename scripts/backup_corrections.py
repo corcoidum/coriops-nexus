@@ -5,7 +5,7 @@ from copy import deepcopy
 from hashlib import sha256
 import json
 
-from scripts.backup_lab_check import at
+from scripts.backup_lab_check import at, same_evidence
 
 
 # 요청 끝자리, 원접수, 원버전, 순번, 행동, 사유, 근거, 계정. DB와 seed 결과를 읽어 만들지 않는다.
@@ -14,6 +14,9 @@ PLAN = (
     (2, "3001", 2, 2, "TAKEOVER", "DUPLICATE", "STOP", "lab-report"),
     (3, "3001", 3, 3, "RECHECK", "DUPLICATE", "ORDER", "lab-report"),
     (4, "3106", 7, 1, "CORRECT", "HOLD", "REPORT", "lab-review"),
+    (5, "3107", 4, 1, "CORRECT", "HOLD", "REPORT", "lab-review"),
+    (6, "3108", 5, 1, "CORRECT", "HOLD", "REPORT", "lab-review"),
+    (7, "3109", 4, 1, "CORRECT", "HOLD", "REPORT", "lab-review"),
 )
 
 
@@ -23,9 +26,11 @@ def expected_rows():
         key = f"00000000-0000-4000-8000-00000000000{n}"
         case = "00000000-0000-0000-0000-00000000" + suffix
         chart = "T-" + suffix
-        held = suffix == "3106"
+        hold, reviews = {"3001": (None, 0), "3106": (5, 4), "3107": (4, 1),
+                         "3108": (5, 2), "3109": (4, 1)}[suffix]
+        held = hold is not None
         basis = dict(flags=["HOLD"] if held else [], order="MATCH" if held else "ABSENT",
-                     received=held, checked=False, hold=5 if held else None, review_count=4 if held else 0)
+                     received=held, checked=False, hold=hold, review_count=reviews)
         body = dict(request_id=[key], version=[str(version)], action=[action], reason=[reason],
                     evidence=[evidence], confirmed=["1"])
         fingerprint = sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
@@ -66,7 +71,7 @@ def verify_rows(rows):
     if keys != Counter(row[:2] for row in expected):
         raise ValueError("CORRECTION_KEY_MISMATCH")
     actual = {row[:2]: row for row in rows}
-    if any(actual[row[:2]] != row for row in expected):
+    if any(not same_evidence(actual[row[:2]], row) for row in expected):
         raise ValueError("CORRECTION_DATA_MISMATCH")
     return len({key for phase, key in keys if phase == "EVENT"})
 
@@ -86,6 +91,9 @@ def negative_controls(rows):
         else:
             left[column][index], right[column][index] = right[column][index], left[column][index]
         faults.append(list(map(tuple, changed)))
+    changed = deepcopy(source)
+    next(r for r in changed if r[0] == "ISSUED")[4][1] = True  # JSON true와 발급 버전 1 구별
+    faults.append(changed)
     for fault in faults:
         try:
             verify_rows(fault)
