@@ -423,7 +423,7 @@ def test_invalid_numbered_row_never_hands_its_db_candidate_to_a_blank_row(logged
                 summary = page.context["preview"]
                 assert page.status_code == 200 and summary["blocked"]
                 assert summary["difference_total"] == 0 and summary["new_total"] == 1
-                assert summary["pending_total"] == 1
+                assert summary["pending_total"] == 1 and "DB 대조 보류 1건" in page.text
                 assert sum(s["counts"]["invalid"] for s in summary["sheets"]) == 2
                 assert sum(s["counts"]["same"] for s in summary["sheets"]) == 0
                 assert str(ids["X001"]) not in page.text and "접수번호, 검체수량" not in page.text
@@ -436,7 +436,7 @@ def test_invalid_numbered_row_never_hands_its_db_candidate_to_a_blank_row(logged
 
 @pytest.mark.parametrize("index,value,held", [
     (0, None, 1), (0, "=TODAY()", 1), (0, "#N/A", 1), (2, None, 1), (3, None, 1),
-    (1, '="X001"', 0), (1, "#VALUE!", 0), (0, DAY.replace(day=1), 0),
+    (1, '="X001"', 0), (1, "#VALUE!", 0), (1, True, 0), (1, DAY, 0), (0, DAY.replace(day=1), 0),
 ])
 def test_four_repeats_preserve_exact_matches_and_respect_unreadable_number_or_outside(logged, index, value, held):
     client, service = logged

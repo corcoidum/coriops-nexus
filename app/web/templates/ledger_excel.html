@@ -88,6 +88,7 @@
         <p>시트 번호는 워크시트 순서입니다. 차이 행은 덮어쓰지 않습니다. 중복은 첫 행도 포함합니다.</p>
       </div><a class="button secondary" href="/ledger/excel">다시 대조</a></div>
       {% if preview.blocked %}<p class="alert-text danger" role="alert">파일 전체 저장 보류 · 아래 항목을 원접수와 확인하고 다시 대조하세요.</p>
+      {% if preview.pending_total %}<p>DB 대조 보류 {{ preview.pending_total }}건 · 원장부에서 확인하세요.</p>{% endif %}
       {% elif not preview.new_total %}<p class="alert-chip">새로 저장할 행 없음</p>
       {% elif saving %}
       <h3 class="preview-sub">대조 번호 {{ preview.reference }}</h3>

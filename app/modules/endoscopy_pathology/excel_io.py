@@ -52,7 +52,7 @@ ISSUE_LABELS = {
     "DUPLICATE_REVIEW": "같은 키의 모든 행 대조 보류 · 원본과 정정본 확인 필요",
     "REVIEW_RESULT": "결과·특이소견 표기 확인 필요",
     "OUTSIDE": "검사일이 선택 기간 밖임",
-    "UNREADABLE_CELL": "수식 또는 오류 셀 확인 필요",
+    "UNREADABLE_CELL": "수식 또는 오류 셀 확인 필요 · 접수번호는 문자나 숫자만 사용하세요",
     "DUPLICATE_HEADER": "같은 항목의 열이 여러 개임",
     "OTHER_LEDGER": "선택한 장부와 열 구성이 다름",
     "INCOMPLETE_HEADER": "대조할 열 없음",
@@ -361,7 +361,9 @@ class LedgerReader:
                     issues.append(Issue(sheet.sheet, row_no, "UNNAMED_COLUMN", f"{get_column_letter(index + 1)}열"))
             mapped = {name: values[i] for i, name in columns.items() if i < len(values)}
             # 수식·오류는 계산하거나 문자열로 해석하지 않는다. 다른 셀의 번호만 독립적으로 확인한다.
-            cells = {name: cell.value for name, cell in mapped.items() if cell.data_type not in ("f", "e")}
+            cells = {name: cell.value for name, cell in mapped.items()
+                     if cell.data_type not in ("f", "e")
+                     and (name != "report_ref" or cell.data_type in ("s", "inlineStr", "n"))}
             unreadable = len(cells) != len(mapped)
             if not unreadable and not any(_text(value) for value in cells.values()):
                 continue
