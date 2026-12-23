@@ -279,6 +279,8 @@ class ManualDashboardService:
         raise DashboardError("장부 항목을 찾을 수 없습니다.", 404)
 
     def _write(self, **changes) -> None:
+        if any(e.correction_pending for e in changes.get("updated", ())):
+            raise DashboardError("정정·취소 미결인 검사가 있습니다. 처리를 중지하고 원접수를 대조하세요.", 409)
         try:
             self._store.write(**changes)
         except ConcurrentUpdate:
@@ -304,6 +306,12 @@ class ManualDashboardService:
 
     def _alert(self, entry: LedgerEntry, stage: str, today: date, pickup: dict) -> Alert:
         if stage == "HANDOFF_PENDING":
+            if entry.specimen_count is None:
+                return Alert("병 수 미상 · 원자료와 실물 대조", "danger")
+            if entry.correction_pending:
+                return Alert("정정·취소 미결 · 인계 중지", "danger")
+            if pickup["pending_specimens"] is None or pickup["stopped"]:
+                return Alert("병 수 기록됨 · 전체 인계 중지", "warn")
             if entry.exam_date < today:
                 return Alert("이전 검사일 · 인계 누락", "danger")
             return Alert(pickup["text"], pickup["level"])
@@ -360,7 +368,7 @@ class ManualDashboardService:
                 # 과거 합동 인계 기록은 보존하고, 화면의 건수·병 수만 현재 장부 기준으로 보여준다(A31).
                 handed_today.append(replace(handoff, case_count=len(participants),
                                             specimen_count=self._specimen_total(participants)))
-        info = {"time": pickup, "pending_cases": len(pending),
+        info = {"time": pickup, "pending_cases": len(pending), "stopped": any(e.correction_pending for e in pending),
                 "pending_specimens": self._specimen_total(pending), "handed_today": handed_today}
         if not pending:
             info.update(status="DONE" if handed_today else "NONE", level="normal",
@@ -373,6 +381,8 @@ class ManualDashboardService:
                 info.update(status="OVERDUE", level="danger", text=f"수령 {pickup:%H:%M} 지남 · 인계 확인")
             else:
                 info.update(status="DUE", level="warn", text=f"수령 {pickup:%H:%M}까지 {minutes // 60}시간 {minutes % 60}분")
+        if info["stopped"]:
+            info.update(level="danger", text=f"정정·취소 미결 · 전체 인계 중지 · {info['text']}")
         if info["pending_specimens"] is None:
             info.update(level="danger", text=f"병 수 미상 · 원자료 대조 필요 · {info['text']}")
         return info
@@ -658,6 +668,8 @@ class ManualDashboardService:
         """인계 대기 검체 전체를 한 번에 넘긴다. 확인 병 수가 장부와 다르면 기록하지 않는다."""
         with self._lock:
             pending = [e for e in self._store.entries() if e.kind == "BIOPSY" and self._stage(e) == "HANDOFF_PENDING"]
+            if any(e.correction_pending for e in pending):
+                raise DashboardError("정정·취소 미결 검체가 있어 전체 인계를 중지했습니다.", 409)
             expected = self._specimen_total(pending)
             if expected is None:
                 raise DashboardError("병 수 미상 검체가 있어 전체 인계를 중지했습니다. 원자료를 대조해 주세요.", 409)
@@ -677,6 +689,11 @@ class ManualDashboardService:
                 replace_entry(e, now, handoff_id=record.id, entrusted_on=today, registered_by=names[0],
                               handed_by=names[1], received_by=names[2]) for e in pending])
             return [e.chart_no for e in pending]
+
+    def handoff_source(self, handoff_id: UUID) -> dict:
+        entries = [e for e in self._store.entries() if e.handoff_id == handoff_id]
+        return {"cases": len(entries), "unknown": sum(e.specimen_count is None for e in entries),
+                "count": self._specimen_total(entries)}
 
     def handoff_receipt(self, handoff_id: UUID) -> Handoff:
         record = next((h for h in self._store.handoffs() if h.id == handoff_id), None)
@@ -1227,7 +1244,7 @@ class ManualDashboardService:
             for row in grouped.values():
                 b, r = row["biopsy"], row["rut"]
                 row["biopsy_text"] = "N" if b is None else " · ".join(
-                    part for part in ("Y", b.site, f"{b.specimen_count}병" if b.specimen_count else "") if part)
+                    part for part in ("Y", b.site, f"{b.specimen_count}병" if b.specimen_count else "병 수 미상") if part)
                 row["rut_done"] = "Y" if r else "N"
                 row["rut_result"] = (r.result_code or "판정 전") if r else ""
                 rows.append(row)

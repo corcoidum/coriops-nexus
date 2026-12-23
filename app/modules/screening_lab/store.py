@@ -121,14 +121,24 @@ class MemoryLabStore:
             self._cases = cases
 
 
+DERIVED_FIELDS = {"record", "hold", "order_state", "correction_pending"}
+
+
 def _from_row(row) -> LabCase:
     values = row._mapping
     record = LabRecord(**{f.name: values[f.name] for f in fields(LabRecord) if f.name != "items"},
                        items=tuple(LabItem(**item) for item in values["items"]))
     record = replace(record, exam_kinds=tuple(record.exam_kinds))
     hold = LabHold(row.reason, row.held_by, row.held_at, row.case_version) if row.reason else None
+    order = LabOrder(row.order_id, row.order_chart, row.order_name, row.order_date,
+                     tuple(row.order_kinds), row.order_ref) if row.order_id else None
+    state = "ABSENT"
+    if order:
+        matches = order.matches(row.id, record) and (not record.report_ref or record.report_ref == order.report_ref)
+        state = "MATCH" if matches else "MISMATCH"
     return LabCase(record=record, hold=hold, review_history=tuple(values["review_history"]),
-                   **{f.name: values[f.name] for f in fields(LabCase) if f.name not in {"record", "review_history", "hold"}})
+                   order_state=state, correction_pending=row.correction_pending,
+                   **{f.name: values[f.name] for f in fields(LabCase) if f.name not in DERIVED_FIELDS | {"review_history"}})
 
 
 class PostgresLabStore:
@@ -154,10 +164,18 @@ class PostgresLabStore:
 
     @staticmethod
     def _case_query():
-        return (select(lab_cases, patients.c.chart_no, patients.c.name.label("patient_name"),
+        from app.modules.corrections.log import events
+
+        o = lab_orders.c
+        pending = select(events.c.id).where(events.c.lab_id == lab_cases.c.id).exists()
+        return (select(lab_cases, pending.label("correction_pending"), o.id.label("order_id"),
+                       o.chart_no.label("order_chart"), o.patient_name.label("order_name"),
+                       o.received_date.label("order_date"), o.exam_kinds.label("order_kinds"),
+                       o.report_ref.label("order_ref"), patients.c.chart_no, patients.c.name.label("patient_name"),
                        lab_holds.c.reason, lab_holds.c.held_by, lab_holds.c.created_at.label("held_at"),
                        lab_holds.c.case_version)
                 .join(patients, lab_cases.c.patient_id == patients.c.id)
+                .outerjoin(lab_orders, o.id == lab_cases.c.id)
                 .outerjoin(lab_holds, lab_holds.c.case_id == lab_cases.c.id))
 
     def place_hold(self, case: LabCase, hold: LabHold) -> None:
@@ -200,7 +218,7 @@ class PostgresLabStore:
         try:
             with transaction(self.engine) as connected:
                 patient_id = ensure_patient(connected, case.record.chart_no, case.record.patient_name, now)
-                values = {f.name: getattr(case, f.name) for f in fields(LabCase) if f.name not in {"record", "hold"}}
+                values = {f.name: getattr(case, f.name) for f in fields(LabCase) if f.name not in DERIVED_FIELDS}
                 record = asdict(case.record)
                 record.pop("chart_no")
                 record.pop("patient_name")

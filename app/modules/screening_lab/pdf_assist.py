@@ -163,7 +163,7 @@ class PdfAssist:
             issues.append("선택한 환자와 PDF 식별정보가 일치하지 않습니다.")
         if identity.get("received_date", "").replace(".", "-") != record.received_date.isoformat():
             issues.append("원의뢰의 원내 접수일이 불명확하거나 일치하지 않습니다. 원본 날짜를 고치지 말고 원의뢰를 대조한 뒤 수기로 입력하세요.")
-        if case.stage != "RESULT_PENDING":
+        if case.record.received:
             issues.append("이미 결과가 입력된 접수입니다.")
         else:
             try:

@@ -89,7 +89,7 @@ def ledger_page(request: Request, service: ManualDashboardService, ledger: str, 
     if new and actor.can("ledger.register"):
         context["intake_request"] = forms.issue(actor.staff_id, new_kind or "BIOPSY")
     if ledger == "tissue" and actor.can("ledger.handoff") and context["pending_entries"]:
-        if context["pickup"]["pending_specimens"] is None:
+        if context["pickup"]["pending_specimens"] is None or context["pickup"]["stopped"]:
             context["handoff_blocked"] = True
         else:
             targets = service.handoff_targets(context["pending_entries"])
@@ -199,7 +199,9 @@ def handoff_receipt(request: Request, service: Service, handoff_id: UUID):
     if not request.app.state.forms.owns_result(actor.staff_id, "HANDOFF", handoff_id):
         raise conflict()
     record = service.handoff_receipt(handoff_id)
-    return render(request, "handoff_receipt.html", {"record": record, "kst": KST})
+    return render(request, "handoff_receipt.html", {
+        "record": record, "source": service.handoff_source(handoff_id), "kst": KST,
+    })
 
 
 @router.post("/ledger/cases/{entry_id}/receive", dependencies=[Csrf])
