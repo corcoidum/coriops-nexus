@@ -66,7 +66,7 @@
           <p class="field-help">원의뢰에 회차가 있으면 그대로 입력하세요. 없으면 이 UUID를 의뢰에 기록하세요.</p>
           <label for="new-ref">씨젠 접수번호 (선택)</label><input id="new-ref" name="report_ref" maxlength="30" autocomplete="off">
           <p class="field-help">독립 원의뢰 대조표와 일치할 때만 번호를 고정합니다. 아직 모르면 비워 두세요.</p>
-          <label for="received_date">접수일 <span class="required">필수</span></label><input type="date" id="received_date" name="received_date" value="{{ today.isoformat() }}" max="{{ today.isoformat() }}" required>
+          <label for="received_date">원의뢰의 원내 접수일 <span class="required">필수</span></label><input type="date" id="received_date" name="received_date" value="{{ today.isoformat() }}" max="{{ today.isoformat() }}" required>
           <label for="chart_no">차트번호 <span class="required">필수</span></label><input id="chart_no" name="chart_no" maxlength="{{ registration.chart_max_length }}" required autocomplete="off">
           <label for="patient_name">성명 <span class="required">필수</span></label><input id="patient_name" name="patient_name" maxlength="{{ registration.patient_name_max_length }}" required autocomplete="off">
           <div class="field-row"><div><label for="sex">성별</label><select id="sex" name="sex"><option value="">선택</option>{% for sex in registration.sexes %}<option value="{{ sex }}">{{ sex }}</option>{% endfor %}</select></div><div><label for="age">나이</label><input id="age" name="age" type="number" min="0" max="{{ registration.maximum_age }}"></div></div>
@@ -78,7 +78,7 @@
         <div class="detail-header"><span class="eyebrow">NEXT ACTION</span><h2 id="detail-title">{{ action(selected) }}</h2><div class="detail-person">{{ r.patient_name }}<span>{{ r.chart_no }} · {{ r.sex or '-' }} · {{ r.age or '-' }}세</span></div></div>
         <div class="detail-body">
           <dl class="result-preview">
-            <div><dt>접수일</dt><dd>{{ r.received_date }}</dd></div>
+            <div><dt>원내 접수일</dt><dd>{{ r.received_date }}</dd></div>
             <div><dt>회차</dt><dd class="lab-receipt">{{ selected.id }} · v{{ selected.version }}</dd></div>
             <div><dt>접수번호</dt><dd>{{ r.report_ref }}</dd></div>
             <div><dt>분류</dt><dd>{{ r.exam_kinds|join(', ') or '—' }}</dd></div>
@@ -104,7 +104,7 @@
           <form action="/lab/cases/{{ selected.id }}/result" method="post" class="lab-result-form">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <input type="hidden" name="version" value="{{ selected.version }}">
-            <label for="source-date">결과지의 접수일</label><input type="date" id="source-date" name="received_date" required>
+            <p>수탁기관 접수일·검사일·보고일과 구분하세요. 다음 날 수탁해도 원본 날짜를 고치지 마세요.</p><label for="source-date">원의뢰의 원내 접수일</label><input type="date" id="source-date" name="received_date" required>
             <fieldset class="lab-rows"><legend>원의뢰 분류 대조</legend>
             {% for kind in exam_kinds %}<label class="check-line"><input type="checkbox" name="exam_kinds" value="{{ kind }}">{{ kind }}</label>{% endfor %}
             </fieldset>

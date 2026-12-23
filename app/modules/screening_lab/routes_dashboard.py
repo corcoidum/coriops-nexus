@@ -130,7 +130,7 @@ def enter_result(request: Request, case_id: UUID, service: Service,
     with service.transaction():
         record = service.case(case_id).record
         if form_date(received_date) != record.received_date or sorted(exam_kinds) != sorted(record.exam_kinds):
-            raise UserError("접수일·분류가 일치하지 않습니다. 원의뢰 회차를 다시 선택해 주세요.", 422)
+            raise UserError("원의뢰의 원내 접수일·분류가 일치하지 않습니다. 원의뢰 회차를 다시 선택해 주세요.", 422)
         service.enter_result(case_id, report_ref=report_ref, report_date=form_date(report_date), rows=rows,
                              qualitative=dict(zip(qual_name, qual_value)), no_flagged=no_flagged == "1",
                              version=version, extra_confirmed=extra_confirmed == "1",

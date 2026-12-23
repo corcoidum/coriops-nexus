@@ -9,7 +9,7 @@ from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, Na
 TEXT = """CHART_NO: T-PDF0001
 PATIENT_NAME: 테스트PDF
 REPORT_REF: TEST-PDF-0001
-RECEIVED_DATE: 2026-11-05
+CLINIC_RECEIVED_DATE: 2026-11-05
 REPORT_DATE: 2026-11-05
 AST 52 U/L H
 Hb 13.8 g/dL
