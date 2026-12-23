@@ -101,7 +101,7 @@ def state(service):
             db.exec_driver_sql("SELECT * FROM form_events WHERE phase='DONE' ORDER BY id").all()]
 
 
-@pytest.mark.parametrize("kind", ["BIOPSY", "CLO", "LAB"])
+@pytest.mark.parametrize("kind", ["BIOPSY", "CLO", "STOOL", "LAB"])
 def test_identical_post_race_restart_and_other_actor(logged, clock, kind):
     a, service = logged
     path = LAB if kind == "LAB" else REGISTER
@@ -128,7 +128,7 @@ def test_identical_post_race_restart_and_other_actor(logged, clock, kind):
     assert state(service) == saved
 
 
-@pytest.mark.parametrize("kind", ["BIOPSY", "CLO", "LAB"])
+@pytest.mark.parametrize("kind", ["BIOPSY", "CLO", "STOOL", "LAB"])
 def test_shift_race_and_explicit_repeat_with_stale_candidate_set(logged, clock, kind):
     a, service = logged
     path = LAB if kind == "LAB" else REGISTER
@@ -157,13 +157,59 @@ def test_shift_race_and_explicit_repeat_with_stale_candidate_set(logged, clock, 
             assert all(not row[0]["review_history"] and row[0]["version"] == 1 for row in rows[3])
         else:
             day = date(2026, 11, 5)
-            paper = service.paper_rows("specimen", day, day)["rows"]
+            paper = service.paper_rows("fobt" if kind == "STOOL" else "specimen", day, day)["rows"]
             assert len(paper) == 2
-            if kind == "BIOPSY":
+            if kind == "STOOL":
+                assert [row["chart_no"] for row in paper] == ["T-9111"] * 2
+                assert service.snapshot(ledger="fobt")["counts"]["RESULT_PENDING"] == 2
+                assert service.snapshot()["pickup"]["pending_specimens"] == 0
+                assert not rows[2]
+                assert {str(r.result_id) for r in rows[-1]} == {row[0]["id"] for row in rows[0]}
+                assert all(r.operation == "STOOL" for r in rows[-1])
+                assert all(r.action == "CREATE" and r.outcome == "OK" for r in rows[-2])
+            elif kind == "BIOPSY":
                 assert [r["biopsy_text"] for r in paper] == ["Y · 2병"] * 2
                 assert service.snapshot()["pickup"]["pending_specimens"] == 4
             else:
                 assert [r["rut_done"] for r in paper] == ["Y"] * 2
+
+
+def test_stool_requires_issued_key_for_correct_ledger_and_preserves_repeat(logged):
+    client, service = logged
+    data = intake(client, "STOOL")
+    before = state(service)
+    missing = {k: v for k, v in data.items() if k != "request_id"}
+    assert send(client, REGISTER, missing).status_code == 422
+    for key in [str(uuid4()), *(intake(client, k)["request_id"] for k in ("BIOPSY", "CLO", "LAB"))]:
+        denied = send(client, REGISTER, {**data, "request_id": key})
+        assert denied.status_code == 409
+        assert all(v not in denied.text for v in (key, data["patient_name"], data["chart_no"]))
+    assert send(client, REGISTER, {**data, "kind": "CLO"}).status_code == 409
+    assert state(service) == before
+    location = send(client, REGISTER, data).headers["location"]
+    assert location.startswith("/fobt?selected_id=")
+    repeat = intake(client, "STOOL")
+    warning = send(client, REGISTER, repeat)
+    repeat["confirm_repeat"] = confirmation(warning)
+    assert 'href="/fobt"' in warning.text
+    assert len(state(service)[0]) == 1
+    second = send(client, REGISTER, repeat).headers["location"]
+    assert location != second and second.startswith("/fobt?selected_id=")
+    saved = state(service)
+    assert send(client, REGISTER, data).headers["location"] == location
+    assert send(client, REGISTER, repeat).headers["location"] == second
+    assert state(service) == saved
+    for url in (location, second):
+        key = url.split("selected_id=")[1].split("&")[0]
+        html = client.get(url).text
+        assert html.count(f"회차 {key}") == 2 and f'action="/ledger/cases/{key}/receive"' in html
+    with service.engine.connect() as db:
+        events = db.exec_driver_sql("""
+            SELECT request_id, array_agg(phase ORDER BY phase) FROM form_events
+            WHERE operation='STOOL' GROUP BY request_id
+        """)
+        assert {str(key): phases for key, phases in events} == {
+            data["request_id"]: ["DONE", "ISSUED"], repeat["request_id"]: ["DONE", "ISSUED", "REPEAT"]}
 
 
 def test_year_end_handoff_replay_after_restart_and_same_count_replacement(logged, clock):
@@ -316,7 +362,7 @@ def test_repeat_without_number_keeps_13_columns_and_blank_signatures(logged):
     assert len(state(service)[-2]) == 2
 
 
-@pytest.mark.parametrize("kind", ["BIOPSY", "CLO", "LAB", "HANDOFF"])
+@pytest.mark.parametrize("kind", ["BIOPSY", "CLO", "STOOL", "LAB", "HANDOFF"])
 def test_commit_failure_then_lost_response_and_retry_after_restart(logged, clock, kind):
     a, service = logged
     if kind == "HANDOFF":

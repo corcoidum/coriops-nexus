@@ -86,7 +86,7 @@ def ledger_page(request: Request, service: ManualDashboardService, ledger: str, 
     # 화면에 나가기 전에 기록한다. 기록이 실패하면 화면도 나가지 않는다.
     subjects = [c.chart_no for c in context["cases"]]
     forms = request.app.state.forms
-    if new and ledger != "fobt" and actor.can("ledger.register"):
+    if new and actor.can("ledger.register"):
         context["intake_request"] = forms.issue(actor.staff_id, new_kind or "BIOPSY")
     if ledger == "tissue" and actor.can("ledger.handoff") and context["pending_entries"]:
         targets = service.handoff_targets(context["pending_entries"])
@@ -135,12 +135,10 @@ def register(request: Request, service: Service, fields: Annotated[dict, Depends
     actor = require(request, "ledger.register")
     with service.transaction():
         operation = "BIOPSY" if kind == "ENDOSCOPY" else kind
-        submission = None
-        if operation in ("BIOPSY", "CLO"):
-            submission = request.app.state.forms.begin(actor.staff_id, operation, fields)
-        elif operation != "STOOL" or "request_id" in fields:
+        if operation not in KINDS:
             raise DashboardError("장부를 다시 선택해 주세요.", 422)
-        entry_id = submission.result_id if submission else None
+        submission = request.app.state.forms.begin(actor.staff_id, operation, fields)
+        entry_id = submission.result_id
         if entry_id is None:
             if kind == "ENDOSCOPY" and biopsy != "on":
                 raise DashboardError("조직검사를 선택해 주세요. RUT는 CLO 대장에서 접수합니다.", 422)
@@ -149,12 +147,11 @@ def register(request: Request, service: Service, fields: Annotated[dict, Depends
             entry_id = service.register(operation, chart_no, patient_name, form_date(exam_date), sex, age.strip(),
                                         procedure_type, specimen_count.strip(), site, submission=submission)
             if entry_id is not None:
-                if submission:
-                    submission.complete(entry_id)
+                submission.complete(entry_id)
                 audit(request, "CREATE", "ledger_entry", subjects=[service.subject_of(entry_id)])
         if entry_id is not None:
             return redirect(service.ledger_path_of(entry_id), selected_id=entry_id, notice="registered")
-    return submission.prompt(request, "/clo" if operation == "CLO" else "/dashboard")
+    return submission.prompt(request, {"BIOPSY": "/dashboard", "CLO": "/clo", "STOOL": "/fobt"}[operation])
 
 
 @router.post("/ledger/handoff", dependencies=[Csrf])

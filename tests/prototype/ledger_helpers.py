@@ -20,8 +20,8 @@ SHORT_HEADERS = ["검사일", "접수번호", "차트번호", "수진자명", "�
 def request_fields(client, path, kind=""):
     """실제 업무 폼에서만 발급 키를 가져온다. 같은 화면의 엑셀 요청과 구분한다."""
     page = {"/ledger/handoff": "/dashboard", "/lab/cases": "/lab?new=1",
-            "/ledger/register": "/clo?new=1" if kind == "CLO" else "/dashboard?new=1"}.get(path)
-    if not page or kind == "STOOL":
+            "/ledger/register": {"CLO": "/clo?new=1", "STOOL": "/fobt?new=1"}.get(kind, "/dashboard?new=1")}.get(path)
+    if not page:
         return {}
     html = client.get(page).text
     form = html.split(f'action="{path}"', 1)[1].split("</form>", 1)[0]
