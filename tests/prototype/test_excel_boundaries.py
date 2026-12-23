@@ -93,3 +93,34 @@ def test_approved_mixed_workbook_keeps_five_distinct_exams(logged):
         preview = compare(client, content, ledger).context["preview"]
         assert preview["same_total"] == total and preview["pending_total"] == preview["missing_total"] == 0
     assert state(service) == before
+
+
+@pytest.mark.parametrize("index", [0, 6, 13])
+@pytest.mark.parametrize("value", ["2026112", 2026112])
+def test_compact_dates_must_be_unambiguous(logged, index, value):
+    bad = row()
+    bad[index] = value
+    content = excel(("Biopsy", BIOPSY_HEADERS, [bad, row("R002", "T-2002")]))
+    for ledger in ("", "tissue"):
+        blocked(logged, content, ledger)
+    page = compare(logged[0], content)
+    assert "대조 미완료" in page.text and "형식 오류" in page.text
+    assert page.context["preview"]["new_total"] == 1
+
+
+def test_excel_dates_eight_digits_explicit_separators_and_real_blanks(logged):
+    client, service = logged
+    rows = []
+    for n, value in enumerate((DAY, 20261105, "20261105", "2026-11-5", "2026.11.5.", "2026/11/5")):
+        item = row(chart=f"T-300{n}")
+        item[0] = item[6] = item[13] = value
+        rows.append(item)
+    rows.append(biopsy_row(DAY, "", "T-3999", "합성대조", result="", entrusted=False))
+    token = import_token(upload(client, excel(("Biopsy", BIOPSY_HEADERS, rows))))
+    safety.intake.send(client, COMMIT, dict(token=token))
+    entries = service._store.entries()
+    assert len(entries) == len(rows)
+    for entry in entries:
+        assert entry.exam_date == DAY
+        expected = None if entry.chart_no == "T-3999" else DAY
+        assert entry.entrusted_on == entry.reported_on == expected

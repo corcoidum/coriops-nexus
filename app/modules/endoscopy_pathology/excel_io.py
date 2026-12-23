@@ -39,7 +39,7 @@ FIELD_LABELS = {
 }
 ISSUE_LABELS = {
     "REQUIRED_MISSING": "필수 값 없음(가져오지 않음)",
-    "INVALID_VALUE": "형식 오류(빈 값으로 가져옴)",
+    "INVALID_VALUE": "형식 오류(원본 확인 필요)",
     "INVALID_REQUIRED": "필수 값 형식 오류(가져오지 않음)",
     "NAME_MISMATCH": "같은 차트번호에 다른 이름(가져오지 않음)",
     "IDENTITY_MISMATCH": "접수번호는 같지만 환자·검사 정보가 다름(가져오지 않음)",
@@ -211,7 +211,7 @@ def _text(value) -> str:
     return ILLEGAL_CHARACTERS_RE.sub("", str(value)).strip()
 
 
-def _date(value, *, strict: bool = False) -> date | None:
+def _date(value) -> date | None:
     if value is None or value == "":
         return None
     if isinstance(value, datetime):
@@ -219,8 +219,8 @@ def _date(value, *, strict: bool = False) -> date | None:
     if isinstance(value, date):
         return value
     text = _text(value).rstrip(".")
-    # strptime은 구분자 없는 7자리도 임의로 월·일로 나눈다. 대조에서는 추정하지 않는다.
-    if strict and text.isdigit() and len(text) != 8:
+    # strptime은 구분자 없는 7자리도 임의로 월·일로 나누므로 모든 읽기 경로에서 추정하지 않는다.
+    if text.isdigit() and len(text) != 8:
         raise ValueError
     for fmt in DATE_FORMATS:
         try:
@@ -368,7 +368,7 @@ class LedgerReader:
         chart_no = _text(cells.get("chart_no"))
         name = _text(cells.get("patient_name"))
         try:
-            exam_date = _date(cells.get("exam_date"), strict=period is not None)
+            exam_date = _date(cells.get("exam_date"))
         except ValueError:
             bad("exam_date", "INVALID_REQUIRED")
             return None
@@ -387,12 +387,14 @@ class LedgerReader:
             return None
         draft = RowDraft(kind=kind, sheet=sheet, row=row_no, chart_no=chart_no, patient_name=name, exam_date=exam_date)
 
-        # 선택 값: 형식이 틀리면 비워서 가져오고 검토 목록에 남긴다.
+        # 형식 오류와 정상 공란을 구분한다. 오류 날짜에 과거 장부 기본값을 채우지 않는다.
+        invalid_date = False
         for field_name in ("entrusted_on", "reported_on"):
             try:
-                setattr(draft, field_name, _date(cells.get(field_name), strict=period is not None))
+                setattr(draft, field_name, _date(cells.get(field_name)))
             except ValueError:
                 bad(field_name)
+                invalid_date = True
         try:
             draft.age = _int(cells.get("age"), 0, 130)
         except ValueError:
@@ -450,7 +452,7 @@ class LedgerReader:
             bad("sydney", "REVIEW_SYDNEY")
 
         # 기간 대조는 원본의 빈 위탁일·회신일을 가져오기 규칙으로 채우지 않는다.
-        if period:
+        if period or invalid_date:
             return draft
         # 회신날짜 열이 없는 장부(CLO 대장)는 결과가 적힌 행의 결과 날짜를 검사일로 본다(A27).
         if (draft.reported_on is None and (draft.result_code or draft.findings)
