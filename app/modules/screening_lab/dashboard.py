@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 import yaml
 
 from app.kernel.clock import Clock, SystemClock
+from app.kernel.form_requests import Submission
 from app.kernel.web import UserError
 
 from .ledger import NOTE_MAX, LabItem, LabLedgerPolicy, LabRecord, load_policy
@@ -92,7 +93,8 @@ class LabDashboardService:
 
     def register(self, *, chart_no: str, patient_name: str, received_date: date | None,
                  exam_kinds: list[str], registered_by: str, sex: str = "", age: str = "",
-                 intake_id: UUID | None = None, report_ref: str = "") -> UUID:
+                 intake_id: UUID | None = None, report_ref: str = "",
+                 submission: Submission | None = None) -> UUID | None:
         chart_no, patient_name, sex, age = (v.strip() for v in (chart_no, patient_name, sex, age))
         if not chart_no or len(chart_no) > self._registration["chart_max_length"]:
             raise UserError("차트번호 길이를 확인해 주세요.", 422)
@@ -111,15 +113,21 @@ class LabDashboardService:
                            age=age or None, exam_kinds=tuple(dict.fromkeys(exam_kinds)))
         case_id = intake_id or uuid4()
         with self._lock:
-            existing = next((case for case in self._store.cases() if case.id == case_id), None)
+            cases = self._store.cases()
+            existing = next((case for case in cases if case.id == case_id), None)
             if existing is not None:
+                # 외부 폼이 없는 격리 복원 보충의 동일 입력 재시도만 기존 규칙을 따른다.
                 old = existing.record
-                if (old.chart_no, old.patient_name, old.received_date, old.exam_kinds, old.sex, old.age, old.report_ref) != (
-                        record.chart_no, record.patient_name, record.received_date, record.exam_kinds,
-                        record.sex, record.age, record.report_ref):
-                    raise UserError("이미 사용한 접수 요청입니다. 기존 기록을 확인해 주세요.", 409)
-                return case_id
+                if (submission is None and existing.registered_by == registered_by
+                        and (old.chart_no, old.patient_name, old.received_date, old.exam_kinds, old.sex, old.age,
+                             old.report_ref) == (record.chart_no, record.patient_name, record.received_date,
+                                                 record.exam_kinds, record.sex, record.age, record.report_ref)):
+                    return case_id
+                raise UserError("이미 사용한 원의뢰 회차입니다. 기존 기록을 확인해 주세요.", 409)
             self._match_order(case_id, record, record.report_ref or None)
+            if submission and submission.needs_confirmation([
+                    str(c.id) for c in cases if c.record.chart_no == chart_no and c.record.received_date == received_date]):
+                return None
             self._store.write(LabCase(case_id, record, registered_by=self._name(registered_by, "접수 직원")), now)
         return case_id
 

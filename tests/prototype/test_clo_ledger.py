@@ -15,7 +15,7 @@ from app.main import create_app
 from app.modules.endoscopy_pathology.excel_io import DEFAULT_CONFIG, LedgerAppConfig
 from app.modules.endoscopy_pathology.ledger_db import MemoryStore
 from app.modules.endoscopy_pathology.manual_dashboard import DashboardError, ManualDashboardService
-from ledger_helpers import FixedClock, short_row, standard_workbook, workbook_bytes
+from ledger_helpers import request_fields, FixedClock, short_row, standard_workbook, workbook_bytes
 
 CLO_HEADERS = ["검사일", "차트번호", "수진자명", "성별", "CLO결과"]
 
@@ -178,6 +178,7 @@ def client(tmp_path):
 
 
 def post(client, path, **data):
+    data = {**request_fields(client, path, data.get("kind")), **data}
     return client.post(path, data={"csrf_token": client.app_state.csrf_token, **data}, follow_redirects=False)
 
 

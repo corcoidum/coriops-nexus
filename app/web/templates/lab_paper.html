@@ -16,7 +16,7 @@
 <section class="panel lab-paper-panel" aria-labelledby="paper-title">
   <div class="panel-header"><div><h2 id="paper-title">{{ paper_title }}</h2><p>{{ start.isoformat() }} ~ {{ end.isoformat() }} · {{ rows|length }}건 · 원내 서식 {{ headers|length }}열</p></div></div>
   <div class="table-scroll"><table class="lab-paper-table"><thead><tr>{% for header in headers %}<th scope="col">{{ header }}</th>{% endfor %}</tr></thead><tbody>
-    {% for row in rows %}<tr>{% for value in row['values'] %}<td>{% if value is not none %}{% if loop.index == 4 %}<a class="patient-link" href="/lab?selected_id={{ row.id }}">{{ value }}</a>{% if row.held %}<strong> 회차 보류 · 종결 중지</strong>{% endif %}{% elif value.isoformat is defined %}{{ value.strftime('%Y.%m.%d') }}{% else %}{{ value }}{% endif %}{% endif %}</td>{% endfor %}</tr>
+    {% for row in rows %}<tr>{% for value in row['values'] %}<td>{% if value is not none %}{% if loop.index == 4 %}<a class="patient-link" href="/lab?selected_id={{ row.id }}">{{ value }}</a>{% if not row['values'][1] %}<span class="cell-sub lab-receipt">번호 대조 전 · 회차 {{ row.id }}</span>{% endif %}{% if row.held %}<strong> 회차 보류 · 종결 중지</strong>{% endif %}{% elif value.isoformat is defined %}{{ value.strftime('%Y.%m.%d') }}{% else %}{{ value }}{% endif %}{% endif %}</td>{% endfor %}</tr>
     {% else %}<tr><td colspan="{{ headers|length }}" class="empty-state">이 기간에 접수된 혈액검체가 없습니다.</td></tr>{% endfor %}
   </tbody></table></div>
 </section>

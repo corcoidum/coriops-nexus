@@ -83,7 +83,10 @@ def verify(client: Client, password: str, export_dir: Path) -> None:
     client.check("/", 200)
 
     today = datetime.now(KST).date().isoformat()
-    client.check("/ledger/register", 303, {"csrf_token": client.csrf("/dashboard?new=1"),
+    _, intake = client.check("/dashboard?new=1", 200)
+    form = intake.split('action="/ledger/register"')[1].split("</form>")[0]
+    client.check("/ledger/register", 303, {"csrf_token": CSRF.search(form).group(1),
+                 "request_id": re.search(r'name="request_id" value="([^"]+)"', form).group(1),
                  "kind": "BIOPSY", "chart_no": CHART, "patient_name": "테스트환자",
                  "exam_date": today, "procedure_type": "stomach", "specimen_count": "2"})
     _, page = client.check("/ledger/excel", 200)

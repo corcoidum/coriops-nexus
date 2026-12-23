@@ -18,6 +18,9 @@ from app.modules.screening_lab.dashboard import LabDashboardService
 from app.modules.screening_lab.store import PostgresLabStore
 
 
+REVIEW_NUMBERS = (1, 2, 3, 4, 5, 6)
+
+
 class FixedClock:
     minute = 0
 
@@ -50,7 +53,13 @@ def lab_client(engine, clock, username):
             raise RuntimeError("LAB_LOGIN_FAILED")
         token = client.get("/account/password").text.split('name="csrf_token" value="')[1].split('"')[0]
 
+        # 원의뢰 회차마다 폼을 먼저 연다. 이후 생성한 회차별 감사와 발급 시 전체 목록 조회를 구별한다.
+        requests = [client.get("/lab?new=1").text.split('name="request_id" value="')[1].split('"')[0]
+                    for _ in REVIEW_NUMBERS] if username == "lab-review" else []
+
         def post(path, expected=303, **fields):
+            if path == "/lab/cases":
+                fields["request_id"] = requests.pop()
             if client.post(path, data={"csrf_token": token, **fields}).status_code != expected:
                 raise RuntimeError("LAB_REQUEST_FAILED")
 
@@ -61,7 +70,7 @@ def seed_reviews(engine, clock):
     # 두 합성 직원이 남긴 검토·보고 시각과 버전이 서로 구별되도록 순서대로 실행한다.
     with lab_client(engine, clock, "lab-review") as review, lab_client(engine, clock, "lab-report") as report:
         paths = {}
-        for n in (1, 2, 3, 4, 5, 6):
+        for n in REVIEW_NUMBERS:
             receipt = f"00000000-0000-0000-0000-00000000310{n}"
             paths[n] = f"/lab/cases/{receipt}"
             review("/lab/cases", chart_no=f"T-310{n}", patient_name=f"합성혈액{n}", intake_id=receipt,

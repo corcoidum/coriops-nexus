@@ -127,7 +127,7 @@ def test_service_flow_persists_across_service_instances(store, tmp_path):
     service = ManualDashboardService(clock=clock, store=store, export_dir=tmp_path)
     entry_id = service.register("BIOPSY", "T-9100", "테스트환자", date(2026, 11, 5), procedure_type="colon",
                                 specimen_count="2")
-    service.handoff("테스트 접수자", "테스트 인계자", "테스트 수령인", 2)
+    service.handoff("합성 접수자", "합성 인계자", "합성 수령인", 2)
     service.receive(entry_id, "T9700100", "TA#2(L)", "합성 위치")
     service.decide(entry_id, "required", date(2029, 11, 5))
     with pytest.raises(DashboardError, match="출력자"):
@@ -139,7 +139,7 @@ def test_service_flow_persists_across_service_instances(store, tmp_path):
     reopened = ManualDashboardService(clock=clock, store=PostgresStore(store._engine), export_dir=tmp_path)
     snapshot = reopened.snapshot()
     assert snapshot["stages"][entry_id] == "FOLLOWUP"
-    assert snapshot["pickup"]["handed_today"][0].receiver_name == "테스트 수령인"
+    assert snapshot["pickup"]["handed_today"][0].receiver_name == "합성 수령인"
     assert len(snapshot["exports"]) == 1
     assert snapshot["exports"][0].actor_id == actor
     assert reopened.persistent is True

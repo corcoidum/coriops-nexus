@@ -152,7 +152,7 @@ class Handoff:
     registered_by: str
     handed_by: str
     receiver_name: str
-    specimen_count: int
+    specimen_count: int | None  # 저장 시 필수. 과거 인계의 조직검체만 화면에서 재집계할 때는 미상 가능.
     case_count: int
 
     @property

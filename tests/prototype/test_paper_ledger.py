@@ -15,7 +15,7 @@ from app.modules.endoscopy_pathology.ledger_db import MemoryStore
 from app.modules.endoscopy_pathology.manual_dashboard import (
     DashboardError, ManualDashboardService, parse_sex_age,
 )
-from ledger_helpers import FixedClock
+from ledger_helpers import request_fields, FixedClock
 
 # 2026-11-05(목) 10:00 KST
 TODAY = date(2026, 11, 5)
@@ -155,6 +155,7 @@ def client(tmp_path):
 
 
 def post(client, path, **data):
+    data = {**request_fields(client, path, data.get("kind")), **data}
     return client.post(path, data={"csrf_token": client.app_state.csrf_token, **data}, follow_redirects=False)
 
 

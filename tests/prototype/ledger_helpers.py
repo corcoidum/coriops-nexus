@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 from io import BytesIO
+import re
 
 from openpyxl import Workbook
 
@@ -14,6 +15,17 @@ SENTINEL = "SENTINEL-비고-값"
 BIOPSY_HEADERS = ["검사일", "접수번호", "차트번호", "수진자명", "나이", "성별", "위탁일", "접수인", "검사종류",
                   "검사위치", "검체수량", "인계인", "인수인", "결과보고일", "조직검사결과", "특이소견", "비고란"]
 SHORT_HEADERS = ["검사일", "접수번호", "차트번호", "수진자명", "나이", "성별", "위탁일", "결과보고일", "검사결과", "비고"]
+
+
+def request_fields(client, path, kind=""):
+    """실제 업무 폼에서만 발급 키를 가져온다. 같은 화면의 엑셀 요청과 구분한다."""
+    page = {"/ledger/handoff": "/dashboard", "/lab/cases": "/lab?new=1",
+            "/ledger/register": {"CLO": "/clo?new=1", "STOOL": "/fobt?new=1"}.get(kind, "/dashboard?new=1")}.get(path)
+    if not page:
+        return {}
+    html = client.get(page).text
+    form = html.split(f'action="{path}"', 1)[1].split("</form>", 1)[0]
+    return dict(re.findall(r'name="(request_id|target_digest|ledger)" value="([^"]+)"', form))
 
 
 class FixedClock:
