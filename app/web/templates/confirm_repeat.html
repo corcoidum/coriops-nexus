@@ -1,0 +1,16 @@
+{% extends "ledger_base.html" %}
+{% block crumb %}별도 회차 확인{% endblock %}
+{% block content %}
+<section class="panel detail-body">
+  <h1>같은 날 접수한 검사가 {{ count }}건 있습니다</h1>
+  <p>아직 추가로 저장하지 않았습니다. 원본과 장부를 대조해 반복 검사 또는 재채혈이 맞을 때만 별도 회차로 접수하세요.</p>
+  <form method="post" action="{{ request.url.path }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    {% for name, values in fields.items() %}{% for value in values %}
+    <input type="hidden" name="{{ name }}" value="{{ value }}">
+    {% endfor %}{% endfor %}
+    <a class="button secondary" href="{{ back }}">저장하지 않고 장부로</a>
+    <button class="button primary" type="submit" name="confirm_repeat" value="{{ confirmation }}">별도 회차 확인 후 접수</button>
+  </form>
+</section>
+{% endblock %}

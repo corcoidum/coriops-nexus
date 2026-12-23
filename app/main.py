@@ -25,6 +25,7 @@ from app.kernel.recall import RecallRegistry
 from app.routes_recall import router as recall_router
 from app.kernel.access_log import AccessLogger
 from app.kernel.auth import AuthService
+from app.kernel.form_requests import FormJournal
 from app.kernel.network import NetworkPolicy
 from app.kernel.routes_auth import router as auth_router
 from app.kernel.web import SESSION_COOKIE, UserError, demo_actor, same_origin
@@ -55,6 +56,7 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
                lab_service: LabDashboardService | None = None, network: NetworkPolicy | None = None) -> FastAPI:
     app = FastAPI(title="CoriOps Nexus · 조직검체 장부", docs_url=None, redoc_url=None, openapi_url=None)
     service = service or default_service()
+    app.state.forms = FormJournal(service.engine if service.persistent else None, service.clock)
     app.state.dashboard_service = service
     app.state.task_service = TaskDashboardService(service.tasks, service.task_source, service.transaction)
     app.state.recalls = RecallRegistry(service.clock)

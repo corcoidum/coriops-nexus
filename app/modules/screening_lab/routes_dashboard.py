@@ -11,6 +11,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import RedirectResponse
 
+from app.kernel.form_requests import submitted_fields
 from app.kernel.web import UserError, audit, check_csrf, render, require
 
 from .dashboard import LabDashboardService
@@ -54,7 +55,7 @@ def critical_dashboard(request: Request, service: Service, selected_id: UUID | N
 def dashboard_page(request: Request, service: LabDashboardService, stage: str,
                    selected_id: UUID | None, *, critical_view: bool = False, notice: str = "", new: bool = False,
                    resume: bool = False):
-    require(request, "ledger.view")
+    actor = require(request, "ledger.view")
     if resume:
         require(request, "lab.critical_mark")
         if new or selected_id or stage not in ("REVIEW_PENDING", "CRITICAL_PENDING"):
@@ -67,6 +68,8 @@ def dashboard_page(request: Request, service: LabDashboardService, stage: str,
             raise UserError("이 목록의 재검토 미결 건이 없습니다. 다시 조회해 주세요.", 409)
     if critical_view and context["selected"] and context["selected"].stage != "CRITICAL_PENDING":
         raise UserError("원장 보고 대기 항목이 아닙니다. 위급치 보고 목록에서 다시 선택해 주세요.", 422)
+    if new and actor.can("ledger.register"):
+        context["intake_request"] = request.app.state.forms.issue(actor.staff_id, "LAB")
     context.update(critical_view=critical_view, notice=notice, new=new)
     audit(request, "LIST", "lab_list", subjects=[case.record.chart_no for case in context["cases"]])
     if context["selected"] is not None and not new:
@@ -90,18 +93,25 @@ def form_date(value: str) -> date | None:
 
 
 @router.post("/lab/cases", dependencies=[Csrf])
-def register(request: Request, service: Service, chart_no: Annotated[str, Form()] = "",
+def register(request: Request, service: Service, fields: Annotated[dict, Depends(submitted_fields)],
+             chart_no: Annotated[str, Form()] = "",
              patient_name: Annotated[str, Form()] = "", received_date: Annotated[str, Form()] = "",
              exam_kinds: Annotated[list[str], Form()] = (), sex: Annotated[str, Form()] = "",
              age: Annotated[str, Form()] = "", report_ref: Annotated[str, Form()] = "",
              intake_id: Annotated[UUID | None, Form()] = None):
     actor = require(request, "ledger.register")
     with service.transaction():
+        submission = request.app.state.forms.begin(actor.staff_id, "LAB", fields)
+        if submission.result_id:
+            return case_redirect(submission.result_id)
         case_id = service.register(chart_no=chart_no, patient_name=patient_name, received_date=form_date(received_date),
                                    exam_kinds=list(exam_kinds), sex=sex, age=age, intake_id=intake_id,
-                                   report_ref=report_ref, registered_by=actor.label)
-        audit(request, "CREATE", "lab_entry", subjects=[service.subject_of(case_id)])
-    return case_redirect(case_id)
+                                   report_ref=report_ref, registered_by=actor.label, submission=submission)
+        if case_id is not None:
+            submission.complete(case_id)
+            audit(request, "CREATE", "lab_entry", subjects=[service.subject_of(case_id)])
+            return case_redirect(case_id)
+    return submission.prompt(request, "/lab")
 
 
 @router.post("/lab/cases/{case_id}/bind-order", dependencies=[Csrf])

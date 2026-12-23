@@ -86,7 +86,9 @@ def check_client(role: str) -> None:
         form = {"kind": "BIOPSY", "chart_no": "T-HTTPS0001", "patient_name": "테스트환자", "exam_date": today,
                 "procedure_type": "stomach", "specimen_count": "2"}
         require(client.post("/ledger/register", data=form).status_code == 403, "CSRF 누락을 허용함")
-        form["csrf_token"] = csrf("/dashboard?new=1")
+        intake = client.get("/dashboard?new=1").text.split('action="/ledger/register"')[1].split("</form>")[0]
+        for key in ("csrf_token", "request_id"):
+            form[key] = re.search(fr'name="{key}" value="([^"]+)"', intake).group(1)
         require(client.post("/ledger/register", data=form).status_code == 303, "합성 접수 실패")
 
 

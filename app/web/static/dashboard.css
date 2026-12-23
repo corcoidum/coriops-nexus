@@ -873,6 +873,13 @@ input:focus,select:focus {
   align-items:end;
 }
 
+.handoff-form .field-help {
+  grid-column:1 / -1;
+  max-height:12rem;
+  overflow:auto;
+  overflow-wrap:anywhere;
+}
+
 .handoff-form label {
   margin-top:0;
 }

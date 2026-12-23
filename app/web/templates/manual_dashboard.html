@@ -30,12 +30,17 @@
         <span class="alert-chip {{ pickup.level }}">{{ pickup.text }}</span>
         {% for record in pickup.handed_today %}<p class="handoff-done">✓ {{ record.handed_time }} {{ record.case_count }}건 {{ record.specimen_count }}병 · 접수 {{ record.registered_by }} → 인계 {{ record.handed_by }} → 인수 {{ record.receiver_name }}</p>{% endfor %}
       </div>
-      {% if pickup.pending_cases %}
+      {% if handoff_request %}
       <form class="handoff-form" action="/ledger/handoff" method="post">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="ledger" value="{{ ledger }}">
-        <div><label for="registered_by">접수인</label><input id="registered_by" name="registered_by" maxlength="20" required value="{{ handoff_defaults.registered_by }}" autocomplete="off"></div>
-        <div><label for="handed_by">인계인</label><input id="handed_by" name="handed_by" maxlength="20" required value="{{ handoff_defaults.handed_by }}" autocomplete="off"></div>
-        <div><label for="receiver_name">수령인</label><input id="receiver_name" name="receiver_name" maxlength="20" required value="{{ handoff_defaults.receiver_name }}" autocomplete="off"></div>
+        <input type="hidden" name="request_id" value="{{ handoff_request }}">
+        <input type="hidden" name="target_digest" value="{{ target_digest }}">
+        <div class="field-help">필터와 관계없이 아래 전체를 대조하고 세 담당자를 직접 입력하세요.
+          {% for item in pending_entries %}<div>{{ item.exam_date }} · {{ item.chart_no }} · {{ item.display_name }} · {{ item.procedure_type }} · {{ item.specimen_count or 1 }}병 · 검사 {{ item.id }} (v{{ item.version }})</div>{% endfor %}
+        </div>
+        <div><label for="registered_by">접수인</label><input id="registered_by" name="registered_by" maxlength="20" required autocomplete="off"></div>
+        <div><label for="handed_by">인계인</label><input id="handed_by" name="handed_by" maxlength="20" required autocomplete="off"></div>
+        <div><label for="receiver_name">수령인</label><input id="receiver_name" name="receiver_name" maxlength="20" required autocomplete="off"></div>
         <div><label for="confirmed_count">직접 센 병 수</label><input id="confirmed_count" name="confirmed_count" inputmode="numeric" pattern="[0-9]*" maxlength="3" required placeholder="장부 {{ pickup.pending_specimens }}병" autocomplete="off"></div>
         <button class="button primary" type="submit">인계 완료 기록</button>
       </form>
@@ -157,6 +162,7 @@
         <div class="detail-body">
           <form action="/ledger/register" method="post" class="register-form">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            {% if intake_request %}<input type="hidden" name="request_id" value="{{ intake_request }}">{% endif %}
             <input type="hidden" name="kind" value="{{ new_kind or 'ENDOSCOPY' }}">
             <div class="field-row"><div><label for="exam_date">{% if new_kind == 'STOOL' %}접수일자{% else %}시행날짜{% endif %} <span class="required">필수</span></label><input type="date" id="exam_date" name="exam_date" required value="{{ today.isoformat() }}" max="{{ today.isoformat() }}"></div>
               <div><label for="chart_no">차트번호 <span class="required">필수</span></label><input id="chart_no" name="chart_no" maxlength="20" required inputmode="numeric" autocomplete="off"></div></div>

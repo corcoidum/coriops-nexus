@@ -50,7 +50,13 @@ def lab_client(engine, clock, username):
             raise RuntimeError("LAB_LOGIN_FAILED")
         token = client.get("/account/password").text.split('name="csrf_token" value="')[1].split('"')[0]
 
+        # 네 폼을 먼저 연다. 이후 생성한 회차별 감사와 발급 시 전체 목록 조회를 구별한다.
+        requests = [client.get("/lab?new=1").text.split('name="request_id" value="')[1].split('"')[0]
+                    for _ in range(4)] if username == "lab-review" else []
+
         def post(path, expected=303, **fields):
+            if path == "/lab/cases":
+                fields["request_id"] = requests.pop()
             if client.post(path, data={"csrf_token": token, **fields}).status_code != expected:
                 raise RuntimeError("LAB_REQUEST_FAILED")
 
