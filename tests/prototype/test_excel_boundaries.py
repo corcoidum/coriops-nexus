@@ -172,3 +172,20 @@ def test_period_candidates_are_order_independent_and_held_once(logged, scenario)
             assert not preview["missing"] and not preview["differences"]
             assert all(str(entry["id"]) not in page.text for entry in before[0])
     assert state(service) == before
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_optional_summary_is_excluded_but_real_duplicate_columns_block(logged, reverse):
+    client, service = logged
+    good = ("합성장부", BIOPSY_HEADERS, [row()])
+    summary = ("합성요약", ["검사일", "시행날짜"], [[DAY, DAY]])
+    duplicate = ("합성중복", [*BIOPSY_HEADERS, "시행날짜"], [[*row(chart="T-2099"), DAY]])
+    blocked(logged, excel(good, duplicate), "tissue")
+    content = excel(*((summary, good) if reverse else (good, summary)))
+    for path in (INSPECT, PREVIEW):
+        page = upload(client, content, "tissue", path)
+        assert page.status_code == 200 and f"읽지 않은 시트: 시트 {1 if reverse else 2}" in page.text
+        assert page.context["preview"]["issue_total"] == 0 and "합성요약" not in page.text
+        assert (COMMIT in page.text) == (path == PREVIEW)
+    safety.intake.send(client, COMMIT, dict(token=import_token(page)))
+    assert service._store.imports()[0].sheet_counts == {f"시트 {2 if reverse else 1}": 1}

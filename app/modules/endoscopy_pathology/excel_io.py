@@ -294,6 +294,7 @@ class LedgerReader:
         header = [_text(cell.value) for cell in next(rows, ())]
         mapping = self.config.header_to_field()
         columns: dict[int, str] = {}
+        duplicates = []
         for index, name in enumerate(header):
             if not name:
                 continue
@@ -301,16 +302,18 @@ class LedgerReader:
                 sheet.ignored_headers.append(name)
             elif name in mapping:
                 if mapping[name] in columns.values():
-                    issues.append(Issue(sheet.sheet, 0, "DUPLICATE_HEADER", FIELD_LABELS[mapping[name]]))
+                    duplicates.append(Issue(sheet.sheet, 0, "DUPLICATE_HEADER", FIELD_LABELS[mapping[name]]))
                     sheet.skipped = True
                 columns[index] = mapping[name]
             else:
                 sheet.unknown_headers.append(f"{get_column_letter(index + 1)}열")
         present = set(columns.values())
         missing = [FIELD_LABELS[f] for f in self.config.required_fields if f not in present]
+        # 제외된 요약 시트는 장부의 오류 목록과 정렬 대상에 섞지 않는다.
+        if missing and optional:
+            return None
+        issues.extend(duplicates)
         if missing:
-            if optional:
-                return None
             issues.extend(Issue(sheet.sheet, 0, "MISSING_HEADER", label) for label in missing)
             sheet.skipped = True
             return sheet
