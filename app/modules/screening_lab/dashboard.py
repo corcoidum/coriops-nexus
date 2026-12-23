@@ -79,6 +79,16 @@ class LabDashboardService:
             with self._store.transaction():
                 yield
 
+    @contextmanager
+    def result_transaction(self, case_id: UUID):
+        """번호 연결·수기·PDF 결과도 1A 종결처럼 원행을 먼저 선점한다."""
+        with self._store.transaction() if self.persistent else self.transaction():
+            if self.persistent:
+                case = self._store.lock_for_check(case_id)
+                if case.record.received:
+                    raise UserError("이미 결과가 입력됐습니다. 다시 조회해 주세요.", 409)
+            yield
+
     def now(self):
         return self._clock.now()
 

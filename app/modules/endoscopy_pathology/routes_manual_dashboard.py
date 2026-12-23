@@ -175,8 +175,10 @@ def handoff(request: Request, service: Service, fields: Annotated[dict, Depends(
     actor = require(request, "ledger.handoff")
     if ledger != "tissue":
         raise DashboardError("조직검체 장부에서만 인계할 수 있습니다.", 422)
-    with service.transaction():
-        submission = request.app.state.forms.begin(actor.staff_id, "HANDOFF", fields)
+    def handoff_form():
+        return request.app.state.forms.begin(actor.staff_id, "HANDOFF", fields, per_request=True)
+
+    with service.edit_transaction(handoff_form=handoff_form) as submission:
         if (fields.get("target_digest") != [digest(submission.targets)] or
                 set(fields) - {"registered_by", "handed_by", "receiver_name", "confirmed_count",
                                "ledger", "request_id", "target_digest"}):
@@ -210,7 +212,7 @@ def receive(request: Request, entry_id: UUID, service: Service, report_ref: Anno
             sydney_notation: Annotated[str, Form()] = "",
             return_stage: ReturnStage = "", return_kind: ReturnKind = ""):
     require(request, "ledger.result")
-    with service.transaction():
+    with service.edit_transaction([entry_id]):
         service.receive(entry_id, report_ref, result_notation, site_summary, sydney_notation)
         audit(request, "UPDATE", "ledger_result", subjects=[service.subject_of(entry_id)])
         return case_redirect(service, entry_id, return_stage, return_kind)
@@ -221,7 +223,7 @@ def decide(request: Request, entry_id: UUID, service: Service, mode: Annotated[s
            due_date: Annotated[str, Form()] = "", reason: Annotated[str, Form()] = "",
            return_stage: ReturnStage = "", return_kind: ReturnKind = ""):
     actor = require(request, "ledger.decide")
-    with service.transaction():
+    with service.edit_transaction([entry_id]):
         service.decide(entry_id, mode, form_date(due_date), reason, actor=actor.label)
         audit(request, "UPDATE", "ledger_decision", subjects=[service.subject_of(entry_id)])
         return case_redirect(service, entry_id, return_stage, return_kind)
@@ -231,7 +233,7 @@ def decide(request: Request, entry_id: UUID, service: Service, mode: Annotated[s
 def bulk_decide(request: Request, service: Service, entry_ids: Annotated[list[UUID], Form()] = (),
                 reason: Annotated[str, Form()] = "", ledger: Annotated[str, Form()] = "tissue"):
     actor = require(request, "ledger.decide")
-    with service.transaction():
+    with service.edit_transaction(entry_ids):
         count = service.bulk_not_required(list(entry_ids), reason, actor=actor.label)
         audit(request, "UPDATE", "ledger_decision_bulk", subjects=service.subjects_of(list(entry_ids)), count=count)
         return redirect(service.ledger_path(ledger), stage="DOCTOR_PENDING", notice="bulk")
@@ -241,7 +243,7 @@ def bulk_decide(request: Request, service: Service, entry_ids: Annotated[list[UU
 def followup_done(request: Request, entry_id: UUID, service: Service, done_on: Annotated[str, Form()] = "",
                   return_stage: ReturnStage = "", return_kind: ReturnKind = ""):
     actor = require(request, "ledger.followup")
-    with service.transaction():
+    with service.edit_transaction([entry_id]):
         service.complete_followup(entry_id, form_date(done_on), actor=actor.label)
         audit(request, "UPDATE", "ledger_followup", subjects=[service.subject_of(entry_id)])
         return case_redirect(service, entry_id, return_stage, return_kind)

@@ -159,7 +159,7 @@ class CorrectionService:
 
     def submit(self, actor: Actor, domain: str, key: UUID, fields: dict, on_saved):
         with transaction(self.engine) as db:
-            form = self.forms.begin(actor.staff_id, "STOP_" + domain, fields)
+            form = self.forms.begin(actor.staff_id, "STOP_" + domain, fields, per_request=True)
             if form.targets[0] != str(key):
                 raise conflict()
             if form.result_id:

@@ -2360,7 +2360,8 @@ def test_lab_unreported_alert_survives_interrupted_review_and_shift(parts, clock
 
 @contextmanager
 def delayed_review_rollback(other, target="lab_review_start", rollback=True):
-    assert target in {"lab_review_start", "lab_hold", "lab_critical_mark", "correction_correct"}
+    assert target in {"lab_review_start", "lab_hold", "lab_critical_mark", "correction_correct",
+                      "ledger_handoff", "ledger_result", "lab_result", "lab_order"}
     fault = "RAISE EXCEPTION 'SYNTHETIC_START_FAILURE';" if rollback else ""
     with other.begin() as db:
         db.exec_driver_sql(f"""

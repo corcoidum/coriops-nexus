@@ -14,6 +14,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PgUUID, insert as pg_insert
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import DBAPIError
 
 from app.kernel.security_db import access_logs, staff
 from app.kernel.patients import PatientConflict, ensure_patient, patients
@@ -305,6 +306,16 @@ class PostgresStore:
     def entries(self) -> list[LedgerEntry]:
         with database_connection(self._engine) as connection:
             return [_from_row(row) for row in connection.execute(_entries_query())]
+
+    def lock_entries(self, ids: Iterable[UUID]) -> None:
+        query = select(exams.c.id).where(exams.c.id.in_(ids)).with_for_update(nowait=True)
+        with database_connection(self._engine) as connection:
+            try:
+                connection.execute(query).all()
+            except DBAPIError as error:
+                if getattr(error.orig, "sqlstate", None) != "55P03":
+                    raise
+                raise ConcurrentUpdate() from None
 
     def handoffs(self) -> list[Handoff]:
         columns = [handoffs.c[name] for name in ("id", "handed_at", "registered_by", "handed_by",

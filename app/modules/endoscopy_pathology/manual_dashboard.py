@@ -9,7 +9,7 @@ CLO는 원내 판정이라 인계가 없고, 결과를 기록하면 종결한다
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from hashlib import sha256
@@ -28,7 +28,7 @@ import yaml
 from app.kernel.access_log import AccessLogger
 from app.kernel.calendar import ClinicCalendar
 from app.kernel.clock import Clock, SystemClock
-from app.kernel.database import after_commit, transaction as database_transaction
+from app.kernel.database import after_commit, on_rollback, transaction as database_transaction
 from app.kernel.export_path import local_directory
 from app.kernel.form_requests import Submission, conflict
 from app.kernel.tasks import MemoryTaskStore, PostgresTaskStore, RuleBook, TaskEngine, TaskStore
@@ -207,6 +207,25 @@ class ManualDashboardService:
                 self._preview = previous_preview
                 self._tasks.invalidate_sync()
                 raise
+
+    @contextmanager
+    def edit_transaction(self, entry_ids=(), *, handoff_form=None):
+        """중지와 겹친 쓰기는 공용 잠금을 기다리기 전에 원접수에서 거부한다."""
+        with ExitStack() as locks, database_transaction(self.engine) if self.persistent else self.transaction():
+            form = handoff_form() if handoff_form else None
+            if self.persistent and not (form and form.result_id):
+                if form:
+                    entry_ids = [UUID(row[0]) for row in form.targets]
+                try:
+                    self._store.lock_entries(entry_ids)
+                except ConcurrentUpdate:
+                    raise DashboardError("다른 작업이 진행 중입니다. 중지하고 담당자와 원접수를 다시 대조하세요.", 409) from None
+                # 서비스 잠금은 COMMIT까지 유지한다. 인계 대상 전체는 이후 집합 잠금 아래 다시 읽는다.
+                locks.enter_context(self._lock)
+                on_rollback(self._tasks.invalidate_sync)
+                if form:
+                    form.journal.lock()
+            yield form
 
     # ---------- 접속기록용 정보주체(차트번호) 조회
 
