@@ -291,7 +291,8 @@ class LabDashboardService:
         with self._lock:
             case, name, chosen = self._review_input(case_id, item_names, marked_by, version, none)
             if not case.reviewed and (not case.review_in_progress or set(case.pending_items) == chosen):
-                return None
+                # 기존 미결 재개는 같은 버전으로 확정하고, 최초 검토는 시작 이력이 없다.
+                return case.version if case.review_in_progress else None
             revision = case.version + 1
             event = {"action": "REVIEW_STARTED", "items": [i.name for i in case.record.items if i.name in chosen],
                      "by": name, "at": self.now().isoformat(), "version": revision}

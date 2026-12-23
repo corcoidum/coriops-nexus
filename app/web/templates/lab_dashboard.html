@@ -47,8 +47,8 @@
         {% for case in cases %}
           <tr class="{% if selected and case.id == selected.id %}selected-row{% endif %} {% if case.critical %}critical-row{% endif %}">
             <td><a class="patient-link" href="{{ link(stage, case.id) }}">{{ case.display_name }}</a><span class="cell-sub">{{ case.record.chart_no }} · {{ case.record.report_ref or "번호 대조 전" }}</span><span class="cell-sub lab-receipt">회차 {{ case.id }}</span></td>
-            <td><span>{{ case.record.exam_kinds|join(', ') }}</span>{% if case.record.received_date %}<span class="cell-sub">접수 {{ case.record.received_date.strftime('%Y.%m.%d') }}</span>{% endif %}</td>
-            <td>{% if case.hold %}<strong class="cell-sub alert-text danger">회차 보류</strong>{% endif %}<span class="stage-pill {{ case.stage|lower }}">{{ "재검토 미결" if case.review_in_progress else stage_labels[case.stage] }}</span>{% if case.review_in_progress %}<span class="cell-sub{% if case.stage == 'CRITICAL_PENDING' %} alert-text danger{% endif %}">{{ prior(case) }}</span>{% elif case.critical %}<span class="cell-sub alert-text danger">위급치</span>{% endif %}</td>
+            <td><span>{{ case.record.exam_kinds|join(', ') }}</span>{% if case.record.received_date %}<span class="cell-sub">원내 접수 {{ case.record.received_date.strftime('%Y.%m.%d') }}</span>{% endif %}</td>
+            <td>{% if case.hold %}<strong class="cell-sub alert-text danger">{{ hold_reasons[case.hold.reason] }} · 회차 보류</strong>{% endif %}<span class="stage-pill {{ case.stage|lower }}">{{ "재검토 미결" if case.review_in_progress else stage_labels[case.stage] }}</span>{% if case.review_in_progress %}<span class="cell-sub{% if case.stage == 'CRITICAL_PENDING' %} alert-text danger{% endif %}">{{ prior(case) }}</span>{% elif case.critical %}<span class="cell-sub alert-text danger">위급치</span>{% endif %}</td>
             <td>{% if results[case.id] %}<span class="finding-text">{{ results[case.id] }}</span>{% else %}<span class="cell-sub">—</span>{% endif %}</td>
             <td><a class="row-action" href="{{ link(stage, case.id) }}">{{ action(case) }} <span aria-hidden="true">›</span></a></td>
           </tr>
@@ -84,7 +84,7 @@
             <div><dt>접수번호</dt><dd>{{ r.report_ref }}</dd></div>
             <div><dt>분류</dt><dd>{{ r.exam_kinds|join(', ') or '—' }}</dd></div>
             {% if r.entrusted_date %}<div><dt>위탁날짜</dt><dd>{{ r.entrusted_date.strftime('%Y.%m.%d') }}</dd></div>{% endif %}
-            {% if r.report_date and r.items %}<div><dt>회신날짜</dt><dd>{{ r.report_date.strftime('%Y.%m.%d') }}</dd></div>{% endif %}
+            {% if r.report_date and r.received %}<div><dt>결과보고일</dt><dd>{{ r.report_date.strftime('%Y.%m.%d') }}</dd></div>{% endif %}
             <div><dt>결과</dt><dd>{% if results[selected.id] %}<span class="finding-text">{{ results[selected.id] }}</span>{% else %}미수신{% endif %}</dd></div>
           </dl>
           {% if r.received %}
@@ -123,7 +123,7 @@
           {% endif %}
           {% if not actor.can('ledger.result') and sel != 'DONE' %}<p class="form-intro">조회 가능한 기록입니다. 결과·보고·확인은 담당 권한의 계정으로 기록합니다.</p>{% else %}
           {% if sel == 'RESULT_PENDING' and not r.report_ref %}
-          <p>원의뢰 대조 전에는 저장할 수 없습니다. 접수일·분류·회차를 원의뢰와 대조하세요. 근거가 없거나 다르면 미결로 두세요.</p>
+          <p>원의뢰 대조 전에는 저장할 수 없습니다. 원내 접수일·분류·회차를 원의뢰와 대조하세요. 근거가 없거나 다르면 미결로 두세요.</p>
           <form action="/lab/cases/{{ selected.id }}/bind-order" method="post">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <input type="hidden" name="version" value="{{ selected.version }}">

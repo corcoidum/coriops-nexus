@@ -4,7 +4,7 @@
 {% block footer %}<span>CoriOps Nexus · 혈액 PDF 입력 보조</span><span>원본 대조 후 직원이 저장합니다</span>{% endblock %}
 {% block content %}
 <div class="page-heading"><div><span class="eyebrow">PDF ASSIST</span><h1>혈액 PDF 입력 보조</h1><p>로컬 추출 → 환자·원의뢰 회차 대조 → 직원 확인 → 결과 저장. 원문 파일과 추출 전문은 저장·외부 전송하지 않습니다.</p></div></div>
-<section class="panel"><div class="panel-header"><div><h2>선택한 접수</h2><p>{{ case.record.patient_name }} · {{ case.record.chart_no }} · {{ case.record.received_date.isoformat() }} · {{ case.record.exam_kinds|join(", ") }} · 회차 {{ case.id }} · v{{ case.version }} · {{ case.record.report_ref or "번호 대조 전" }}</p></div><a class="text-link" href="/lab?selected_id={{ case.id }}">수기 입력으로 돌아가기</a></div>
+<section class="panel"><div class="panel-header"><div><h2>선택한 접수</h2><p>{{ case.record.patient_name }} · {{ case.record.chart_no }} · 원내 접수일 {{ case.record.received_date.isoformat() }} · {{ case.record.exam_kinds|join(", ") }} · 회차 {{ case.id }} · v{{ case.version }} · {{ case.record.report_ref or "번호 대조 전" }}</p></div><a class="text-link" href="/lab?selected_id={{ case.id }}">수기 입력으로 돌아가기</a></div>
 <div class="detail-body">
 {% if preview %}
   {% if preview.issues %}<div class="notice" role="alert"><strong>대조·형식 검토가 필요합니다. 저장할 수 없습니다.</strong><ul>{% for issue in preview.issues %}<li>{{ issue }}</li>{% endfor %}</ul></div><p><a href="/lab">혈액 장부에서 올바른 원내 접수일·분류·회차·번호를 다시 선택하세요.</a> 수탁기관 접수일·검사일·보고일은 원내 접수일이 아닙니다. 날짜 출처가 모호하면 보류하고 원본을 고치지 마세요. 독립 원의뢰와 대조한 뒤 수기로 입력하세요. 다른 환자의 추출 값은 이 화면에 표시하지 않습니다.</p><a class="button secondary" href="/lab/pdf/{{ case.id }}">다른 파일로 다시 확인</a>

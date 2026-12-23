@@ -156,7 +156,7 @@ def mark_critical(request: Request, case_id: UUID, service: Service,
     try:
         with service.transaction():
             started = service.start_re_review(case_id, items, name, version=version, none=no_critical == "1")
-            if started is not None:
+            if started is not None and started != version:
                 audit(request, "UPDATE", "lab_review_start", count=len(items), subjects=[service.subject_of(case_id)])
     except UserError:
         raise
@@ -170,7 +170,9 @@ def mark_critical(request: Request, case_id: UUID, service: Service,
     except UserError:
         raise
     except Exception:
-        raise UserError("검토·재검토 확정을 확인하지 못했습니다. " + STOP_GUIDE, 500) from None
+        if started is None:
+            raise
+        raise UserError("재검토 확정을 확인하지 못했습니다. " + STOP_GUIDE, 500) from None
     return case_redirect(case_id)
 
 

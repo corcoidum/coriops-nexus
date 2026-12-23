@@ -55,6 +55,10 @@ def engine():
     engine = create_engine(database_url())
     command.upgrade(alembic_config(), "head")
     yield engine
+    # 다음 모듈의 빈 DB 이관 시험에 합성 보류가 넘어가지 않도록 전용 시험 DB에서만 정리한다.
+    with engine.begin() as connection:
+        connection.execute(text("SET LOCAL session_replication_role = replica"))
+        connection.execute(text("TRUNCATE lab_holds"))
     engine.dispose()
 
 
@@ -1832,6 +1836,10 @@ def test_lab_explicit_hold_before_and_after_check_survives_handover(parts, clock
         path, _, close, _ = ready_for_re_review(a, b, app, service.engine, reported=True)
         if closed:
             assert b.post(path + "check", data=close, follow_redirects=False).status_code == 303
+            # 확인이 먼저 확정되면 과거 화면의 보류도 거부한다. 완료 상태를 다시 보고 회신을 등록한다.
+            stale = {"version": close["version"], "csrf_token": csrf(a), "confirmed": "1", "reason": "CORRECTION"}
+            assert a.post(path + "hold", data=stale).status_code == 409
+            assert not any(r.target_type == "lab_hold" for r in logs(service.engine))
         [old] = PostgresLabStore(service.engine).cases()
         form = {"version": old.version, "csrf_token": csrf(a), "confirmed": "1",
                 "reason": "LATE_REPLY" if closed else "CORRECTION"}
@@ -1848,6 +1856,11 @@ def test_lab_explicit_hold_before_and_after_check_survives_handover(parts, clock
         assert b.post(path + "check", data=close).status_code == 409
         assert b.post(path + "check", data={**close, "version": old.version + 1}).status_code == 409
         assert "회차 보류" in nurse.get("/").text and path + "hold" not in nurse.get("/lab").text
+        make_staff(auth, "holdprivacy", ["PRIVACY_OFFICER"])
+        with client_for(app) as privacy:
+            login(privacy, "holdprivacy")
+            assert "회차 보류" not in privacy.get("/").text
+            assert privacy.get("/lab?stage=HELD").status_code == 403
     other = create_engine(database_url())
     try:
         restarted = create_app(ManualDashboardService(clock=clock, store=PostgresStore(other), export_dir=tmp_path),
