@@ -46,7 +46,7 @@ python scripts/https_smoke.py
 python scripts/verify_backup.py
 ```
 
-- `0009_form_events (head)` 한 줄을 확인한다. 빈 DB와 0005~0008 이관은 장부·백업 스모크에서 검증한다. `test_upgrade_0008_keeps_original_review_hold_and_audit`는 새 합성 DB의 0008에 미보고·보류와 이력을 남기고 0009 이관 뒤 모든 대상 행을 비교한다. 기존 회차에 소급 발급된 요청은 0건이어야 한다.
+- [2A](corrections-2a.md)에서는 `0010_corrections (head)` 한 줄을 확인한다. 빈 DB와 0005~0009 이관은 장부·백업 스모크에서 검증한다. `test_upgrade_0008_keeps_original_review_hold_and_audit`는 새 합성 DB의 0008에 미보고·보류와 이력을 남기고 0010 이관 뒤 모든 대상 행을 비교한다. 기존 회차에 소급 발급된 요청은 0건이어야 한다.
 - 구 1B 거부 재시험은 별도 빈 tmpfs PostgreSQL 16 전용 클러스터에서만 한다. `git archive 434aeb60`의 코드로 `python -m scripts.prepare_db`를 실행하고 합성 직원으로 새 혈액 폼을 1회 연다. 현재 코드에서 같은 DB의 준비와 `nexus_app` 기동이 모두 거부되어야 한다. 전후 `pg_dump`에서 임의의 `\restrict`·`\unrestrict` 행만 제외한 지문, 버전과 발급 건수(1건)를 대조한다.
 ### 채움 문자와 nil UUID 재시험
 
