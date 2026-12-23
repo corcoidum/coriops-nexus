@@ -424,12 +424,14 @@ class TaskEngine:
         self._sync(now)
         scope = "ALL" if subjects is None else "SUBJECTS"
         try:
-            candidates = [c for c in self._evaluate(now) if c.rule_id in self.book.specs]
-            if subjects is not None:
-                candidates = [c for c in candidates if c.subject_id in subjects]
-            run_id = uuid4()
-            wanted = {c.dedupe_key: c for c in candidates}
             with self.store.locked() as tx:
+                # 앞선 업무의 COMMIT을 기다린 뒤 잠금을 가진 연결로 원행과 열린 할 일을 함께 읽는다.
+                now = self._clock.now()
+                candidates = [c for c in self._evaluate(now) if c.rule_id in self.book.specs]
+                if subjects is not None:
+                    candidates = [c for c in candidates if c.subject_id in subjects]
+                run_id = uuid4()
+                wanted = {c.dedupe_key: c for c in candidates}
                 # 조건이 풀린 열린 할 일은 저절로 닫는다.
                 stale = [t.id for t in tx.open_tasks(subjects) if t.dedupe_key not in wanted]
                 # 처음 보는 키만 만든다. 이미 있던 키(열림·닫힘 모두)는 다시 만들지 않는다.

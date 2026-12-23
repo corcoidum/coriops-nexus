@@ -1,16 +1,19 @@
 """격리 PG16에서 실제 집합·규칙·감사 잠금과 별도 세션의 원행을 관찰한다."""
 
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from datetime import date, timedelta
 from uuid import uuid4
 
+import pytest
 from sqlalchemy import create_engine
 
 from app.kernel.access_log import LOCK_KEY
 from app.modules.endoscopy_pathology.ledger_db import database_url
 from app.modules.endoscopy_pathology.ledger_model import LedgerEntry
+from ledger_helpers import biopsy_row, import_token, period_book
 import test_excel_safety as safety
-from test_excel_safety import COMMIT, DAY, auth, issue, state, wait_for_lock
+from test_excel_safety import COMMIT, DAY, auth, intake, issue, state, upload, wait_for_lock
 from uvicorn_helpers import loopback_client, loopback_server
 
 
@@ -87,3 +90,87 @@ def test_first_rule_sync_disconnect_does_not_poison_concurrent_result(logged, cl
         assert db.exec_driver_sql("""
             SELECT t.subject_id, r.rule_id, t.status FROM tasks t JOIN rules r ON t.rule_id=r.id
         """).all() == [(entry_id, "PATH.L03", "OPEN")]
+
+
+def overdue_form(client, ledger):
+    day = date(2026, 9, 1)
+    charts = ("T-7301", "T-7302")
+    if ledger == "tissue":
+        rows = [biopsy_row(day, "", chart, "합성대조", result="") for chart in charts]
+    else:
+        rows = [[day, chart, "합성대조", "M", ""] for chart in charts]
+    page = upload(client, period_book(ledger, rows), ledger)
+    return dict(csrf_token=auth.csrf(client), token=import_token(page))
+
+
+def overdue_tasks():
+    with observer() as db:
+        return db.exec_driver_sql("""
+            SELECT e.id, t.status, t.id, t.resolved_by FROM exams e
+            JOIN tasks t ON t.subject_id=e.id JOIN rules r ON r.id=t.rule_id
+            WHERE r.rule_id='PATH.L02' ORDER BY e.id
+        """).all()
+
+
+@pytest.mark.parametrize("ledger", ["tissue", "clo"])
+@pytest.mark.parametrize("other_app", [False, True])
+@pytest.mark.parametrize("delay", ["audit", "commit", "rollback"])
+def test_full_run_waits_for_latest_exam_candidates(logged, clock, ledger, other_app, delay):
+    a, service = logged
+    other = intake.another(clock, "secondshift") if other_app else auth.client_for(a.app)
+    with other as b, ThreadPoolExecutor(2) as pool:
+        if not other_app:
+            assert auth.login(b, "secondshift").status_code == 303
+        for app in (a.app, b.app):
+            assert app.state.dashboard_service.tasks.run().status == "SUCCEEDED"
+        clock.moment += timedelta(minutes=6)
+        form = overdue_form(a, ledger)
+        key = LOCK_KEY if delay == "audit" else 6149824
+        trigger = (nullcontext() if delay == "audit" else
+                   auth.delayed_review_rollback(service.engine, "excel_commit", rollback=delay == "rollback"))
+        with trigger, observer() as gate:
+            gate.exec_driver_sql("SELECT pg_advisory_xact_lock(%s)", (key,))
+            commit = pool.submit(a.post, COMMIT, data=form)
+            wait_for_lock(gate, key, commit)
+            read = pool.submit(b.get, "/tasks?scope=all" if other_app else "/dashboard?new=1")
+            wait_for_lock(gate, 7340012, read)
+            assert not overdue_tasks()
+        assert read.result(timeout=8).status_code == 200
+        response = commit.result(timeout=8)
+        if delay == "rollback":
+            assert response.status_code == 500 and not overdue_tasks()
+            empty = state(service)
+            assert not any(empty[:4]) and not empty[-1] and not empty[7]
+            response = a.post(COMMIT, data=form)
+        assert response.status_code == 200 and a.post(COMMIT, data=form).status_code == 410
+        saved = state(service)
+        tasks = overdue_tasks()
+        assert len(saved[0]) == len(saved[1]) == len(saved[-1]) == len(tasks) == 2
+        assert len(saved[2]) == 1 and not saved[3]
+        assert {str(t[0]) for t in tasks} == {e["id"] for e in saved[0]}
+        assert all(t[1] == "OPEN" for t in tasks) and all(run["status"] == "SUCCEEDED" for run in saved[8])
+        clock.moment += timedelta(minutes=6)
+        page = b.get("/tasks?scope=all")
+        path = "/dashboard" if ledger == "tissue" else "/clo"
+        for entry_id, *_ in tasks:
+            assert f'href="{path}?selected_id={entry_id}"' in page.text
+        assert overdue_tasks() == tasks
+        for index, (entry_id, *_) in enumerate(tasks):
+            fields = (dict(report_ref=f"T73{index:02d}", result_notation="H#1", site_summary="합성 위치")
+                      if ledger == "tissue" else dict(result_notation="+"))
+            assert intake.send(b, f"/ledger/cases/{entry_id}/receive", fields).status_code == 303
+            assert [t[1] for t in overdue_tasks()] == ["AUTO_RESOLVED"] * (index + 1) + ["OPEN"] * (1 - index)
+        assert len(state(service)[3]) == 2
+
+
+@pytest.mark.parametrize("status", ["DONE", "DISMISSED"])
+def test_full_run_preserves_manual_resolution_and_original_task_ids(logged, clock, status):
+    client, service = logged
+    assert client.post(COMMIT, data=overdue_form(client, "tissue")).status_code == 200
+    before = overdue_tasks()
+    assert len(before) == 2
+    for _, _, task_id, _ in before:
+        service.tasks.close(task_id, status, "합성확인", "합성 수기 처리")
+    clock.moment += timedelta(minutes=6)
+    assert client.get("/tasks?scope=all").status_code == 200
+    assert overdue_tasks() == [(entry, status, key, "합성확인") for entry, _, key, _ in before]
