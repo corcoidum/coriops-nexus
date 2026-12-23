@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import re
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -99,7 +99,7 @@ def test_unknown_stage_rejected(client):
     {"exam_kinds": ["UNKNOWN"]}, {"exam_kinds": []}, {"age": "131"}, {"age": "-1"}, {"sex": "UNKNOWN"},
 ])
 def test_intake_validates_identity_date_and_classification(client, app, changes):
-    data = {"chart_no": "T-L0300", "patient_name": "테스트접수", "received_date": "2026-11-05",
+    data = {"intake_id": str(uuid4()), "chart_no": "T-L0300", "patient_name": "테스트접수", "received_date": "2026-11-05",
             "exam_kinds": ["일반검진6종"], "csrf_token": app.state.csrf_token}
     data.update(changes)
     data.update(request_fields(client, "/lab/cases"))

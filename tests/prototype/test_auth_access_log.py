@@ -895,7 +895,7 @@ def ordered_intake(client, token, **changes):
 
 
 def lab_intake(client, token, *, repeat=False, **changes):
-    data = {"csrf_token": token, "chart_no": "T-L0101", "patient_name": "테스트혈액",
+    data = {"csrf_token": token, "intake_id": str(uuid4()), "chart_no": "T-L0101", "patient_name": "테스트혈액",
             "received_date": "2026-11-05", "exam_kinds": ["일반검진6종"], "sex": "F", "age": "45"}
     data.update(changes)
     if "request_id" not in data:

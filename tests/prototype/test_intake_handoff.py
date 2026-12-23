@@ -297,6 +297,35 @@ def test_handoff_forgeries_defaults_and_changed_pending_set(logged):
     assert len(state(service)[2]) == 1
 
 
+def test_new_lab_http_requires_receipt_uuid_and_retries_same_request(logged):
+    client, service = logged
+    data = intake(client, "LAB")
+    key = data["intake_id"]
+    before = state(service)
+    for value in (None, "", "  ", "not-a-uuid"):
+        bad = {**data, "intake_id": value}
+        if value is None:
+            del bad["intake_id"]
+        response = send(client, LAB, bad)
+        assert response.status_code == 422
+        assert "not-a-uuid" not in response.text and data["chart_no"] not in response.text
+        assert state(service) == before
+        with service.engine.connect() as db:
+            assert db.exec_driver_sql("SELECT count(*) FROM patients").scalar_one() == 0
+            assert db.exec_driver_sql("SELECT phase FROM form_events").scalars().all() == ["ISSUED"]
+    accepted = send(client, LAB, data)
+    assert accepted.status_code == 303 and key in accepted.headers["location"]
+    fixtures.source_order(service.engine, key, chart=data["chart_no"], name=data["patient_name"])
+    bind = send(client, f"/lab/cases/{key}/bind-order", dict(version=1, report_ref="TEST-LAB-0101"))
+    assert bind.status_code == 303
+    saved = state(service)
+    assert len(saved[3]) == len(saved[-1]) == 1
+    assert saved[3][0][0]["report_ref"] == "TEST-LAB-0101" and not saved[3][0][0]["review_history"]
+    assert [r.action for r in saved[-2]] == ["CREATE", "UPDATE"]
+    assert send(client, LAB, data).headers["location"] == accepted.headers["location"]
+    assert state(service) == saved
+
+
 def test_late_mismatched_order_blocks_manual_and_pdf_without_changing_original(logged):
     a, service = logged
     data = intake(a, "LAB", chart="T-PDF0001")
