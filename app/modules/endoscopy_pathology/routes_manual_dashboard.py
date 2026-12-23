@@ -410,7 +410,12 @@ def import_commit(request: Request, service: Service, form: ImportForm):
             audit(request, "IMPORT", "excel_commit", subjects=subjects, count=count)
             _recheck(request)
         # COMMIT 반환 후 같은 POST에만 응답한다. URL·세션 공용 알림으로 다른 탭에 전달하지 않는다.
-        _recheck(request)
+        try:
+            _recheck(request)
+        except DashboardError:
+            request.state.import_unverified = True
+            raise DashboardError("저장됐을 수 있으니 재전송·재입력하지 마세요. 권한 있는 담당자와 원장부·기존 엑셀·"
+                                 "이관 묶음·성공 감사를 대조하고 미확인 사항을 인계하세요.", 403) from None
         return render(request, "excel_receipt.html", {"count": count, "reference": reference})
 
 

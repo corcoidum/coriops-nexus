@@ -2,7 +2,7 @@
 <html lang="ko">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>입력 확인 · CoriOps Nexus</title><link rel="stylesheet" href="/static/dashboard.css"></head>
 <body><main class="error-page"><span class="eyebrow">CORIOPS NEXUS · 합성 시연</span>
-<h1>{% if request.url.path.startswith('/corrections/') %}처리 중지 · 미결 이력 확인{% elif request.state.lab_failure == 500 %}종결 중지 · 저장 여부 확인 필요{% else %}입력을 확인해 주세요{% endif %}</h1>
+<h1>{% if request.state.import_unverified %}확정 응답 확인 불가 · 재입력 중지{% elif request.url.path.startswith('/corrections/') %}처리 중지 · 미결 이력 확인{% elif request.state.lab_failure == 500 %}종결 중지 · 저장 여부 확인 필요{% else %}입력을 확인해 주세요{% endif %}</h1>
 {% if request.url.path.startswith("/corrections/") and status_code in (401, 403) %}
 <p>로그인과 처리 권한, 화면의 유효 여부를 담당자와 확인하세요.</p>
 {% else %}<p>{{ message }}</p>{% endif %}

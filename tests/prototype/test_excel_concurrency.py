@@ -261,3 +261,35 @@ def test_confirmed_check_violation_allows_one_explicit_retry(logged):
     safety.reject(client, form, 410)
     saved = state(service)
     assert len(saved[0]) == len(saved[2]) == len(saved[-1]) == 1
+
+
+@pytest.mark.parametrize("stage", ["before", "during_logout", "during_expiry"])
+def test_authorization_loss_distinguishes_commit_window_without_exposing_receipt(logged, clock, stage):
+    client, service = logged
+    issued = upload(client)
+    reference = issued.context["preview"]["reference"]
+    form = dict(token=import_token(issued), csrf_token=auth.csrf(client))
+    during = stage != "before"
+    key = 6149824 if during else 7340013
+    trigger = auth.delayed_review_rollback(service.engine, "excel_commit", rollback=False) if during else nullcontext()
+    with ThreadPoolExecutor(1) as pool:
+        with trigger, observer() as gate:
+            gate.exec_driver_sql("SELECT pg_advisory_xact_lock(%s)", (key,))
+            job = pool.submit(client.post, COMMIT, data=form)
+            wait_for_lock(gate, key, job)
+            if stage == "during_expiry":
+                clock.moment += timedelta(minutes=16)
+            else:
+                client.app.state.auth.logout(client.cookies["coriops_session"])
+        response = job.result(timeout=8)
+    assert response.status_code == 403 and "no-store" in response.headers["cache-control"]
+    assert ("확정 응답 확인 불가" in response.text) == during
+    assert ("저장됐을 수 있으니" in response.text) == during
+    assert all(value not in response.text for value in (form["token"], form["csrf_token"], reference,
+                                                        "합성대조", "T-9111", "저장했습니다", "1건", "firstshift"))
+    saved = state(service)
+    assert len(saved[0]) == len(saved[2]) == len(saved[-1]) == int(during)
+    assert client.post(COMMIT, data=form).status_code == 401
+    assert auth.login(client, "firstshift").status_code == 303
+    safety.reject(client, dict(form, csrf_token=auth.csrf(client)), 410)
+    assert state(service) == saved
