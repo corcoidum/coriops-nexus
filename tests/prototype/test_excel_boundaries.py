@@ -1,0 +1,95 @@
+"""합성 XLSX 원본과 직원 화면, 별도 PostgreSQL 조회로 가져오기 경계를 확인한다."""
+
+from io import BytesIO
+
+from openpyxl import Workbook
+import pytest
+
+from ledger_helpers import BIOPSY_HEADERS, SHORT_HEADERS, biopsy_row, import_token, short_row
+import test_excel_safety as safety
+from test_excel_safety import COMMIT, DAY, PREVIEW, state, upload
+
+
+engine, clean, clock, parts, logged = safety.engine, safety.clean, safety.clock, safety.parts, safety.logged
+CLO = ["검사일", "차트번호", "수진자명", "성별", "CLO결과"]
+SHORT = [DAY, "T-2001", "합성대조", "M", "+"]
+INSPECT = "/ledger/preview"
+
+
+def row(ref="", chart="T-2001", kind="stomach", count=2):
+    return biopsy_row(DAY, ref, chart, "합성대조", kind=kind, count=count, reported=DAY)
+
+
+def excel(*sheets):
+    book = Workbook()
+    for n, (title, headers, rows) in enumerate(sheets):
+        sheet = book.create_sheet() if n else book.active
+        sheet.title = title
+        sheet.append(headers)
+        for record in rows:
+            sheet.append(record)
+    out = BytesIO()
+    book.save(out)
+    return out.getvalue()
+
+
+def compare(client, content, ledger="tissue"):
+    return upload(client, content, ledger, "/ledger/reconcile", start=str(DAY), end=str(DAY))
+
+
+def blocked(logged, content, ledger):
+    client, service = logged
+    before = state(service)
+    for path in (INSPECT, PREVIEW):
+        page = upload(client, content, ledger, path)
+        assert page.status_code == 200 and "파일 전체 저장 보류" in page.text
+        assert 'name="token"' not in page.text and COMMIT not in page.text
+    assert not service._previews and state(service) == before
+
+
+@pytest.mark.parametrize("title, ledger, headers, data", [
+    ("CLO", "clo", BIOPSY_HEADERS, row("R099", kind="colon")),
+    ("CLO", "clo", [*CLO[:-1], "조직검사결과"], SHORT),
+    ("Biopsy", "tissue", CLO, SHORT),
+    ("CLO", "clo", [*CLO[:-1], "결과", "부위"], [*SHORT, "합성"]),
+    ("Biopsy", "tissue", [*BIOPSY_HEADERS[:14], "CLO결과", *BIOPSY_HEADERS[15:]], row()),
+])
+def test_conflicting_schema_blocks_entire_file(logged, title, ledger, headers, data):
+    other = ("조직검체장부", BIOPSY_HEADERS, [row("R090", "T-2090")])
+    bad = (title, headers, [data])
+    blocked(logged, excel(other, bad), "")
+    blocked(logged, excel(bad), ledger)
+    page = compare(logged[0], excel(bad), ledger)
+    assert page.status_code == 200 and "건너뜀" in page.text and "대조 미완료" in page.text
+    assert page.context["preview"]["excel_total"] == 0
+
+
+@pytest.mark.parametrize("result", ["", "+"])
+def test_wrong_explicit_choice_cannot_reimport_exact_clo_file(logged, result):
+    client, service = logged
+    sheet = ("CLO", CLO, [[*SHORT[:-1], result]])
+    content = excel(sheet)
+    token = import_token(upload(client, content, ""))
+    safety.intake.send(client, COMMIT, dict(token=token))
+    blocked(logged, content, "tissue")
+    normal = ("Biopsy", BIOPSY_HEADERS, [row("R090", "T-2090")])
+    blocked(logged, excel(normal, sheet), "tissue")
+    blocked(logged, excel(normal), "clo")
+    blocked(logged, excel(("CLO", [*CLO[:-1], "검사결과"], [SHORT])), "tissue")
+    assert [e.kind for e in service._store.entries()] == ["CLO"]
+
+
+def test_approved_mixed_workbook_keeps_five_distinct_exams(logged):
+    client, service = logged
+    content = excel(("Biopsy", BIOPSY_HEADERS, [row("R001"), row("R002", count=3), row(kind="colon")]),
+                    ("CLO", CLO, [SHORT]),
+                    ("Stool", SHORT_HEADERS, [short_row(DAY, "R001", "T-2001", "합성대조", reported=DAY)]))
+    token = import_token(upload(client, content, ""))
+    safety.intake.send(client, COMMIT, dict(token=token))
+    before = state(service)
+    assert tuple(map(len, before[:4])) == (5, 5, 1, 5) and len(before[-1]) == 1
+    assert "새로 저장할 행 없음" in upload(client, content, "").text
+    for ledger, total in (("tissue", 3), ("clo", 1)):
+        preview = compare(client, content, ledger).context["preview"]
+        assert preview["same_total"] == total and preview["pending_total"] == preview["missing_total"] == 0
+    assert state(service) == before

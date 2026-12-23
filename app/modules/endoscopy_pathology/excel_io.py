@@ -247,7 +247,7 @@ class LedgerReader:
 
     def read(self, data: bytes, today: date, kind: str | None = None, *,
              period: tuple[date, date] | None = None) -> ParsedWorkbook:
-        """kind를 주면 시트 이름과 관계없이 모든 시트를 그 종류로 읽는다(장부별 파일, A27).
+        """월별 시트에는 지정한 종류를 적용하되 명시된 장부나 전용 열과 충돌하면 보류한다.
         기간 대조는 다른 장부로 명시된 시트를 빼고, 필수 열이 없는 시트도 오류로 보고한다."""
         try:
             workbook = load_workbook(BytesIO(data), read_only=True, data_only=False)
@@ -266,7 +266,7 @@ class LedgerReader:
                 sheet_kind = kind or named_kind
                 sheet = None if sheet_kind is None else self._read_sheet(
                     worksheet, label, sheet_kind, today, result.issues,
-                    optional=kind is not None and not period, period=period)
+                    optional=kind is not None and not period, period=period, named_kind=named_kind)
                 if sheet is None:
                     result.other_sheets.append(label)
                     continue
@@ -285,7 +285,8 @@ class LedgerReader:
         return result
 
     def _read_sheet(self, worksheet, label: str, kind: str, today: date, issues: list[Issue],
-                    optional: bool = False, period: tuple[date, date] | None = None) -> SheetResult | None:
+                    optional: bool = False, period: tuple[date, date] | None = None,
+                    named_kind: str | None = None) -> SheetResult | None:
         sheet = SheetResult(kind=kind, sheet=label)
         # 작성 도구가 누락·축소한 시트 범위 때문에 실제 행을 놓치지 않는다.
         worksheet.reset_dimensions()
@@ -315,17 +316,20 @@ class LedgerReader:
             return sheet
         if sheet.skipped:
             return sheet
+        # 값이나 결과의 의미를 추정하지 않는다. 일반 별칭과 기존 단축 장부는 유지한다.
+        tissue_fields = {"procedure_type", "site", "specimen_count", "sydney"}
+        if ((named_kind and named_kind != kind)
+                or (kind != "BIOPSY" and present & tissue_fields)
+                or (period and kind == "CLO" and present - {*self.config.required_fields, "sex", "result"})):
+            issues.append(Issue(sheet.sheet, 0, "OTHER_LEDGER"))
+            sheet.skipped = True
+            return sheet
+        for result_header, owner in (("조직검사결과", "BIOPSY"), ("CLO결과", "CLO")):
+            if result_header in header and kind != owner:
+                issues.append(Issue(sheet.sheet, 0, "WRONG_RESULT_HEADER", result_header))
+                sheet.skipped = True
+                return sheet
         if period:
-            if kind == "CLO" and present - {*self.config.required_fields, "sex", "result"}:
-                issues.append(Issue(sheet.sheet, 0, "OTHER_LEDGER"))
-                sheet.skipped = True
-                return sheet
-            # 가져오기용 공통 별칭 중 다른 장부에만 쓰는 결과 열은 대조 근거가 될 수 없다.
-            other_result = "조직검사결과" if kind == "CLO" else "CLO결과"
-            if other_result in header:
-                issues.append(Issue(sheet.sheet, 0, "WRONG_RESULT_HEADER", other_result))
-                sheet.skipped = True
-                return sheet
             expected = ("sex", "result") if kind == "CLO" else (
                 "age", "sex", "procedure_type", "report_ref", "specimen_count", "site", "entrusted_on", "registered_by",
                 "handed_by", "received_by", "reported_on", "result", "sydney")
