@@ -44,6 +44,16 @@
 
 시작 자체가 롤백된 뒤 새로 들어온 요청에는 이전 검토가 남아 있을 수 있다. 409나 시작 실패 경고를 받으면 자동 재시도하지 않는다. 종결을 중지하고 교대 담당자에게 인계한 뒤 원본·최신 회차·시작 감사와 검토 이력을 대조한다. 미저장이면 권한 있는 담당자가 재검토를 다시 제출한다. 시작이 이미 커밋됐다면 응답 유실·확정 실패 때도 미결로 남으므로 최신 화면에서 이어서 처리한다.
 
+### 단일 Uvicorn에서 미리보기와 종결이 겹칠 때
+
+기준 `711c0559`에서 시작 감사 INSERT 뒤 COMMIT을 지연하고, PDF 미리보기가 회차 조회 잠금을 기다릴 때 다른 세션에서 종결을 한 번 보냈다. v3·v4 모두 서버 TCP 수신 큐에 요청 전체가 도착했지만 이벤트 루프가 멈춰 시작 롤백 이후에야 앱이 요청을 처리했다. 종결 303과 감사 1건이 남았다. 미리보기가 없는 대조군은 잠금 해제 전 409였다.
+
+PDF의 파일 읽기·추출·조회·감사를 FastAPI 동기 경로에서 실행한다. 파일은 추출 전에 닫고 발급 중 감사 실패·취소 예외가 나면 이번 토큰만 폐기한다. 같은 우회가 재현된 엑셀 가져오기 미리보기·기간 대조·권한 거부와 로그인 성공 감사도 동기 대기를 이벤트 루프 밖으로 옮겼다. DB 모드의 엑셀 단일 미리보기와 건수 감사는 장부 트랜잭션 안에서 처리한다. 실패하면 직전 미리보기를 보존한다.
+
+회귀 시험은 격리 PostgreSQL 16의 지연 트리거와 별도 연결, 단일 Uvicorn의 합성 로그인 세션을 쓴다. 두 버전 모두 지연 중에 종결 409와 익명 로그인 **화면** 200을 수신하고 나서 시작 잠금을 해제한다. 로그인 성공이나 미리보기 자체의 응답은 감사 순번을 기다린다. 시작 롤백 후 회차와 종결 감사가 그대로인지, 재시도·전체 재보고 후 종결되는지 확인한다. `-s` 출력은 시작 대기를 관측한 시점부터 송신·ASGI 진입·응답·지연 해제 직전까지의 상대 시간(µs)이다.
+
+**한계** — NOWAIT는 대상 행 잠금을 시도할 때 충돌한 요청을 거부한다. 네트워크 지연, 작업 스레드·DB 연결 고갈 등으로 시작 롤백 이후에야 행에 도달한 모든 요청을 판별하지 않는다. 클라이언트 연결 종료는 서버 작업의 취소를 보장하지 않는다. 감사가 커밋된 뒤 응답을 받지 못한 경우에는 새로 조회해 상태를 대조한다.
+
 [복원 시험](backup-rehearsal.md#혈액-회차별-복원-대조)은 재검토 시작 직후 중단한 건도 포함한다. 0007의 기존 JSONB 이력을 사용하며 별도 이관과 권한 추가는 없다. 재검토 미결을 이해하지 못하는 구버전 앱과 혼용하지 않는다.
 
 ## 이관과 복구
@@ -68,6 +78,7 @@ trap 'compose_lab down -v --rmi local' EXIT
 compose_lab build test
 compose_lab run --rm test python -m pyflakes app tests migrations scripts
 compose_lab run --rm test python scripts/gen_docs.py --check
+compose_lab run --rm test python -m pytest -q -s tests/prototype/test_auth_access_log.py -k 'single_uvicorn or preview_audit_commit_failure or check_rejects_inflight or re_review_commit_race'
 compose_lab run --rm test python -m pytest -q tests/prototype/test_auth_access_log.py -k 'lab or pdf or blood'
 compose_lab run --rm test python -m pytest -q
 python scripts/ledger_smoke.py
