@@ -23,6 +23,7 @@ import unicodedata
 from uuid import UUID, uuid4
 
 from openpyxl import Workbook
+from sqlalchemy.exc import DBAPIError
 import yaml
 
 from app.kernel.access_log import AccessLogger
@@ -1120,12 +1121,31 @@ class ManualDashboardService:
         with self._preview_lock:
             return self._owned_preview(key, owner).summary
 
+    def _check_import_state(self, preview: _Preview) -> None:
+        summary, rows, targets = self._import_state(preview.parsed)
+        if summary["blocked"] or targets != preview.targets or rows != preview.new_rows:
+            raise DashboardError("대조 대상이 달라졌습니다. 전체 저장을 중지하고 원기록을 다시 대조하세요.", 409)
+
+    def review_import(self, token: str, owner: str) -> dict:
+        key = sha256(token.encode()).digest()
+        with self._preview_lock:
+            preview = self._owned_preview(key, owner)
+        try:
+            self._check_import_state(preview)
+        except Exception:
+            with self._preview_lock:
+                self._previews.pop(key, None)
+            raise
+        # 조회 도중의 만료·다른 탭 확정도 확인한다. 최종 판정은 확정 트랜잭션에서 한다.
+        return self.preview(token, owner)
+
     @contextmanager
     def confirming_import(self, token: str, owner: str):
         key = sha256(token.encode()).digest()
         with self._preview_lock:
             preview = self._owned_preview(key, owner)
             self._confirming.add(key)
+        committing = retryable = False
         try:
             if preview.summary["blocked"]:
                 raise DashboardError("파일 전체 저장을 보류했습니다. 원접수와 다시 대조하세요.", 409)
@@ -1140,9 +1160,7 @@ class ManualDashboardService:
                         self._store.lock_entries(preview.targets)
                     except ConcurrentUpdate:
                         raise DashboardError("대조 대상이 처리 중입니다. 원접수를 다시 대조하세요.", 409) from None
-                summary, rows, targets = self._import_state(preview.parsed)
-                if summary["blocked"] or targets != preview.targets or rows != preview.new_rows:
-                    raise DashboardError("대조 대상이 달라졌습니다. 전체 저장을 중지하고 다시 대조하세요.", 409)
+                self._check_import_state(preview)
                 self._check_expiry(preview)
                 ids = self._insert_import(preview)
                 subjects = [str(e.patient_id) for e in self._store.entries() if e.id in ids and e.patient_id]
@@ -1151,17 +1169,18 @@ class ManualDashboardService:
                 yield len(ids), subjects, preview.batch_id.hex[:12]
                 if self.persistent:
                     self._check_expiry(preview)
-        except DashboardError:
-            # 만료·대상 변경·보류는 재대조가 필요하다.
-            with self._preview_lock:
-                self._previews.pop(key, None)
+                committing = True
+        except Exception as error:
+            # COMMIT 직전까지는 업무 예외로 롤백된다. 이후에는 PostgreSQL이 거부를
+            # 명시한 지연 제약 오류만 재시도한다. 연결 단절·반환 뒤 예외는 결과 불명이다.
+            rejected = (isinstance(error, DBAPIError) and not error.connection_invalidated
+                        and getattr(error.orig, "sqlstate", None) in {"P0001", "23503", "23505", "23514"})
+            retryable = self.persistent and not isinstance(error, DashboardError) and (not committing or rejected)
             raise
-        else:
-            with self._preview_lock:
-                self._previews.pop(key, None)
         finally:
-            # 감사·커밋 예외에서는 원폼을 보존한다. 자동 재시도하지 않는다.
             with self._preview_lock:
+                if not retryable:
+                    self._previews.pop(key, None)
                 self._confirming.discard(key)
 
     def _check_expiry(self, preview: _Preview) -> None:

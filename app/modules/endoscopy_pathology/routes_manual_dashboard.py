@@ -398,8 +398,8 @@ def import_review(request: Request, service: Service, form: ImportForm):
     with excel_errors():
         service.preview(token, owner)
         audit(request, "VIEW", "excel_preview")
+        preview = service.review_import(token, owner)
         _recheck(request)
-        preview = service.preview(token, owner)
         return render(request, "ledger_excel.html", {"preview": preview, "token": token, "saving": True})
 
 

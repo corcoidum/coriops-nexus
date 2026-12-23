@@ -92,7 +92,7 @@
       {% elif saving %}
       <h3 class="preview-sub">대조 번호 {{ preview.reference }}</h3>
       <p>기간 대조와 무관하게 파일 전체에서 아래 신규 행을 저장합니다. 신규 검사일 {{ preview.earliest }} ~ {{ preview.latest }}</p>
-      <p>원본의 장부·시트 순번·행·검사일과 차트 끝 두 자를 대조하세요. 짧은 차트는 끝자리도 숨깁니다. 표식은 서버 재시작 전까지 유효합니다.</p>
+      <p>다시 보기와 확정 때 최신 원행을 재검사합니다. 원본의 장부·시트 순번·행·검사일과 차트 끝 두 자를 대조하세요. 짧은 차트는 끝자리도 숨깁니다. 표식은 서버 재시작 전까지 유효합니다.</p>
       <div class="table-scroll"><table><thead><tr><th>장부</th><th>신규 위치</th><th>검사일</th><th>가린 차트 · 표식</th></tr></thead>
       <tbody>{% for ledger, sheet, row, day, marker in preview.destinations %}
         <tr><td>{{ ledger }}</td><td>{{ sheet }} {{ row }}행</td><td>{{ day }}</td><td>{{ marker }}</td></tr>

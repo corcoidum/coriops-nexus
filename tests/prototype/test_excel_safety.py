@@ -399,3 +399,40 @@ def test_missing_specimen_is_not_new_or_a_match(logged):
     page = upload(client, ledger="clo")
     assert page.status_code == 409 and "검체 근거" in page.text and COMMIT not in page.text
     assert state(service) == before and not service._previews
+
+
+def test_review_rechecks_prior_targets_before_showing_confirmation(logged):
+    client, service = logged
+    first, stale = issue(client, ledger="clo"), issue(client, ledger="clo")
+    assert client.post(COMMIT, data=first).status_code == 200
+    before = state(service)
+    review = client.post(REVIEW, data=stale)
+    assert review.status_code == 409 and "다시 대조" in review.text and "원기록" in review.text
+    assert COMMIT not in review.text and "아직 저장 전" not in review.text
+    reject(client, stale, 410)
+    assert state(service) == before and len(before[2]) == len(before[-1]) == 1
+
+
+def test_exception_after_real_commit_consumes_form(logged, monkeypatch):
+    from contextlib import contextmanager
+    from app.modules.endoscopy_pathology import manual_dashboard as dashboard
+
+    client, service = logged
+    form = issue(client)
+    transaction = dashboard.database_transaction
+
+    @contextmanager
+    def lost_confirmation(engine):
+        with transaction(engine) as db:
+            yield db
+        raise RuntimeError("SYNTHETIC_POST_COMMIT")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dashboard, "database_transaction", lost_confirmation)
+        response = client.post(COMMIT, data=form)
+    assert response.status_code == 500 and "처리 결과를 확인할 수 없습니다" in response.text
+    assert "SYNTHETIC" not in response.text and COMMIT not in response.text
+    before = state(service)
+    assert len(before[0]) == len(before[2]) == len(before[-1]) == 1
+    reject(client, form, 410)
+    assert state(service) == before
