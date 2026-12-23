@@ -84,6 +84,9 @@ class LabDashboardService:
     def case(self, case_id: UUID) -> LabCase:
         return self._get(case_id)
 
+    def known_id(self, case_id: UUID) -> UUID | None:
+        return self._store.known_id(case_id)
+
     def required_qualitative(self, exam_kinds: tuple[str, ...]) -> tuple[str, ...]:
         return self._policy.qualitative_for(exam_kinds)
 

@@ -91,6 +91,11 @@ class MemoryLabStore:
                 self._cases = before
                 raise
 
+    def known_id(self, case_id: UUID) -> UUID | None:
+        with self._lock:
+            case = self._cases.get(case_id)
+            return case.id if case else None
+
     def cases(self) -> list[LabCase]:
         with self._lock:
             return list(self._cases.values())
@@ -165,6 +170,11 @@ class PostgresLabStore:
                 raise UserError("회차가 변경됐습니다. 종결을 중지하고 최신 회차와 보류 여부를 다시 확인하세요.", 409)
             db.execute(insert(lab_holds).values(id=uuid4(), case_id=case.id, case_version=hold.version,
                        reason=hold.reason, held_by=hold.by, created_at=hold.at, updated_at=hold.at))
+
+    def known_id(self, case_id: UUID) -> UUID | None:
+        # 오류 트랜잭션이 끝난 뒤에만 사용한다. 경합 중인 행을 잠그거나 감사 순번을 기다리지 않는다.
+        with connection(self.engine) as db:
+            return db.scalar(select(lab_cases.c.id).where(lab_cases.c.id == case_id))
 
     def lock_for_check(self, case_id: UUID) -> LabCase:
         # 환자 행이나 다른 회차를 잠그지 않는다. 시도 중인 검토가 롤백돼도 이 요청을 이어서 종결하지 않는다.

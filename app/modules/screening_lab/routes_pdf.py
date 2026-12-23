@@ -8,7 +8,7 @@ from fastapi.responses import RedirectResponse
 
 from app.kernel.web import audit, render, require
 
-from .routes_dashboard import Csrf, Service, case_redirect
+from .routes_dashboard import Csrf, Service, case_action, case_redirect
 from .dashboard import KST
 
 
@@ -30,7 +30,7 @@ def preview_pdf(request: Request, service: Service, case_id: UUID, file: Annotat
     with file.file as stream:
         actor = require(request, "ledger.result")
         data = stream.read(assist.limits["maximum_upload_bytes"] + 1)
-    with assist.issuing(actor, case_id, data) as token:
+    with case_action(request, service, actor, case_id), assist.issuing(actor, case_id, data) as token:
         audit(request, "IMPORT", "lab_pdf_preview", subjects=[service.subject_of(case_id)])
         return RedirectResponse(f"/lab/pdf/preview/{token}", 303)
 
@@ -49,7 +49,9 @@ def show_preview(request: Request, service: Service, token: str):
 def commit(request: Request, service: Service, token: str, acknowledged: Annotated[str, Form()] = "",
            no_flagged: Annotated[str, Form()] = ""):
     actor = require(request, "ledger.result")
-    with request.app.state.pdf_assist.confirmed(token, actor, acknowledged == "1", no_flagged == "1") as preview:
+    assist = request.app.state.pdf_assist
+    with (case_action(request, service, actor, preview_token=token),
+          assist.confirmed(token, actor, acknowledged == "1", no_flagged == "1") as preview):
         with service.transaction():
             parsed = preview.parsed
             service.enter_result(preview.case_id, report_ref=parsed.identity["report_ref"],

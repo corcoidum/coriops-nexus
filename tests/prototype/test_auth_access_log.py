@@ -960,7 +960,7 @@ def test_lab_reuses_patient_and_rejects_name_or_receipt_conflicts(parts):
 @pytest.mark.parametrize("operation,target", [("register", "lab_entry"), ("result", "lab_result"),
     ("mark", "lab_critical_mark"), ("report", "lab_critical_report"), ("check", "lab_check")])
 def test_lab_audit_failure_rolls_back_changes(parts, monkeypatch, operation, target):
-    app, auth, logger, _ = parts
+    app, auth, logger, service = parts
     make_staff(auth, "atomiclab", ["DOCTOR"])
     lab = app.state.lab_service
     with client_for(app) as client:
@@ -976,21 +976,29 @@ def test_lab_audit_failure_rolls_back_changes(parts, monkeypatch, operation, tar
             if operation == "check":
                 lab.mark_critical(case.id, [], "atomiclab", version=2, none=True)
         before = lab.snapshot()
+        history = logs(service.engine)
+        failures = []
         original = logger.record
         def fail(**kwargs):
             original(**kwargs)
             if kwargs["target_type"] == target:
+                failures.append(target)
                 raise RuntimeError("SYNTHETIC_AUDIT_FAILURE")
         monkeypatch.setattr(logger, "record", fail)
-        with pytest.raises(RuntimeError):
-            if operation == "register":
+        if operation == "register":
+            with pytest.raises(RuntimeError, match="SYNTHETIC_AUDIT_FAILURE"):
                 lab_intake(client, token)
-            elif operation == "result":
-                lab_result(client, token, case.id)
+        else:
+            if operation == "result":
+                response = lab_result(client, token, case.id)
             else:
                 suffix = {"mark": "mark-critical", "report": "report-critical", "check": "check"}[operation]
-                client.post(f"/lab/cases/{case.id}/{suffix}", data={"csrf_token": token, "critical_items": ["AST"],
-                            "reported_items": ["AST"], "version": 2 if operation == "mark" else 3})
+                response = client.post(f"/lab/cases/{case.id}/{suffix}", data={"csrf_token": token,
+                                       "critical_items": ["AST"], "reported_items": ["AST"],
+                                       "version": 2 if operation == "mark" else 3})
+            assert response.status_code == 500 and "SYNTHETIC_AUDIT_FAILURE" not in response.text
+            assert f'href="/lab?selected_id={case.id}"' in response.text and "자동 재전송" in response.text
+        assert failures == [target] and logs(service.engine) == history
         assert lab.snapshot()["cases"] == before["cases"]
 
 
@@ -1116,7 +1124,8 @@ def test_pdf_mixed_flag_cannot_commit_or_create_success_log(parts, flag, column)
         assert page.status_code == 200 and "저장할 수 없습니다" in page.text
         assert "수기 입력으로 돌아가기" in page.text and "/lab/pdf/commit/" not in page.text
         path = "/lab/pdf/commit/" + location.rsplit("/", 1)[1]
-        assert client.post(path, data={"csrf_token": token, "acknowledged": "1"}).status_code == 422
+        blocked = client.post(path, data={"csrf_token": token, "acknowledged": "1"})
+        assert blocked.status_code == 422 and f'href="/lab?selected_id={case.id}"' in blocked.text
         assert app.state.lab_service.case(case.id) == case
         assert not any(row.target_type == "lab_pdf_commit" and row.outcome == "OK" for row in logs(service.engine))
 
@@ -1147,8 +1156,10 @@ def test_pdf_confirmation_audit_failure_rolls_back_and_preserves_preview(parts, 
             if kwargs["target_type"] == "lab_pdf_commit":
                 raise RuntimeError("SYNTHETIC_AUDIT_FAILURE")
         monkeypatch.setattr(logger, "record", fail)
-        with pytest.raises(RuntimeError):
-            client.post(path, data={"csrf_token": token, "acknowledged": "1"})
+        history = logs(service.engine)
+        failed = client.post(path, data={"csrf_token": token, "acknowledged": "1"})
+        assert failed.status_code == 500 and "SYNTHETIC_AUDIT_FAILURE" not in failed.text
+        assert f'href="/lab?selected_id={case.id}"' in failed.text and logs(service.engine) == history
         assert app.state.lab_service.case(case.id) == case
         assert client.get(response.headers["location"]).status_code == 200
         monkeypatch.setattr(logger, "record", original)
@@ -1735,8 +1746,10 @@ def test_lab_late_order_repeat_manual_dates_and_reference(parts, monkeypatch):
 
         with monkeypatch.context() as patch:
             patch.setattr(logger, "record", fail)
-            with pytest.raises(RuntimeError, match="SYNTHETIC_BIND_FAILURE"):
-                client.post(base, data=binding)
+            history = logs(service.engine)
+            failed = client.post(base, data=binding)
+            assert failed.status_code == 500 and "SYNTHETIC_BIND_FAILURE" not in failed.text
+            assert f'href="/lab?selected_id={first}"' in failed.text and logs(service.engine) == history
         assert not app.state.lab_service.case(first).record.report_ref
         for case_id, ref in ((first, "TEST-LAB-0101"), (second, "TEST-LAB-0202")):
             path = f"/lab/cases/{case_id}/bind-order"
@@ -2789,6 +2802,7 @@ def test_lab_error_return_to_original_receipt(parts, operation):
             with delayed_review_rollback(engine, "lab_critical_mark"):
                 response = a.post(path + "mark-critical", data=mark)
             assert "수기 중지대장" in response.text and "미저장으로 단정" in response.text
+            assert "최초 검토" in response.text and "재검토 시작 기록" not in response.text
             assert path + "mark-critical" in assert_lab_return(a, response, engine, receipt, 500)
             assert not any(r.target_type == "lab_critical_mark" for r in logs(engine))
         assert a.post(path + "mark-critical", data=mark, follow_redirects=False).status_code == 303
@@ -2926,3 +2940,63 @@ def test_lab_one_snapshot_during_hold_commit(parts, stage, clock, tmp_path, monk
             assert path + "check" not in latest and logger.verify()["ok"]
     finally:
         other.dispose()
+
+
+def test_lab_recovery_lookup_failure_and_foreign_preview_hide_target(parts, monkeypatch):
+    app, auth, _, service = parts
+    make_staff(auth, "returnowner", ["ADMIN"])
+    make_staff(auth, "returnpeer", ["DOCTOR"])
+    with client_for(app) as owner, client_for(app) as peer:
+        login(owner, "returnowner")
+        login(peer, "returnpeer")
+        ta, tb = csrf(owner), csrf(peer)
+        assert ordered_intake(owner, ta).status_code == 303
+        [case] = PostgresLabStore(service.engine).cases()
+        from pdf_helpers import pdf_bytes
+        preview = owner.post(f"/lab/pdf/preview/{case.id}", data={"csrf_token": ta},
+                             files={"file": ("synthetic.pdf", pdf_bytes())}, follow_redirects=False)
+        foreign = peer.post(preview.headers["location"].replace("/preview/", "/commit/"),
+                            data={"csrf_token": tb, "acknowledged": "1"})
+        assert foreign.status_code == 404 and str(case.id) not in foreign.text and "/lab?selected_id=" not in foreign.text
+
+        def unavailable(_):
+            raise RuntimeError("SYNTHETIC_LOOKUP_FAILURE")
+
+        monkeypatch.setattr(app.state.lab_service, "known_id", unavailable)
+        failed = lab_result(owner, ta, case.id, received_date="2026-11-04")
+        assert failed.status_code == 422 and "종결을 중지" in failed.text
+        assert all(value not in failed.text for value in ("SYNTHETIC_LOOKUP_FAILURE", str(case.id), "/lab?selected_id="))
+        assert PostgresLabStore(service.engine).cases() == [case]
+
+
+def test_lab_first_review_committed_before_response_loss_returns_to_saved_state(parts, monkeypatch):
+    from app.kernel.database import after_commit
+
+    app, auth, logger, service = parts
+    engine = service.engine
+    make_staff(auth, "reviewlost", ["DOCTOR"])
+    with client_for(app) as client:
+        login(client, "reviewlost")
+        token = csrf(client)
+        assert ordered_intake(client, token).status_code == 303
+        [case] = PostgresLabStore(engine).cases()
+        assert lab_result(client, token, case.id).status_code == 303
+        original = logger.record
+
+        def lost():
+            raise RuntimeError("SYNTHETIC_LOST_CONFIRMATION")
+
+        def interrupt(**values):
+            original(**values)
+            if values["target_type"] == "lab_critical_mark":
+                after_commit(engine, lost)
+
+        monkeypatch.setattr(logger, "record", interrupt)
+        path = f"/lab/cases/{case.id}/"
+        error = client.post(path + "mark-critical", data={"csrf_token": token, "version": 2,
+                            "critical_items": ["AST"]}, follow_redirects=False)
+        assert "미저장으로 단정" in error.text and "SYNTHETIC_LOST_CONFIRMATION" not in error.text
+        page = assert_lab_return(client, error, engine, case.id, 500)
+        assert path + "report-critical" in page and path + "check" not in page
+        assert sum(r.target_type == "lab_critical_mark" for r in logs(engine)) == 1
+        assert logger.verify()["ok"]
