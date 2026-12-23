@@ -261,7 +261,7 @@ def _save_children(connection, entry: LedgerEntry, parts) -> None:
         _upsert(connection, followups, "review_id", review_id, followup, now)
 
 
-def _entries_query():
+def _entries_query(*, include_incomplete=False):
     from app.modules.corrections.log import events
 
     pending = select(events.c.id).where(events.c.exam_id == exams.c.id).exists()
@@ -275,7 +275,7 @@ def _entries_query():
                e.import_batch_id, e.created_at, e.updated_at)
         .select_from(exams)
         .join(patients, patients.c.id == e.patient_id)
-        .join(specimens, s.exam_id == e.id)
+        .join(specimens, s.exam_id == e.id, isouter=include_incomplete)
         .outerjoin(exam_results, r.exam_id == e.id)
         .outerjoin(doctor_reviews, d.exam_id == e.id)
         .outerjoin(followups, f.review_id == d.id)
@@ -306,6 +306,11 @@ class PostgresStore:
     def entries(self) -> list[LedgerEntry]:
         with database_connection(self._engine) as connection:
             return [_from_row(row) for row in connection.execute(_entries_query())]
+
+    def import_entries(self) -> list[LedgerEntry]:
+        # 검체가 유실된 원접수도 신규 후보로 오인하지 않는다. site는 검체가 있으면 NOT NULL이다.
+        with database_connection(self._engine) as connection:
+            return [_from_row(row) for row in connection.execute(_entries_query(include_incomplete=True))]
 
     def lock_entries(self, ids: Iterable[UUID]) -> None:
         query = select(exams.c.id).where(exams.c.id.in_(ids)).with_for_update(nowait=True)
