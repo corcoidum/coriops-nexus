@@ -141,9 +141,9 @@ def test_two_confirmations_overlapping_sources(logged, clock, mode, ledger):
         second = first if mode == "same" else issue(b, "T-9111", "T-9112", ledger=ledger)
         results = intake.race(COMMIT, (a, first), (b, second))
         codes = sorted(r.status_code for r in results)
-        assert codes[0] == 303 and codes[1] in ((409, 410) if mode == "same" else (409,))
+        assert codes[0] == 200 and codes[1] in ((409, 410) if mode == "same" else (409,))
         saved = state(service)
-        size = 1 if mode == "same" or results[0].status_code == 303 else 2
+        size = 1 if mode == "same" or results[0].status_code == 200 else 2
         assert len(saved[0]) == len(saved[1]) == len(saved[-1]) == size and len(saved[2]) == 1
         assert {str(row["patient_id"]) for row in saved[0]} == {row.subject_ref for row in saved[-1]}
         assert all(row.detail_count == size and row.outcome == "OK" for row in saved[-1])
@@ -208,7 +208,7 @@ def test_bidirectional_manual_race_across_apps(logged, clock, ledger, leader):
             two = pool.submit(second[0].post, second[1], data=second[2], follow_redirects=False)
             wait_for_lock(gate, 7340013, two)
             assert state(service) == before
-        assert one.result(timeout=10).status_code == 303
+        assert one.result(timeout=10).status_code == (200 if leader == "import" else 303)
         blocked = two.result(timeout=10)
         assert blocked.status_code == 409
         if leader == "import":
@@ -257,7 +257,7 @@ def test_single_uvicorn_excel_waits_do_not_own_shared_lock(logged, loopback_list
                 login = pool.submit(auth.login, anon, "secondshift")
                 assert get.result(timeout=3).status_code == home.result(timeout=3).status_code == 200
                 assert denied.result(timeout=3).status_code == 410
-                assert replay.result(timeout=3).status_code == (303 if wait_on == "file" else 409)
+                assert replay.result(timeout=3).status_code == (200 if wait_on == "file" else 409)
                 if wait_on == "audit":
                     wait_for_lock(gate, LOCK_KEY, login)
                     assert not login.done()
@@ -266,7 +266,7 @@ def test_single_uvicorn_excel_waits_do_not_own_shared_lock(logged, loopback_list
                 assert not work.done()
             finally:
                 release.set()
-        assert work.result(timeout=10).status_code == (200 if wait_on == "file" else 303)
+        assert work.result(timeout=10).status_code == 200
         assert login.result(timeout=10).status_code == 303
         saved = state(service)
         assert len(saved[0]) == len(saved[-1]) == 1
@@ -285,8 +285,8 @@ def test_commit_failure_and_response_loss_no_automatic_replay(logged, clock):
 
     async def disconnect(scope, receive, respond):
         async def intercept(message):
-            if scope.get("path") == COMMIT and message.get("status") == 303:
-                sends.append(303)
+            if scope.get("path") == COMMIT and message.get("status") == 200:
+                sends.append(200)
                 raise ConnectionResetError("SYNTHETIC_LOST_RESPONSE")
             await respond(message)
         await a.app(scope, receive, intercept)
@@ -296,7 +296,7 @@ def test_commit_failure_and_response_loss_no_automatic_replay(logged, clock):
         with pytest.raises(ConnectionResetError, match="SYNTHETIC_LOST_RESPONSE"):
             lost.post(COMMIT, data=form)
     saved = state(service)
-    assert sends == [303] and len(saved[0]) == len(saved[2]) == len(saved[-1]) == 1
+    assert sends == [200] and len(saved[0]) == len(saved[2]) == len(saved[-1]) == 1
     reject(a, form, 410)
     with intake.another(clock, "firstshift") as restarted:
         assert "새로 저장할 행 없음" in upload(restarted).text
@@ -310,7 +310,7 @@ def test_upload_route_previews_and_commit_route_saves(logged):
     form = dict(token=token, csrf_token=auth.csrf(client))
     page = client.post(REVIEW, data=form)
     assert "신규 7건 DB에 저장" in page.text and not service._store.entries()
-    assert client.post(COMMIT, data=form, follow_redirects=False).status_code == 303
+    assert client.post(COMMIT, data=form, follow_redirects=False).status_code == 200
     saved = state(service)
     assert len(saved[0]) == len(saved[1]) == 7 and len(saved[2]) == 1
     assert len(saved[-1]) == 6 and all(item.detail_count == 7 for item in saved[-1])
@@ -335,7 +335,7 @@ def test_normal_repeats_and_conflicting_candidates_preserve_evidence(logged):
         assert "파일 전체 저장 보류" in page.text and COMMIT not in page.text
         assert state(service) == before
     form = dict(token=import_token(upload(a, period_book("tissue", rows))))
-    assert intake.send(a, COMMIT, form).status_code == 303
+    assert intake.send(a, COMMIT, form).status_code == 200
     saved = state(service)
     assert len(saved[0]) == 3 and len(saved[-1]) == 1 and saved[-1][0].detail_count == 2
     assert saved[4:7] == before[4:7] and before[0][0] in saved[0] and before[1][0] in saved[1]
@@ -372,7 +372,7 @@ def test_task_failure_cannot_leave_an_import_batch_or_success_log(logged, monkey
     assert failed.status_code == 500 and "SYNTHETIC_RULE_ERROR" not in failed.text
     assert state(service) == before
     assert import_token(client.post(REVIEW, data=form)) == form["token"]
-    assert client.post(COMMIT, data=form, follow_redirects=False).status_code == 303
+    assert client.post(COMMIT, data=form, follow_redirects=False).status_code == 200
     assert len(state(service)[-1]) == 1
 
 

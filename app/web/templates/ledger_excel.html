@@ -6,6 +6,7 @@
     <div class="page-heading"><div><span class="eyebrow">EXCEL</span><h1>엑셀 가져오기·대조·출력</h1><p>기존 엑셀을 유지하세요. 공용 PC 교대 시 이전 창을 닫고 본인 계정으로 로그인해 원접수부터 다시 대조하세요.</p></div></div>
 
     {% if not preview %}
+    {% include "excel_recovery.html" %}
     {% if can_import %}
     <section class="panel excel-card preview-panel">
       <h2>기간 대조 전용 · 저장 없음</h2>

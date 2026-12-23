@@ -230,7 +230,7 @@ def test_audit_failure_rolls_back_business_tasks_and_outputs(parts, clean, tmp_p
         # rollback 뒤 같은 입력으로 다시 시도할 수 있어야 한다(미리보기·파일명·규칙 ID 포함).
         failing = False
         retried = client.post(path, data={"csrf_token": csrf_token, **data}, follow_redirects=False)
-        assert retried.status_code == 303
+        assert retried.status_code == (200 if operation == "import" else 303)
         if operation.startswith("export"):
             assert service._store.exports()[0].actor_id == actor
             exported = [r for r in logs(clean) if r.action == "EXPORT"]

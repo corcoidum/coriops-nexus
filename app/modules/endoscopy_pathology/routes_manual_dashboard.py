@@ -26,7 +26,6 @@ router = APIRouter()
 NOTICES = {
     "registered": "새 검사를 접수했습니다.",
     "bulk": "선택한 건에 원장 지시를 기록했습니다.",
-    "imported": "가져오기를 마쳤습니다. 신규 행만 저장했습니다.",
     "exported": "지정 폴더에 엑셀을 저장했습니다.",
     "followups_exported": "재검 대상자 목록을 지정 폴더에 저장했습니다.",
     "paper_exported": "종이 대장 양식으로 지정 폴더에 저장했습니다.",
@@ -406,10 +405,13 @@ def import_review(request: Request, service: Service, form: ImportForm):
 
 @router.post("/ledger/import/commit", dependencies=[Csrf])
 def import_commit(request: Request, service: Service, form: ImportForm):
-    with excel_errors(), service.confirming_import(*form) as (count, subjects):
-        audit(request, "IMPORT", "excel_commit", subjects=subjects, count=count)
+    with excel_errors():
+        with service.confirming_import(*form) as (count, subjects, reference):
+            audit(request, "IMPORT", "excel_commit", subjects=subjects, count=count)
+            _recheck(request)
+        # COMMIT 반환 후 같은 POST에만 응답한다. URL·세션 공용 알림으로 다른 탭에 전달하지 않는다.
         _recheck(request)
-    return redirect("/ledger/excel", notice="imported")
+        return render(request, "excel_receipt.html", {"count": count, "reference": reference})
 
 
 def _export_source(request: Request, request_id: str, reviewed_id: str) -> ExportAudit | None:

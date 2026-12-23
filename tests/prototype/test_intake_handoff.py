@@ -393,7 +393,7 @@ def test_import_unknown_count_blocks_whole_handoff_even_after_filtering(logged, 
                           files={"ledger_file": ("test.xlsx", workbook_bytes(biopsy=rows, extra_sheet=False))},
                           follow_redirects=False)
     token = import_token(preview)
-    assert send(client, "/ledger/import/commit", {"token": token}).status_code == 303
+    assert send(client, "/ledger/import/commit", {"token": token}).status_code == 200
     before = state(service)
     view = service.snapshot()
     assert view["pickup"]["pending_cases"] == len(counts)

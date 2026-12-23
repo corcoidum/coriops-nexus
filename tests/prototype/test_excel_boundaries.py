@@ -224,3 +224,38 @@ def test_visible_targets_follow_the_selected_form_and_batch(logged):
     assert len(saved[0]) == len(saved[2]) == len(saved[-1]) == 1 and first != second
     assert saved[2][0]["id"].replace("-", "").startswith(b["reference"])
     assert service._store.entries()[0].chart_no == "T-6811"
+
+
+def test_receipt_only_on_committed_post_never_by_url_or_shared_session(logged):
+    client, service = logged
+    pages = [upload(client, safety.book(*charts)) for charts in (("T-6101",), ("T-6102", "T-6103"))]
+    refs = [p.context["preview"]["reference"] for p in pages]
+    for index in (1, 0):
+        form = dict(token=import_token(pages[index]))
+        page = safety.intake.send(client, COMMIT, form)
+        assert page.status_code == 200 and "no-store" in page.headers["cache-control"]
+        assert refs[index] in page.text and refs[1-index] not in page.text
+        assert f"신규 {index+1}건을 저장했습니다" in page.text
+        assert form["token"] not in page.text and "location" not in page.headers
+        assert safety.intake.send(client, COMMIT, form).status_code == 410
+    before = state(service)
+    assert len(before[0]) == 3 and len(before[2]) == 2 and len(before[-1]) == 3
+
+    def no_receipt(session):
+        for url in ("/ledger/excel?notice=imported", "/ledger/excel?reference=" + refs[0], "/ledger/excel"):
+            page = session.get(url)
+            assert page.status_code == 200 and "새로고침" in page.text and "수기로" in page.text
+            assert all(x not in page.text for x in (*refs, "가져오기를 마쳤습니다", "건을 저장했습니다"))
+        assert session.get(COMMIT).status_code == 405
+
+    no_receipt(client)
+    for name in ("firstshift", "secondshift"):
+        with safety.auth.client_for(client.app) as other:
+            assert safety.auth.login(other, name).status_code == 303
+            no_receipt(other)
+    with safety.auth.client_for(safety.create_app(service, auth=client.app.state.auth)) as default:
+        default.cookies.update(client.cookies)
+        no_receipt(default)
+    with safety.auth.client_for(safety.create_app(safety.intake.ManualDashboardService())) as demo:
+        no_receipt(demo)
+    assert before == state(service)

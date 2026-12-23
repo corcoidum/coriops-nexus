@@ -1148,7 +1148,7 @@ class ManualDashboardService:
                 subjects = [str(e.patient_id) for e in self._store.entries() if e.id in ids and e.patient_id]
                 if self.persistent and len(subjects) != len(ids):
                     raise UserError("감사 대상이 일치하지 않습니다. 원접수를 다시 대조하세요.", 500)
-                yield len(ids), subjects
+                yield len(ids), subjects, preview.batch_id.hex[:12]
                 if self.persistent:
                     self._check_expiry(preview)
         except DashboardError:
@@ -1169,7 +1169,7 @@ class ManualDashboardService:
             raise DashboardError("미리보기가 만료됐습니다. 다시 대조하세요.", 410)
 
     def commit_import(self, token: str) -> int:
-        with self.confirming_import(token, "") as (count, _):
+        with self.confirming_import(token, "") as (count, _, _):
             return count
 
     def _insert_import(self, preview: _Preview) -> set[UUID]:
