@@ -74,7 +74,8 @@ def lab_trials(app, reader, context):
     for ref, change in (("TEST-LAB-01", "items=jsonb_set(items, '{0,critical}', 'false')"),
                         ("TEST-LAB-02", "critical_reported_by='lab-review'"),
                         ("TEST-LAB-03", "review_history='[]'"),
-                        ("TEST-LAB-04", "review_history=review_history - 2")):
+                        ("TEST-LAB-04", "review_history=review_history - 2"),
+                        ("TEST-LAB-05", "checked_at=NULL")):
         with transaction(app) as db:
             rollback = db.begin_nested()
             try:
@@ -95,6 +96,11 @@ def lab_trials(app, reader, context):
 
     with lab_client(app, clock, "lab-resume") as post:
         before = signatures(reader)
+        for suffix, version in (("3105", 6), ("3106", 5)):
+            path = "/lab/cases/00000000-0000-0000-0000-00000000" + suffix
+            post(path + "/check", 409, version=version)
+            if signatures(reader) != before:
+                raise RuntimeError("HELD_CHECK_CHANGED_DATA")
         for suffix, version in (("3101", 3), ("3103", 6)):
             path = "/lab/cases/00000000-0000-0000-0000-00000000" + suffix
             post(path + "/check", 400, version=version)
