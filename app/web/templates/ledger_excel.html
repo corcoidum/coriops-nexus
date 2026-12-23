@@ -93,10 +93,12 @@
       <h3 class="preview-sub">대조 번호 {{ preview.reference }}</h3>
       <p>확정 전에 위 대조 번호를 수기 인수 기록에 적어 두세요. 번호로 묶음을 조회하려면 권한 있는 DB 담당자에게 요청하세요.</p>
       <p>기간 대조와 무관하게 파일 전체에서 아래 신규 행을 저장합니다. 신규 검사일 {{ preview.earliest }} ~ {{ preview.latest }}</p>
-      <p>다시 보기와 확정 때 최신 원행을 재검사합니다. 원본의 장부·시트 순번·행·검사일과 차트 끝 두 자를 대조하세요. 짧은 차트는 끝자리도 숨깁니다. 표식은 서버 재시작 전까지 유효합니다.</p>
-      <div class="table-scroll"><table><thead><tr><th>장부</th><th>신규 위치</th><th>검사일</th><th>가린 차트 · 표식</th></tr></thead>
-      <tbody>{% for ledger, sheet, row, day, marker in preview.destinations %}
-        <tr><td>{{ ledger }}</td><td>{{ sheet }} {{ row }}행</td><td>{{ day }}</td><td>{{ marker }}</td></tr>
+      <p>다시 보기와 확정 때 최신 원행을 재검사합니다. 원본의 장부·시트·행·검사일·검사종류와 차트·접수번호 끝 두 자를 확인하세요. 짧은 값은 끝자리도 숨깁니다.</p>
+      <p class="alert-text warn">번호가 없거나 끝자리가 겹쳐 회차를 구분하기 어려우면 확정하지 말고 원접수와 다시 대조하세요. 표식은 서버 재시작 전까지 탭끼리 구분하는 보조 정보입니다.</p>
+      <div class="table-scroll"><table><thead><tr><th>장부</th><th>신규 위치</th><th>검사일</th><th>검사종류</th><th>가린 접수번호 · 표식</th><th>가린 차트 · 표식</th></tr></thead>
+      <tbody>{% for item in preview.destinations %}
+        <tr><td>{{ item.ledger }}</td><td>{{ item.sheet }} {{ item.row }}행</td><td>{{ item.day }}</td>
+            <td>{{ item.procedure }}</td><td>{{ item.report }}</td><td>{{ item.chart }}</td></tr>
       {% endfor %}</tbody></table></div>
       {% include "excel_recovery.html" %}
       {% for action, label in [("review", "발급 당시 미리보기 다시 보기"), ("commit", "신규 %d건 DB에 저장"|format(preview.new_total))] %}

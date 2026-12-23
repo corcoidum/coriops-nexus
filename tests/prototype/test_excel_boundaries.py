@@ -230,9 +230,9 @@ def test_visible_targets_follow_the_selected_form_and_batch(logged):
     earlier[0] = earlier[6] = earlier[13] = DAY.replace(month=8)
     _, multi = issue(earlier, other)
     assert len({m["reference"] for m in (a, b, c, multi)}) == 4
-    assert len({m["destinations"][0][-1] for m in (a, b, c)}) == 3
+    assert len({m["destinations"][0]["chart"] for m in (a, b, c)}) == 3
     assert multi["earliest"] == earlier[0] and multi["latest"] == DAY
-    assert multi["destinations"][1][2:] == (3, DAY, c["destinations"][0][-1])
+    assert multi["destinations"][1] == dict(c["destinations"][0], row=3)
     safety.intake.send(client, COMMIT, dict(token=second))
     saved = state(service)
     assert len(saved[0]) == len(saved[2]) == len(saved[-1]) == 1 and first != second
@@ -372,3 +372,27 @@ def test_monthly_damaged_clo_with_or_without_result_never_partially_saves(logged
         problem = ("합성월별", headers, [record])
         for sheets in ((good, problem), (problem, good)):
             blocked(logged, excel(*sheets), "tissue")
+
+
+def test_same_chart_same_date_confirmation_shows_original_encounter_evidence(logged):
+    client, service = logged
+    forms = []
+    for ref, kind in (("T-9101", "stomach"), ("T-9102", "colon"), ("T-9201", "stomach"),
+                      ("T-9103", "stomach"), ("", "stomach"), ("X001", "stomach")):
+        page = upload(client, period_book("tissue", [row(ref, "T-8877", kind)]))
+        token = import_token(page)
+        again = safety.intake.send(client, safety.REVIEW, dict(token=token))
+        for view in (page, again):
+            assert "회차" in view.text and "다시 대조" in view.text
+            assert ("위내시경" if kind == "stomach" else "대장내시경") in view.text
+            assert ("••" + ref[-2:] if ref else "번호 없음") in view.text
+            assert all(word not in view.text for word in ("T-8877", "합성대조", "X001", "T-91", "T-92"))
+            assert token not in view.text.split("<tbody>")[1].split("</tbody>")[0]
+        assert page.context["preview"]["destinations"] == again.context["preview"]["destinations"]
+        forms.append((token, page.context["preview"]["destinations"][0]))
+    assert len({item["report"] for _, item in forms}) == len(forms)
+    assert len({item["chart"] for _, item in forms}) == 1
+    assert safety.intake.send(client, COMMIT, dict(token=forms[1][0])).status_code == 200
+    assert [(e.report_ref, e.procedure_type) for e in service._store.entries()] == [("T-9102", "colon")]
+    saved = state(service)
+    assert len(saved[0]) == len(saved[2]) == len(saved[-1]) == 1

@@ -1079,11 +1079,18 @@ class ManualDashboardService:
         """조회 전용 경로는 저장용 발급·예약에 접근하지 않는다."""
         return self._import_state(self._read_excel(data, ledger))[0]
 
-    def _target_marker(self, chart: str) -> str:
-        # 끝 두 자가 같거나 차트가 짧아도 구별한다. 재시작 후에는 같은 표식을 재사용하지 않는다.
-        suffix = chart[-2:] if len(chart) > 2 else ""
-        tag = blake2s(chart.encode(), key=self._marker_key, digest_size=4).hexdigest()
+    def _target_marker(self, value: str, domain: bytes) -> str:
+        # 같은 끝자리도 구별하되 차트와 접수번호는 서로 다른 표식을 쓴다.
+        suffix = value[-2:] if len(value) > 2 else ""
+        tag = blake2s(value.encode(), key=self._marker_key, person=domain, digest_size=4).hexdigest()
         return f"••{suffix} · {tag}"
+
+    def _import_destination(self, row: RowDraft) -> dict:
+        procedure = (self._config.procedure_types.get(row.procedure_type, "종류 미상")
+                     if row.kind == "BIOPSY" else self._config.kinds[row.kind]["label"])
+        return dict(ledger=self._config.kind_ledger(row.kind)["label"], sheet=row.sheet, row=row.row,
+                    day=row.exam_date, procedure=procedure, chart=self._target_marker(row.chart_no, b"chart"),
+                    report=self._target_marker(row.report_ref, b"report") if row.report_ref else "번호 없음")
 
     @contextmanager
     def issuing_import(self, data: bytes, ledger: str, owner: str):
@@ -1098,8 +1105,7 @@ class ManualDashboardService:
         if owner:
             days = [row.exam_date for row in rows]
             summary.update(reference=batch_id.hex[:12], earliest=min(days), latest=max(days),
-                           destinations=[(self._config.kind_ledger(r.kind)["label"], r.sheet, r.row,
-                                          r.exam_date, self._target_marker(r.chart_no)) for r in rows])
+                           destinations=[self._import_destination(r) for r in rows])
         # 감사 COMMIT과 화면 생성까지 성공한 뒤에만 공개한다. 기존 폼은 교체하지 않는다.
         yield token, summary
         with self._preview_lock:
