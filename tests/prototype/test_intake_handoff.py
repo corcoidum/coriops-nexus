@@ -1,0 +1,305 @@
+"""1B 합성 PostgreSQL. 서로 다른 앱과 로그인, 별도 SQL 연결로 쓰기와 감사 대조."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import date, datetime, timezone
+import re
+from threading import Barrier
+from uuid import uuid4
+
+from alembic import command
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+
+from app.kernel.access_log import AccessLogger
+from app.kernel.auth import AuthService
+from app.main import create_app
+from app.modules.endoscopy_pathology.ledger_db import PostgresStore, database_url
+from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
+from ledger_helpers import request_fields
+from pdf_helpers import pdf_bytes
+import test_auth_access_log as fixtures
+
+
+engine, clean, clock, parts = fixtures.engine, fixtures.clean, fixtures.clock, fixtures.parts
+REGISTER = "/ledger/register"
+HANDOFF = "/ledger/handoff"
+LAB = "/lab/cases"
+
+
+@contextmanager
+def another(clock, username):
+    other = create_engine(database_url())
+    try:
+        app = create_app(ManualDashboardService(clock=clock, store=PostgresStore(other)),
+                         auth=AuthService(other, clock), access_log=AccessLogger(other, clock))
+        with fixtures.client_for(app) as client:
+            assert fixtures.login(client, username).status_code == 303
+            yield client
+    finally:
+        other.dispose()
+
+
+@pytest.fixture
+def logged(parts):
+    app, auth, logger, service = parts
+    for name in ("firstshift", "secondshift"):
+        fixtures.make_staff(auth, name, ["ADMIN"])
+    with fixtures.client_for(app) as client:
+        assert fixtures.login(client, "firstshift").status_code == 303
+        yield client, service
+    assert logger.verify()["ok"]
+
+
+def intake(client, kind, chart="T-9111", day="2026-11-05"):
+    path = LAB if kind == "LAB" else REGISTER
+    data = dict(chart_no=chart, patient_name="합성대조", **request_fields(client, path, kind))
+    if kind == "LAB":
+        data.update(received_date=day, intake_id=str(uuid4()), exam_kinds=["일반검진6종"])
+    else:
+        data.update(exam_date=day, kind=kind)
+        if kind == "BIOPSY":
+            data.update(procedure_type="stomach", specimen_count="2")
+    return data
+
+
+def handoff(client, count="2"):
+    return dict(registered_by="합성접수", handed_by="합성인계", receiver_name="합성수령",
+                confirmed_count=count, **request_fields(client, HANDOFF))
+
+
+def send(client, path, data):
+    return client.post(path, data={**data, "csrf_token": fixtures.csrf(client)}, follow_redirects=False)
+
+
+def race(path, *pairs):
+    gate = Barrier(len(pairs), timeout=10)
+
+    def submit(pair):
+        client, data = pair
+        token = fixtures.csrf(client)
+        gate.wait()
+        return client.post(path, data={**data, "csrf_token": token}, follow_redirects=False)
+
+    with ThreadPoolExecutor(len(pairs)) as pool:
+        return list(pool.map(submit, pairs))
+
+
+def confirmation(response):
+    assert response.status_code == 409
+    return re.search(r'name="confirm_repeat" value="([^"]+)"', response.text).group(1)
+
+
+def state(service):
+    # 불변 비교는 응답이나 서비스 snapshot을 재사용하지 않는다.
+    with service.engine.connect() as db:
+        return [db.exec_driver_sql(f"SELECT to_jsonb(t) FROM {table} t ORDER BY id").all()
+                for table in ("exams", "specimens", "ledger_handoffs", "lab_cases", "lab_orders")] + [
+            db.exec_driver_sql("SELECT * FROM access_logs WHERE action IN ('CREATE','UPDATE') ORDER BY sequence_no").all(),
+            db.exec_driver_sql("SELECT * FROM form_events WHERE phase='DONE' ORDER BY id").all()]
+
+
+@pytest.mark.parametrize("kind", ["BIOPSY", "CLO", "LAB"])
+def test_identical_post_race_restart_and_other_actor(logged, clock, kind):
+    a, service = logged
+    path = LAB if kind == "LAB" else REGISTER
+    data = intake(a, kind)
+    with another(clock, "secondshift") as b:
+        assert send(b, path, data).status_code == 409
+    with another(clock, "firstshift") as b:
+        responses = race(path, (a, data), (b, data))
+        assert [r.status_code for r in responses] == [303, 303]
+        location = responses[0].headers["location"]
+        assert responses[1].headers["location"] == location
+    saved = state(service)
+    assert len(saved[3 if kind == "LAB" else 0]) == len(saved[-2]) == len(saved[-1]) == 1
+    with another(clock, "firstshift") as restarted:
+        assert send(restarted, path, data).headers["location"] == location
+        changed = send(restarted, path, {**data, "patient_name": "테스트변경"})
+        assert changed.status_code == 409
+        assert all(v not in changed.text for v in ("합성대조", "테스트변경", data["chart_no"], data["request_id"]))
+    with another(clock, "secondshift") as b:
+        assert send(b, path, data).status_code == 409
+    assert state(service) == saved
+
+
+@pytest.mark.parametrize("kind", ["BIOPSY", "CLO", "LAB"])
+def test_shift_race_and_explicit_repeat_with_stale_candidate_set(logged, clock, kind):
+    a, service = logged
+    path = LAB if kind == "LAB" else REGISTER
+    with another(clock, "secondshift") as b:
+        pairs = [(c, intake(c, kind)) for c in (a, b)]
+        replies = race(path, *pairs)
+        assert sorted(r.status_code for r in replies) == [303, 409]
+        index = next(i for i, r in enumerate(replies) if r.status_code == 409)
+        client, data = pairs[index]
+        token = confirmation(replies[index])
+        saved = state(service)
+        assert len(saved[-2]) == len(saved[-1]) == 1
+        assert confirmation(send(client, path, data)) == token
+        assert send(client, path, {**data, "confirm_repeat": "yes"}).status_code == 409
+        assert send(client, path, {**data, "confirm_repeat": token, "chart_no": "T-9112"}).status_code == 409
+        stale = intake(a, kind)
+        stale["confirm_repeat"] = confirmation(send(a, path, stale))
+        assert state(service) == saved
+        confirmed = {**data, "confirm_repeat": token}
+        for _ in range(2):
+            assert send(client, path, confirmed).status_code == 303
+        assert send(a, path, stale).status_code == 409
+        rows = state(service)
+        assert len(rows[3 if kind == "LAB" else 0]) == len(rows[-2]) == len(rows[-1]) == 2
+        if kind == "LAB":
+            assert all(not row[0]["review_history"] and row[0]["version"] == 1 for row in rows[3])
+        else:
+            day = date(2026, 11, 5)
+            paper = service.paper_rows("specimen", day, day)["rows"]
+            assert len(paper) == 2
+            if kind == "BIOPSY":
+                assert [r["biopsy_text"] for r in paper] == ["Y · 2병"] * 2
+                assert service.snapshot()["pickup"]["pending_specimens"] == 4
+            else:
+                assert [r["rut_done"] for r in paper] == ["Y"] * 2
+
+
+def test_year_end_handoff_replay_after_restart_and_same_count_replacement(logged, clock):
+    a, service = logged
+    clock.moment = datetime(2026, 12, 31, 5, tzinfo=timezone.utc)
+    assert fixtures.login(a, "firstshift").status_code == 303
+    assert send(a, REGISTER, intake(a, "BIOPSY", day="2026-12-31")).status_code == 303
+    old, stale = handoff(a), handoff(a)
+    with another(clock, "secondshift") as b:
+        assert send(b, HANDOFF, old).status_code == 409
+    with another(clock, "firstshift") as b:
+        first, second = race(HANDOFF, (a, old), (b, old))
+        assert first.status_code == second.status_code == 303
+        location = first.headers["location"]
+        assert second.headers["location"] == location
+    with another(clock, "secondshift") as b:
+        assert b.get(location).status_code == 409
+        assert send(b, HANDOFF, old).status_code == 409
+    clock.moment = datetime(2027, 1, 1, 5, tzinfo=timezone.utc)
+    with another(clock, "firstshift") as restarted:
+        assert send(restarted, REGISTER, intake(restarted, "BIOPSY", day="2027-01-01")).status_code == 303
+        saved = state(service)
+        retry = send(restarted, HANDOFF, old)
+        assert retry.headers["location"] == location
+        assert "2026.12.31 14:00 · 1건 2병" in restarted.get(location).text
+        for change in ({"confirmed_count": "1"}, {"target_digest": "changed"}, {"handed_by": "합성교대"}):
+            assert send(restarted, HANDOFF, {**old, **change}).status_code == 409
+        assert send(restarted, HANDOFF, stale).status_code == 409
+        assert state(service) == saved
+        assert len(saved[2]) == 1 and len(saved[-2]) == 3
+        assert sorted(str(r[0]["entrusted_on"]) for r in saved[1]) == ["2026-12-31", "None"]
+        assert send(restarted, HANDOFF, handoff(restarted)).status_code == 303
+        assert len(state(service)[2]) == 2
+
+
+def test_handoff_forgeries_defaults_and_changed_pending_set(logged):
+    client, service = logged
+    assert send(client, REGISTER, intake(client, "BIOPSY")).status_code == 303
+    form = handoff(client)
+    before = state(service)
+    for change in ({"registered_by": "테스트 접수자"}, {"handed_by": "테스트 인계자"},
+                   {"receiver_name": "테스트 수령인"}, {"receiver_name": ""}, {"confirmed_count": "1"},
+                   {"ledger": "clo"}, {"ledger": ""}, {"ledger": "fobt"}):
+        assert send(client, HANDOFF, {**form, **change}).status_code == 422
+    assert send(client, HANDOFF, {**form, "target_digest": "changed"}).status_code == 409
+    assert state(service) == before
+    with service.engine.begin() as db:
+        db.exec_driver_sql("UPDATE exams SET version=version+1")
+    assert send(client, HANDOFF, form).status_code == 409
+    current = handoff(client)
+    with service.engine.begin() as db:
+        db.exec_driver_sql("UPDATE specimens SET specimen_count=3")
+    assert send(client, HANDOFF, {**current, "confirmed_count": "3"}).status_code == 409
+    current = handoff(client, "3")
+    assert send(client, REGISTER, intake(client, "BIOPSY", chart="T-9112")).status_code == 303
+    assert send(client, HANDOFF, {**current, "confirmed_count": "5"}).status_code == 409
+    assert not state(service)[2]
+    assert send(client, HANDOFF, handoff(client, "5")).status_code == 303
+    assert len(state(service)[2]) == 1
+
+
+def test_late_mismatched_order_blocks_manual_and_pdf_without_changing_original(logged):
+    a, service = logged
+    data = intake(a, "LAB", chart="T-PDF0001")
+    data.update(patient_name="테스트PDF", exam_kinds=["일반검진6종", "추가b형간염", "추가c형간염"])
+    assert send(a, LAB, data).status_code == 303
+    key, ref = data["intake_id"], "TEST-PDF-0001"
+    fixtures.source_order(service.engine, key, ref, chart="T-PDF0001", name="테스트PDF", day=date(2026, 11, 4),
+                          kinds=data["exam_kinds"])
+    saved = state(service)
+    assert send(a, LAB, data).status_code == 303
+    assert send(a, f"/lab/cases/{key}/bind-order", dict(version=1, report_ref=ref)).status_code == 422
+    assert fixtures.lab_result(a, fixtures.csrf(a), key, exam_kinds=data["exam_kinds"], report_ref=ref).status_code == 422
+    preview = a.post(f"/lab/pdf/preview/{key}", data={"csrf_token": fixtures.csrf(a)},
+                     files={"file": ("synthetic.pdf", pdf_bytes())}, follow_redirects=False)
+    path = preview.headers["location"]
+    assert "/lab/pdf/commit/" not in a.get(path).text
+    assert send(a, path.replace("/preview/", "/commit/"), {"acknowledged": "1"}).status_code == 422
+    assert state(service) == saved and not saved[3][0][0]["review_history"]
+    assert not any(r.target_type == "lab_pdf_commit" for r in fixtures.logs(service.engine))
+
+
+def test_0007_rows_survive_and_old_forms_do_not_create_new_exams(logged):
+    client, service = logged
+    data = intake(client, "BIOPSY")
+    assert send(client, REGISTER, data).status_code == 303
+    before = state(service)
+    config = fixtures.alembic_config()
+    command.downgrade(config, "0007_lab_safety")
+    command.upgrade(config, "head")
+    assert state(service)[:-1] == before[:-1]
+    assert send(client, REGISTER, data).status_code == 409
+    assert confirmation(send(client, REGISTER, intake(client, "BIOPSY")))
+    assert state(service)[:-1] == before[:-1]
+
+
+@pytest.mark.parametrize("kind", ["BIOPSY", "CLO", "LAB", "HANDOFF"])
+def test_commit_failure_then_lost_response_and_retry_after_restart(logged, clock, kind):
+    a, service = logged
+    if kind == "HANDOFF":
+        assert send(a, REGISTER, intake(a, "BIOPSY")).status_code == 303
+        path, data = HANDOFF, handoff(a)
+    else:
+        path, data = LAB if kind == "LAB" else REGISTER, intake(a, kind)
+    before = state(service)
+    with service.engine.begin() as db:
+        db.exec_driver_sql("""
+            CREATE FUNCTION synthetic_form_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'SYNTHETIC_FAILURE'; END; $$
+        """)
+        db.exec_driver_sql("""
+            CREATE CONSTRAINT TRIGGER synthetic_form_failure AFTER INSERT ON access_logs
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.action IN ('CREATE','UPDATE'))
+            EXECUTE FUNCTION synthetic_form_failure()
+        """)
+    try:
+        with TestClient(a.app, base_url="https://testserver", client=fixtures.OFFICE_PC,
+                        raise_server_exceptions=False) as failing:
+            fixtures.login(failing, "firstshift")
+            assert send(failing, path, data).status_code == 500
+        assert state(service) == before
+    finally:
+        with service.engine.begin() as db:
+            db.exec_driver_sql("DROP TRIGGER synthetic_form_failure ON access_logs")
+            db.exec_driver_sql("DROP FUNCTION synthetic_form_failure()")
+
+    # 실제 최상위 COMMIT 뒤 성공 응답이 브라우저에 닿기 전에 전송 계층만 끊는다.
+    async def disconnect(scope, receive, respond):
+        async def intercept(message):
+            if scope.get("path") == path and message.get("status") == 303:
+                raise ConnectionResetError("SYNTHETIC_LOST_RESPONSE")
+            await respond(message)
+        await a.app(scope, receive, intercept)
+
+    with TestClient(disconnect, base_url="https://testserver", client=fixtures.OFFICE_PC) as lost:
+        fixtures.login(lost, "firstshift")
+        with pytest.raises(ConnectionResetError, match="SYNTHETIC_LOST_RESPONSE"):
+            send(lost, path, data)
+    saved = state(service)
+    assert len(saved[-1]) == len(before[-1]) + 1 and len(saved[-2]) == len(before[-2]) + 1
+    with another(clock, "firstshift") as restarted:
+        assert send(restarted, path, data).status_code == 303
+        assert state(service) == saved
