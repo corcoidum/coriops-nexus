@@ -26,7 +26,7 @@ from sqlalchemy.engine import Engine
 import yaml
 
 from .clock import Clock, SystemClock
-from .database import connection as database_connection, transaction as database_transaction
+from .database import after_commit, connection as database_connection, transaction as database_transaction
 
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config" / "rules.yaml"
@@ -208,7 +208,7 @@ class TaskTx(Protocol):
 
 
 class TaskStore(Protocol):
-    def sync_rules(self, book: RuleBook, now: datetime) -> None: ...
+    def sync_rules(self, book: RuleBook, now: datetime, committed: Callable[[], None]) -> None: ...
     @contextmanager
     def locked(self) -> Iterator[TaskTx]: ...
     def tasks(self) -> list[Task]: ...
@@ -257,8 +257,8 @@ class MemoryTaskStore:
         self._runs: list[RuleRun] = []
         self._lock = RLock()
 
-    def sync_rules(self, book, now):
-        return None
+    def sync_rules(self, book, now, committed):
+        committed()
 
     @contextmanager
     def locked(self):
@@ -342,9 +342,8 @@ class PostgresTaskStore:
 
     def __init__(self, engine: Engine):
         self._engine = engine
-        self._rule_ids: dict[str, UUID] = {}
 
-    def sync_rules(self, book, now):
+    def sync_rules(self, book, now, committed):
         with database_transaction(self._engine) as connection:
             connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": LOCK_KEY})
             stored = {row.rule_id: row for row in connection.execute(select(rules))}
@@ -360,13 +359,16 @@ class PostgresTaskStore:
             # 설정에서 빠진 규칙은 지우지 않고 끈다(기존 할 일의 출처를 남긴다).
             for rule_id in set(stored) - set(book.specs):
                 connection.execute(update(rules).where(rules.c.rule_id == rule_id).values(enabled=False, updated_at=now))
-            self._rule_ids = {row.rule_id: row.id for row in connection.execute(select(rules.c.rule_id, rules.c.id))}
+            # 중첩 savepoint 성공은 아직 최상위 업무의 성공이 아니다.
+            after_commit(self._engine, committed)
 
     @contextmanager
     def locked(self):
         with database_transaction(self._engine) as connection:
             connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": LOCK_KEY})
-            yield _PostgresTx(connection, self._rule_ids)
+            # 이 연결에서 보이는 규칙만 참조한다. 다른 업무의 미확정 UUID를 공유하지 않는다.
+            ids = {row.rule_id: row.id for row in connection.execute(select(rules.c.rule_id, rules.c.id))}
+            yield _PostgresTx(connection, ids)
 
     def tasks(self):
         with database_connection(self._engine) as connection:
@@ -407,11 +409,13 @@ class TaskEngine:
 
     def _sync(self, now: datetime) -> None:
         if not self._synced:
-            self.store.sync_rules(self.book, now)
-            self._synced = True
+            self.store.sync_rules(self.book, now, self._mark_synced)
+
+    def _mark_synced(self) -> None:
+        self._synced = True
 
     def invalidate_sync(self) -> None:
-        """바깥 업무가 rollback되면 DB에 저장되지 않은 규칙 ID를 다시 읽는다."""
+        """바깥 업무가 rollback되면 다음 실행에서 규칙 설정을 다시 확인한다."""
         self._synced = False
 
     def run(self, subjects: set[UUID] | None = None) -> RuleRun:
