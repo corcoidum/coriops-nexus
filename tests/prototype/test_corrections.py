@@ -408,3 +408,36 @@ def test_new_audit_keys_disambiguate_repeats_and_preserve_old_unlinked_event(log
         assert len(rows) == len({r.lab_id for r in rows}) == 3 and request not in {r.id for r in rows}
         assert next(e for e in events(service) if e.id == request) == saved
         assert parts[2].verify()["ok"]
+
+
+def test_imported_entrustment_is_not_a_pending_or_verified_app_handoff(logged):
+    a, service = logged
+    rows = [intake.biopsy_row(date(2026, 11, day), "", f"T-98{i:02}", "합성이관", result="",
+                              entrusted=explicit, count=count, note="")
+            for i, (day, explicit, count) in enumerate(((5, True, None), (4, False, 2), (5, False, 1)))]
+    rows[2][7] = rows[2][11] = rows[2][12] = ""
+    preview = a.post("/ledger/import/preview", data={"csrf_token": auth.csrf(a)},
+                     files={"ledger_file": ("test.xlsx", intake.workbook_bytes(biopsy=rows, extra_sheet=False))},
+                     follow_redirects=False)
+    token = preview.headers["location"].split("token=")[1]
+    assert send(a, "/ledger/import/commit", {"token": token}).status_code == 303
+    entries = sorted(service._store.entries(), key=lambda item: item.chart_no)
+    assert len(entries) == 3
+    for entry in entries[:2]:
+        link = f"/corrections/exam/{entry.id}"
+        page = a.get(link).text
+        assert "앱 인계표 미연결" in page and "일자 보충 가능" in page and str(entry.entrusted_on) in page
+        assert "인계 전" not in page and "전체 인계가 중지" not in page and "인계 오류" in page
+        assert entry.handoff_id is None and f'href="/dashboard?selected_id={entry.id}"' in page
+        before = intake.state(service)
+        data = form(a, link, reason="HANDOFF", evidence="HANDOFF")
+        assert send(a, link, data).status_code == 303
+        assert intake.state(service)[1:3] == before[1:3]
+        row = next(e for e in events(service) if e.id == UUID(data["request_id"]))
+        assert row.basis["entrusted_on"] == str(entry.entrusted_on) and row.basis["source"] == "IMPORT"
+    path = f"/corrections/exam/{entries[2].id}"
+    pending = a.get(path).text
+    assert "인계 전" in pending and "전체 인계가 중지" in pending and "인계 오류" not in pending
+    assert send(a, intake.HANDOFF, intake.handoff(a, "1")).status_code == 303
+    linked = a.get(path).text
+    assert "앱 인계표 연결" in linked and "전체 인계가 중지" not in linked and "인계 오류" in linked

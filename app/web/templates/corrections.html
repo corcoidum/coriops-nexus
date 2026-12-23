@@ -22,7 +22,15 @@
   {% if target.kind == "lab" %}
   <p>원의뢰 {{ {"MATCH":"일치", "MISMATCH":"불일치", "ABSENT":"대조표 없음"}[target.basis.order] }} · 결과 {{ "수신" if target.basis.received else "미수신" }} · {{ "기존 확인 있음" if target.basis.checked else "확인 전" }}</p>
   {% elif target.kind == "BIOPSY" %}
-  <p>{% if target.basis.bottles is none %}병 수 미상{% else %}{{ target.basis.bottles }}병{% endif %} · {{ target.basis.handoff or "인계 전" }}</p>
+  <p>{% if target.basis.bottles is none %}병 수 미상{% else %}{{ target.basis.bottles }}병{% endif %}
+    · {{ "이관 자료" if target.basis.source == "IMPORT" else "직접 접수" }}
+    {% if target.basis.entrusted_on %} · 위탁일 기록 {{ target.basis.entrusted_on }}{% endif %}
+    {% if target.basis.handoff %} · 앱 인계표 연결 {{ target.basis.handoff }}
+    {% elif target.basis.entrusted_on %} · 앱 인계표 미연결 · 증빙 미확인{% if target.basis.source == "IMPORT" %} (이관 시 일자 보충 가능){% endif %}. 원본 위탁일·인계표·실물을 대조하세요.
+    {% else %} · 인계 전{% endif %}</p>
+  {% if not target.basis.entrusted_on and not target.basis.handoff and not history %}
+  <p class="notice" role="alert">정정·취소 요청을 저장하면 다른 대기 검체까지 전체 인계가 중지됩니다. 교대 인수와 재확인만으로는 해제되지 않습니다.</p>
+  {% endif %}
   {% endif %}
   {% if permitted and history %}
   <h3>처리 이력</h3>

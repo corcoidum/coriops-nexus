@@ -55,7 +55,7 @@ class Target:
         codes = ["INTAKE", "DUPLICATE", "UNKNOWN", *self.basis["flags"]]
         if self.basis["received"]:
             codes.append("REPLY")
-        if self.basis.get("handoff"):
+        if self.kind == "BIOPSY" and (self.basis["handoff"] or self.basis["entrusted_on"]):
             codes.append("HANDOFF")
         return list(dict.fromkeys(codes))
 
@@ -90,6 +90,8 @@ def exam_target(entry):
     flags = ["BOTTLES"] if entry.kind == "BIOPSY" and entry.specimen_count is None else []
     basis = dict(flags=flags, received=bool(entry.reported_on), bottles=entry.specimen_count,
                  handoff=str(entry.handoff_id) if entry.handoff_id else None)
+    if entry.kind == "BIOPSY":
+        basis.update(source=entry.source, entrusted_on=entry.entrusted_on and entry.entrusted_on.isoformat())
     return Target(entry.kind, entry.id, entry.version, entry.exam_date, entry.chart_no,
                   basis, entry.correction_pending)
 
