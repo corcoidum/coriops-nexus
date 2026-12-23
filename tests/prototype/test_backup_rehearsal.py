@@ -36,10 +36,10 @@ def test_same_wrong_owner_in_both_copies_is_not_accepted(changed):
         check_owners(wrong)
 
 
-@pytest.mark.parametrize("index", range(10))
+@pytest.mark.parametrize("index", range(12))
 @pytest.mark.parametrize("column, wrong", [(None, None), (2, 19), (3, "D"), (3, "R"), (4, False), (5, False)])
 def test_append_only_trigger_missing_wrong_definition_disabled_or_wrong_function(index, column, wrong):
-    tables = ("access_logs", "access_log_reviews", "permission_history", "ledger_exports", "lab_orders")
+    tables = ("access_logs", "access_log_reviews", "permission_history", "ledger_exports", "lab_orders", "lab_holds")
     rows = [(table, f"{table}_{suffix}", flags, "O", True, True) for table in tables
             for suffix, flags in (("no_update", 27), ("no_truncate", 34))]
     check_triggers(rows)

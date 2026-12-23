@@ -39,7 +39,7 @@ from ledger_helpers import FixedClock, biopsy_row, period_book, workbook_bytes
 
 ROOT = Path(__file__).resolve().parents[2]
 PASSWORD = "합성-비밀번호-0001"
-ALL_TABLES = ("lab_orders", "tasks", "rule_runs", "rules", "access_log_reviews", "access_logs", "auth_sessions", "permission_history", "staff_roles", "staff",
+ALL_TABLES = ("lab_holds", "lab_orders", "tasks", "rule_runs", "rules", "access_log_reviews", "access_logs", "auth_sessions", "permission_history", "staff_roles", "staff",
               "followups", "doctor_reviews", "exam_results", "specimens", "exams", "patients", "ledger_exports",
               "ledger_import_batches", "ledger_handoffs")
 
@@ -2112,6 +2112,8 @@ def test_lab_re_review_commit_race(parts, clock, tmp_path, reported, failure):
                 if failure == "lab_review_start":
                     failed = a.post(path + "mark-critical", data=mark, follow_redirects=False)
                     assert failed.status_code == 500 and "재검토 시작" in failed.text
+                    for phrase in ("미저장으로 단정", "수기 중지대장", "독립 원본", "자동 재전송", "기존 미결"):
+                        assert phrase in failed.text
                     assert app2.state.lab_service.case(case.id) == old
                     assert not any(r.target_type == "lab_review_start" for r in logs(other))
                     assert sum(r.target_type == "lab_critical_mark" for r in logs(other)) == 1
@@ -2311,15 +2313,17 @@ def test_lab_unreported_alert_survives_interrupted_review_and_shift(parts, clock
 
 
 @contextmanager
-def delayed_review_rollback(other):
+def delayed_review_rollback(other, target="lab_review_start", rollback=True):
+    assert target in {"lab_review_start", "lab_hold", "lab_critical_mark"}
+    fault = "RAISE EXCEPTION 'SYNTHETIC_START_FAILURE';" if rollback else ""
     with other.begin() as db:
-        db.exec_driver_sql("""
+        db.exec_driver_sql(f"""
             CREATE FUNCTION synthetic_start_rollback() RETURNS trigger LANGUAGE plpgsql AS $$
-            BEGIN PERFORM pg_advisory_xact_lock(6149824); RAISE EXCEPTION 'SYNTHETIC_START_FAILURE'; END; $$
+            BEGIN PERFORM pg_advisory_xact_lock(6149824); {fault} RETURN NEW; END; $$
         """)
-        db.exec_driver_sql("""
+        db.exec_driver_sql(f"""
             CREATE CONSTRAINT TRIGGER synthetic_start_rollback AFTER INSERT ON access_logs
-            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.target_type='lab_review_start')
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.target_type='{target}')
             EXECUTE FUNCTION synthetic_start_rollback()
         """)
     try:
@@ -2330,9 +2334,9 @@ def delayed_review_rollback(other):
             db.exec_driver_sql("DROP FUNCTION synthetic_start_rollback()")
 
 
-def wait_for_review_commit(gate, pool, a, path, mark):
+def wait_for_review_commit(gate, pool, a, path, mark, operation="mark-critical"):
     gate.exec_driver_sql("SELECT pg_advisory_xact_lock(6149824)")
-    first = pool.submit(a.post, path + "mark-critical", data=mark, follow_redirects=False)
+    first = pool.submit(a.post, path + operation, data=mark, follow_redirects=False)
     deadline = time.monotonic() + 10
     while not gate.exec_driver_sql("""
         SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory'
@@ -2638,4 +2642,84 @@ def test_lab_committed_review_start_with_lost_response_remains_pending(parts, mo
         assert client.post(path + "check", data={**data, "version": 4}).status_code == 400
         assert [r.target_type for r in logs(service.engine) if r.target_type in (
             "lab_critical_mark", "lab_review_start", "lab_check")] == ["lab_critical_mark", "lab_review_start"]
+        assert logger.verify()["ok"]
+
+
+@pytest.mark.parametrize("rollback", [True, False])
+def test_lab_hold_commit_race_and_retry(parts, clock, tmp_path, rollback):
+    app, auth, logger, service = parts
+    make_staff(auth, "holdfirst", ["DOCTOR"])
+    make_staff(auth, "holdnext", ["ADMIN"])
+    other = create_engine(database_url())
+    second = create_app(ManualDashboardService(clock=clock, store=PostgresStore(other), export_dir=tmp_path),
+                        auth=AuthService(other, clock), access_log=AccessLogger(other, clock))
+    try:
+        with client_for(app) as a, client_for(second) as b:
+            login(a, "holdfirst")
+            login(b, "holdnext")
+            path, mark, close, before = ready_for_re_review(a, b, app, other, reported=False)
+            form = {"version": 3, "confirmed": "1", "reason": "REVIEW_UNKNOWN", "csrf_token": mark["csrf_token"]}
+            assert a.post(path + "hold", data={**form, "reason": "LATE_REPLY"}).status_code == 422
+            with delayed_review_rollback(other, "lab_hold", rollback), ThreadPoolExecutor(max_workers=2) as pool:
+                with other.begin() as gate:
+                    first = wait_for_review_commit(gate, pool, a, path, form, "hold")
+                    result = pool.submit(b.post, path + "check", data=close, follow_redirects=False)
+                    assert result.result(timeout=3).status_code == 409 and not first.done()
+                    assert PostgresLabStore(other).cases() == before
+                response = first.result(timeout=10)
+            if rollback:
+                assert response.status_code == 500 and "보류 저장 여부" in response.text
+                assert not any(r.target_type == "lab_hold" for r in logs(other))
+                assert PostgresLabStore(other).cases() == before
+                assert a.post(path + "hold", data=form, follow_redirects=False).status_code == 303
+            else:
+                assert response.status_code == 303
+            assert b.post(path + "check", data={**close, "version": 4}).status_code == 409
+            assert not any(r.target_type == "lab_check" for r in logs(other))
+            assert sum(r.target_type == "lab_hold" for r in logs(other)) == 1 and logger.verify()["ok"]
+            assert "재검토 시작 저장 여부 불명" in b.get("/lab?stage=HELD").text
+            with pytest.raises(DBAPIError, match="LAB_HOLDS_EXIST"):
+                command.downgrade(alembic_config(), "0007_lab_safety")
+            assert PostgresLabStore(other).cases()[0].hold is not None
+    finally:
+        other.dispose()
+
+
+def test_lab_hold_keeps_unreported_review_and_cannot_be_cleared_by_reporting(parts):
+    app, auth, logger, service = parts
+    make_staff(auth, "reviewer", ["ADMIN"])
+    make_staff(auth, "reporter", ["DOCTOR"])
+    with client_for(app) as a, client_for(app) as b:
+        login(a, "reviewer")
+        login(b, "reporter")
+        ta, tb = csrf(a), csrf(b)
+        assert ordered_intake(a, ta).status_code == 303
+        [case] = PostgresLabStore(service.engine).cases()
+        assert lab_result(a, ta, case.id, item_name=["AST", "Hb"], item_flag=["H", "L"],
+                          item_value=["52", "8"]).status_code == 303
+        path = f"/lab/cases/{case.id}/"
+        mark = {"csrf_token": ta, "version": 2, "critical_items": ["AST"]}
+        assert a.post(path + "mark-critical", data=mark, follow_redirects=False).status_code == 303
+        more = {**mark, "version": 3, "critical_items": ["AST", "Hb"]}
+        with delayed_review_rollback(service.engine, "lab_critical_mark"):
+            failure = a.post(path + "mark-critical", data=more)
+            assert failure.status_code == 500 and "기존 미결에서 재개" in failure.text
+        [pending] = PostgresLabStore(service.engine).cases()
+        form = {"csrf_token": ta, "version": 4, "confirmed": "1", "reason": "CORRECTION"}
+        assert a.post(path + "hold", data=form, follow_redirects=False).status_code == 303
+        [held] = PostgresLabStore(service.engine).cases()
+        assert held.review_in_progress and held.review_history == pending.review_history
+        assert held.hold and held.stage == "CRITICAL_PENDING" and held.version == 5
+        for page in ("/", "/lab?stage=HELD", "/critical"):
+            html = b.get(page).text
+            assert "회차 보류 1건" in html and "미보고 중 재검토 미결 1건" in html
+        report = {"csrf_token": tb, "version": 5, "reported_items": ["AST"]}
+        assert b.post(path + "report-critical", data=report).status_code == 400
+        assert a.post(path + "mark-critical", data={**more, "version": 5}, follow_redirects=False).status_code == 303
+        assert b.post(path + "report-critical", data={**report, "version": 6}).status_code == 422
+        assert b.post(path + "report-critical", data={**report, "version": 6, "reported_items": ["AST", "Hb"]},
+                      follow_redirects=False).status_code == 303
+        [saved] = PostgresLabStore(service.engine).cases()
+        assert saved.reported and saved.hold == held.hold and saved.stage == "HOLD"
+        assert b.post(path + "check", data={"csrf_token": tb, "version": 7}).status_code == 409
         assert logger.verify()["ok"]

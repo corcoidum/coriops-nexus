@@ -18,6 +18,7 @@ conventions:
 # 코드에는 없지만 DB에 남아 있는 전환기 테이블. 읽거나 쓰지 않는다. 0004에서 legacy 사본을 지워 지금은 없다.
 transitional_tables: {}
 enums:
+  LabHoldReason: [REVIEW_UNKNOWN, CORRECTION, LATE_REPLY]
   StaffRoleCode: [DOCTOR, ADMIN, NURSE, PRIVACY_OFFICER]
   Sex: [M, F]
   ExamKind: [BIOPSY, CLO, STOOL]
@@ -339,6 +340,18 @@ classes:
       received_date: {type: date}
       exam_kinds: {type: jsonb}
       report_ref: {type: string, unique: true}
+  LabHold:
+    layer: screening_lab
+    description: 혈액 결과의 회차별 종결 보류. 검토·보고·확인은 보존하며 해제하지 않는다
+    fhir: null
+    status: implemented
+    immutable: true
+    table: lab_holds
+    fields:
+      case_id: {type: uuid, references: LabReceipt, unique: true}
+      case_version: {type: integer}
+      reason: {type: enum, enum: LabHoldReason}
+      held_by: {type: string}
   LabReceipt:
     layer: screening_lab
     description: 공통 환자에 연결된 혈액 접수·결과·직원 처리 사실. 임상 판단은 하지 않는다

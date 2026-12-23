@@ -1,6 +1,6 @@
 # Ontology 데이터 사전
 
-> 원천: `ontology/coriops.yaml` · SHA-256 `094b0544362f985ac1426cac814a7bb34fa5f25737a381c410c62fd80ad90574`
+> 원천: `ontology/coriops.yaml` · SHA-256 `81f3372dd6f7a5089041f40660b117f767b99c402bc7c9fc7bb25f791750defa`
 > `python scripts/gen_docs.py`가 만든 문서다. 직접 고치지 말고 YAML을 고친 뒤 다시 만든다.
 
 실제 운영 흐름(A04~A13)에 맞춘 정식 모델이다. `implemented`는 실제 테이블이 있고 시험(`tests/prototype/test_ontology.py`)이 열·타입·NULL·FK·UNIQUE 일치를 검사한다. `planned`는 표시된 단계에서 구현한다.
@@ -30,6 +30,7 @@
 | [Rule](#rule) | kernel | 구현됨 | 테이블 `rules` | 상태·기한·누락을 찾는 규칙 1개. 제목·담당·일수는 config/rules.yaml에서 맞춘다 |
 | [RuleRun](#rulerun) | kernel | 구현됨 | 테이블 `rule_runs` | 규칙 실행 1회. 전체(ALL) 또는 방금 바뀐 검사(SUBJECTS) |
 | [LabOrder](#laborder) | screening_lab | 구현됨 | 테이블 `lab_orders` | 결과와 독립된 원의뢰 대조표. 회차 UUID와 접수번호가 각각 유일하며 앱은 조회만 한다 |
+| [LabHold](#labhold) | screening_lab | 구현됨 | 테이블 `lab_holds` | 혈액 결과의 회차별 종결 보류. 검토·보고·확인은 보존하며 해제하지 않는다 |
 | [LabReceipt](#labreceipt) | screening_lab | 구현됨 | 테이블 `lab_cases` | 공통 환자에 연결된 혈액 접수·결과·직원 처리 사실. 임상 판단은 하지 않는다 |
 | [Task](#task) | kernel | 구현됨 | 테이블 `tasks` | 규칙이 만든 할 일 1건. 같은 규칙·대상·기준날짜는 한 번만 |
 
@@ -393,6 +394,19 @@ Sydney 표기 HP-/Neu++/Mon++/Atr+/IM-의 구조화
 | exam_kinds | jsonb | 금지 | — |
 | report_ref | string | 금지 | unique=True |
 
+### LabHold
+
+혈액 결과의 회차별 종결 보류. 검토·보고·확인은 보존하며 해제하지 않는다
+
+위치 `screening_lab` · 구현됨 · 테이블 `lab_holds` · FHIR `직접 대응 없음` · 추가만 허용
+
+| 필드 | 타입 | NULL | 제약 |
+|---|---|---|---|
+| case_id | uuid | 금지 | FK → LabReceipt; unique=True |
+| case_version | integer | 금지 | — |
+| reason | enum | 금지 | enum LabHoldReason |
+| held_by | string | 금지 | — |
+
 ### LabReceipt
 
 공통 환자에 연결된 혈액 접수·결과·직원 처리 사실. 임상 판단은 하지 않는다
@@ -457,6 +471,7 @@ Sydney 표기 HP-/Neu++/Mon++/Atr+/IM-의 구조화
 
 | 이름 | 값 |
 |---|---|
+| LabHoldReason | REVIEW_UNKNOWN, CORRECTION, LATE_REPLY |
 | StaffRoleCode | DOCTOR, ADMIN, NURSE, PRIVACY_OFFICER |
 | Sex | M, F |
 | ExamKind | BIOPSY, CLO, STOOL |

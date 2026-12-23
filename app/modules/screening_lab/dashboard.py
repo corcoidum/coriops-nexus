@@ -22,7 +22,7 @@ from app.kernel.web import UserError
 
 from .ledger import NOTE_MAX, LabItem, LabLedgerPolicy, LabRecord, load_policy
 from .ledger_demo import synthetic_records
-from .model import LabCase, LabOrder
+from .model import LabCase, LabHold, LabOrder
 from .store import MemoryLabStore, PostgresLabStore
 
 
@@ -31,6 +31,7 @@ STAGE_LABELS = {
     "REVIEW_PENDING": "위급 여부 검토 대기",
     "CRITICAL_PENDING": "원장 보고 대기",
     "CHECK_PENDING": "확인 대기",
+    "HOLD": "종결 보류",
     "DONE": "확인 완료",
 }
 STAGE_ACTIONS = {
@@ -38,7 +39,13 @@ STAGE_ACTIONS = {
     "REVIEW_PENDING": "위급 여부 검토",
     "CRITICAL_PENDING": "원장 보고 기록",
     "CHECK_PENDING": "확인 기록",
+    "HOLD": "보류 확인",
     "DONE": "기록 보기",
+}
+HOLD_REASONS = {
+    "REVIEW_UNKNOWN": "재검토 시작 저장 여부 불명",
+    "CORRECTION": "정정 요청",
+    "LATE_REPLY": "완료 후 추가·정정 회신",
 }
 KST = ZoneInfo("Asia/Seoul")
 NAME_MAX = 20
@@ -135,18 +142,19 @@ class LabDashboardService:
             cases = [case for case in self._store.cases()
                      if case.record.received_date and start <= case.record.received_date <= end]
             cases.sort(key=lambda case: (case.record.received_date, case.record.chart_no, str(case.id)))
-            rows = [{"id": case.id, "values": self._policy.row_values(
+            rows = [{"id": case.id, "held": bool(case.hold), "values": self._policy.row_values(
                 replace(case.record, patient_name=case.display_name))} for case in cases]
             return {"today": today, "start": start, "end": end, "rows": rows, "cases": cases,
                     "headers": self._policy.headers, "paper_title": self._policy.title, "lab_persistent": self.persistent}
 
     def snapshot(self, stage: str = "ALL", selected_id: UUID | None = None) -> dict:
         with self._lock:
-            if stage != "ALL" and stage not in STAGE_LABELS:
+            if stage not in ("ALL", "HELD") and stage not in STAGE_LABELS:
                 raise UserError("알 수 없는 업무 분류입니다.", 422)
             all_cases = self._store.cases()
             counts = {key: sum(case.stage == key for case in all_cases) for key in STAGE_LABELS}
-            cases = [case for case in all_cases if stage == "ALL" or case.stage == stage]
+            cases = [case for case in all_cases if stage == "ALL" or case.stage == stage
+                     or (stage == "HELD" and case.hold)]
             selected = self._get(selected_id) if selected_id else (cases[0] if cases else None)
             return {
                 "cases": cases,
@@ -157,7 +165,7 @@ class LabDashboardService:
                 "today": self._clock.now().astimezone(KST).date(),
                 "stage": stage,
                 "stage_labels": STAGE_LABELS,
-                "stage_actions": STAGE_ACTIONS,
+                "stage_actions": STAGE_ACTIONS, "hold_reasons": HOLD_REASONS,
                 "total": len(all_cases),
                 "kst": KST,
                 "item_names": self._policy.item_names,
@@ -330,6 +338,20 @@ class LabDashboardService:
             self._save(case, replace(case, critical_reported_at=now, critical_reported_by=name,
                                      review_history=(*case.review_history, event)))
 
+    def place_hold(self, case_id: UUID, reason: str, actor: str, *, version: int | None, confirmed: bool) -> str:
+        with self._lock:
+            case = self._get(case_id)
+            self._version(case, version)
+            if case.hold:
+                raise UserError("이미 보류된 회차입니다. 최신 기록을 확인하세요.", 409)
+            if not confirmed or reason not in HOLD_REASONS or not case.record.received:
+                raise UserError("결과가 있는 회차와 실제 보류 사유를 확인하세요.", 422)
+            if reason == "LATE_REPLY" and not case.checked_at:
+                raise UserError("완료 후 회신은 확인이 끝난 회차에만 등록하세요.", 422)
+            hold = LabHold(reason, self._name(actor, "보류 등록자"), self.now(), case.version + 1)
+            self._store.place_hold(case, hold)
+            return case.record.chart_no
+
     def check(self, case_id: UUID, checked_by: str, followup_note: str = "", *, version: int | None,
               on_checked: Callable[[str], None] | None = None) -> None:
         # DB 모드에서는 서비스 공용 잠금이나 목록 조회로 기다리지 않고 회차부터 선점한다.
@@ -337,6 +359,8 @@ class LabDashboardService:
         with self._store.transaction() if self.persistent else self.transaction():
             case = self._store.lock_for_check(case_id) if self.persistent else self._get(case_id)
             self._version(case, version)
+            if case.hold:
+                raise UserError("회차 보류 중입니다. 종결하지 말고 담당자와 원본을 대조하세요.", 409)
             if case.stage != "CHECK_PENDING":
                 raise UserError("위급 여부 검토와 필요한 원장 보고를 마친 확인 대기 항목만 종결할 수 있습니다.")
             name = self._name(checked_by, "확인한 직원")
@@ -352,7 +376,7 @@ class LabDashboardService:
     def _alert_counts(cases: list[LabCase]) -> dict[str, int]:
         # 위급 미보고 중 재검토는 위급치 건수의 부분집합이다. 일반 검토와 합산하지 않는다.
         critical = [case for case in cases if case.stage == "CRITICAL_PENDING"]
-        return {"critical": len(critical),
+        return {"critical": len(critical), "holds": sum(case.hold is not None for case in cases),
                 "unreported_reviews": sum(case.review_in_progress for case in critical),
                 "other_reviews": sum(case.review_in_progress and case.stage == "REVIEW_PENDING" for case in cases)}
 

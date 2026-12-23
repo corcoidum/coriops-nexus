@@ -10,12 +10,14 @@ from sqlalchemy.engine import Connection
 
 
 ROOT = Path(__file__).resolve().parents[1]
-APPEND = "access_logs, access_log_reviews, permission_history, ledger_exports"
+LEGACY_APPEND = "access_logs, access_log_reviews, permission_history, ledger_exports"
 INSERT = "patients, ledger_import_batches, ledger_handoffs, rule_runs"
 EDIT = "staff, auth_sessions, exams, rules, tasks, lab_cases"
 CHILDREN = "specimens, exam_results, doctor_reviews, followups"
-LEGACY_TABLES = f"alembic_version, staff_roles, {APPEND}, {INSERT}, {EDIT}, {CHILDREN}"
-TABLES = f"{LEGACY_TABLES}, lab_orders"
+LEGACY_TABLES = f"alembic_version, staff_roles, {LEGACY_APPEND}, {INSERT}, {EDIT}, {CHILDREN}"
+LAB_TABLES = f"{LEGACY_TABLES}, lab_orders"
+APPEND = f"{LEGACY_APPEND}, lab_holds"
+TABLES = f"{LAB_TABLES}, lab_holds"
 
 
 def roles(db: Connection) -> None:
@@ -66,7 +68,7 @@ def prepare(db: Connection) -> None:
             raise ValueError("UNSUPPORTED_LEDGER_SCHEMA")
         version = db.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
         expected = {"0005_lab_cases": LEGACY_TABLES, "0006_export_actor": LEGACY_TABLES,
-                    "0007_lab_safety": TABLES}.get(version)
+                    "0007_lab_safety": LAB_TABLES, "0008_lab_holds": TABLES}.get(version)
         if not expected or actual != set(expected.split(", ")):
             raise ValueError("UNSUPPORTED_LEDGER_SCHEMA")
     _configure_owners(db, database, actual)

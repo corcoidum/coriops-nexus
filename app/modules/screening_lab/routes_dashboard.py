@@ -29,6 +29,12 @@ def csrf(request: Request, csrf_token: Annotated[str, Form()] = "") -> None:
 
 Service = Annotated[LabDashboardService, Depends(service)]
 Csrf = Depends(csrf)
+STOP_GUIDE = (
+    "500·무응답은 미저장으로 단정할 수 없습니다. 자동 재전송하지 말고 종결을 중지하세요. "
+    "담당자와 공유하고 수기 중지대장에 인수를 확인하세요. 최신 회차·버전·이력, 독립 원본과 권한자의 감사 기록을 대조하세요. "
+    "재검토 시작 기록이 없을 때만 대조 후 권한자가 재제출하고, 시작만 저장됐다면 기존 미결에서 재개하세요. "
+    "불명 상태가 계속되면 회차 보류를 등록하세요. 저장되지 않은 의도는 앱이 차단할 수 없습니다."
+)
 
 
 def case_redirect(case_id: UUID) -> RedirectResponse:
@@ -67,7 +73,7 @@ def dashboard_page(request: Request, service: LabDashboardService, stage: str,
             raise UserError("이 목록의 재검토 미결 건이 없습니다. 다시 조회해 주세요.", 409)
     if critical_view and context["selected"] and context["selected"].stage != "CRITICAL_PENDING":
         raise UserError("원장 보고 대기 항목이 아닙니다. 위급치 보고 목록에서 다시 선택해 주세요.", 422)
-    context.update(critical_view=critical_view, notice=notice, new=new)
+    context.update(critical_view=critical_view, notice=notice, new=new, stop_guide=STOP_GUIDE)
     audit(request, "LIST", "lab_list", subjects=[case.record.chart_no for case in context["cases"]])
     if context["selected"] is not None and not new:
         audit(request, "VIEW", "lab_entry", subjects=[context["selected"].record.chart_no])
@@ -155,7 +161,7 @@ def mark_critical(request: Request, case_id: UUID, service: Service,
     except UserError:
         raise
     except Exception:
-        raise UserError("재검토 시작을 확인하지 못했습니다. 종결을 중지하고 다시 조회해 담당자에게 알려 주세요.", 500) from None
+        raise UserError("재검토 시작을 확인하지 못했습니다. " + STOP_GUIDE, 500) from None
     try:
         with service.transaction():
             service.mark_critical(case_id, items, name, version=started if started is not None else version,
@@ -164,9 +170,23 @@ def mark_critical(request: Request, case_id: UUID, service: Service,
     except UserError:
         raise
     except Exception:
-        if started is None:
-            raise
-        raise UserError("재검토 확정을 확인하지 못했습니다. 장부에서 미결 항목을 다시 조회해 주세요.", 500) from None
+        raise UserError("검토·재검토 확정을 확인하지 못했습니다. " + STOP_GUIDE, 500) from None
+    return case_redirect(case_id)
+
+
+@router.post("/lab/cases/{case_id}/hold", dependencies=[Csrf])
+def place_hold(request: Request, case_id: UUID, service: Service, reason: Annotated[str, Form()] = "",
+               confirmed: Annotated[str, Form()] = "", version: Annotated[int | None, Form()] = None):
+    actor = require(request, "lab.critical_mark")
+    try:
+        with service.transaction():
+            chart = service.place_hold(case_id, reason, actor.label, version=version, confirmed=confirmed == "1")
+            audit(request, "CREATE", "lab_hold", subjects=[chart])
+    except UserError:
+        raise
+    except Exception:
+        raise UserError("보류 저장 여부가 불명확합니다. 종결을 중지하고 담당자와 수기 중지대장에 인수를 확인하세요. "
+                        "자동 재전송하지 말고 최신 회차·보류와 권한자의 감사 기록을 대조하세요.", 500) from None
     return case_redirect(case_id)
 
 

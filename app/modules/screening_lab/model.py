@@ -22,6 +22,14 @@ class LabOrder:
 
 
 @dataclass(frozen=True, repr=False)
+class LabHold:
+    reason: str
+    by: str
+    at: datetime
+    version: int
+
+
+@dataclass(frozen=True, repr=False)
 class LabCase:
     id: UUID
     record: LabRecord
@@ -40,6 +48,7 @@ class LabCase:
     reviewed_at: datetime | None = None
     reviewed_by: str | None = None
     review_history: tuple[dict, ...] = ()
+    hold: LabHold | None = None
 
     @property
     def critical_names(self) -> tuple[str, ...]:
@@ -103,6 +112,9 @@ class LabCase:
             return "REVIEW_PENDING"
         if self.critical and not self.reported:
             return "CRITICAL_PENDING"
+        # 보류는 기존 재검토·미보고 경고와 공존한다. 최종 확인 근거로는 쓸 수 없다.
+        if self.hold:
+            return "HOLD"
         return "CHECK_PENDING" if self.checked_at is None else "DONE"
 
     @property

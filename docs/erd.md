@@ -1,6 +1,6 @@
 # ERD
 
-> 원천: `ontology/coriops.yaml` · SHA-256 `094b0544362f985ac1426cac814a7bb34fa5f25737a381c410c62fd80ad90574`
+> 원천: `ontology/coriops.yaml` · SHA-256 `81f3372dd6f7a5089041f40660b117f767b99c402bc7c9fc7bb25f791750defa`
 > `python scripts/gen_docs.py`가 만든 문서다. 직접 고치지 말고 YAML을 고친 뒤 다시 만든다.
 
 공통 필드(id·created_at·updated_at)는 모든 테이블에 있다. 관계는 각 클래스의 `references` 필드에서 만든다. JSONB 안에 들어가는 구성 요소(ReportFinding·SydneyGrading)와 config 등록값(ResultCode)은 그림에서 뺐다.
@@ -207,6 +207,15 @@ erDiagram
         jsonb exam_kinds
         string report_ref
     }
+    LabHold {
+        uuid id PK
+        timestamptz created_at
+        timestamptz updated_at
+        uuid case_id FK
+        integer case_version
+        enum reason
+        string held_by
+    }
     LabReceipt {
         uuid id PK
         timestamptz created_at
@@ -269,6 +278,7 @@ erDiagram
     DoctorReview |o--|| Exam : reviews
     FollowUp |o--|| DoctorReview : plannedBy
     LedgerExport }o--o| Staff : performedBy
+    LabHold |o--|| LabReceipt : case_id
     LabReceipt }o--|| Patient : patient_id
     Task }o--|| Rule : createdBy
     Task }o--|| RuleRun : openedIn
@@ -296,5 +306,6 @@ erDiagram
 | Rule | `rules` | 구현됨 |
 | RuleRun | `rule_runs` | 구현됨 |
 | LabOrder | `lab_orders` | 구현됨 |
+| LabHold | `lab_holds` | 구현됨 |
 | LabReceipt | `lab_cases` | 구현됨 |
 | Task | `tasks` | 구현됨 |

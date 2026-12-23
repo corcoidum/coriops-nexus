@@ -58,7 +58,7 @@ def post(client, app, path: str, **data: str):
 def test_seed_covers_every_stage(app):
     snap = lab(app).snapshot()
     assert snap["total"] == 10
-    assert snap["counts"] == {"RESULT_PENDING": 1, "REVIEW_PENDING": 0, "CRITICAL_PENDING": 2, "CHECK_PENDING": 7, "DONE": 0}
+    assert snap["counts"] == {"RESULT_PENDING": 1, "REVIEW_PENDING": 0, "CRITICAL_PENDING": 2, "CHECK_PENDING": 7, "HOLD": 0, "DONE": 0}
 
 
 def test_sidebar_links_to_lab_and_page_lists_results(client):
