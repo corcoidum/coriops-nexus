@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import secrets
 from threading import RLock
+import unicodedata
 from uuid import UUID, uuid4
 
 from openpyxl import Workbook
@@ -620,6 +621,19 @@ class ManualDashboardService:
     def handoff_targets(pending: list[LedgerEntry]) -> list:
         return sorted([str(e.id), e.version, e.specimen_count] for e in pending)
 
+    def _handoff_name(self, value: str, label: str) -> str:
+        # strip으로 사라지는 탭·개행도 원문에서 거부한다. 요청 지문은 제출 원문 그대로다.
+        if any(unicodedata.category(char) in {"Cc", "Cf"} for char in value):
+            raise DashboardError(f"{label}에 제어 문자나 서식 문자를 사용할 수 없습니다.", 422)
+        name = self._text(unicodedata.normalize("NFC", value), label, self._policy.staff_name_max_length)
+
+        def comparable(text: str) -> str:
+            return unicodedata.normalize("NFC", "".join(text.split()))
+
+        if comparable(name) in {comparable(v) for v in self._policy.handoff_defaults.values()}:
+            raise DashboardError("시연 기본값을 사용할 수 없습니다. 세 담당자를 직접 확인해 주세요.", 422)
+        return name
+
     def handoff(self, registered_by: str, handed_by: str, receiver_name: str, confirmed_count: int,
                 *, targets: list | None = None, handoff_id: UUID | None = None) -> list[str]:
         """인계 대기 검체 전체를 한 번에 넘긴다. 확인 병 수가 장부와 다르면 기록하지 않는다."""
@@ -629,12 +643,8 @@ class ManualDashboardService:
                 raise conflict()
             if not pending:
                 raise DashboardError("인계할 검체가 없습니다.")
-            limit = self._policy.staff_name_max_length
-            names = (self._text(registered_by, "접수인", limit), self._text(handed_by, "인계인", limit),
-                     self._text(receiver_name, "수령인", limit))
-            defaults = {"".join(v.split()) for v in self._policy.handoff_defaults.values()}
-            if any("".join(n.split()) in defaults for n in names):
-                raise DashboardError("시연 기본값을 사용할 수 없습니다. 세 담당자를 직접 확인해 주세요.", 422)
+            names = (self._handoff_name(registered_by, "접수인"), self._handoff_name(handed_by, "인계인"),
+                     self._handoff_name(receiver_name, "수령인"))
             expected = sum(e.specimen_count or 1 for e in pending)
             if confirmed_count != expected:
                 raise DashboardError(

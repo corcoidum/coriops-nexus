@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from datetime import date, datetime, timezone
 import re
 from threading import Barrier
+import unicodedata
 from uuid import uuid4
 
 from alembic import command
@@ -243,6 +244,31 @@ def test_year_end_handoff_replay_after_restart_and_same_count_replacement(logged
         assert sorted(str(r[0]["entrusted_on"]) for r in saved[1]) == ["2026-12-31", "None"]
         assert send(restarted, HANDOFF, handoff(restarted)).status_code == 303
         assert len(state(service)[2]) == 2
+
+
+def test_handoff_names_reject_controls_and_decomposed_defaults_before_writing(logged):
+    client, service = logged
+    assert send(client, REGISTER, intake(client, "BIOPSY")).status_code == 303
+    form = handoff(client)
+    before = state(service)
+    defaults = [unicodedata.normalize("NFD", s) for s in ("테스트 접수자", "테스트 인계자", "테스트 수령인")]
+    for field in ("registered_by", "handed_by", "receiver_name"):
+        for bad in (*defaults, "테스트 수령인\u200b", "\u200b", "합성\u2060직원", "합성\t", "\n합성",
+                    " ", "", "가" * 21):
+            assert send(client, HANDOFF, {**form, field: bad}).status_code == 422
+        assert state(service) == before
+        pickup = service.snapshot()["pickup"]
+        assert (pickup["pending_cases"], pickup["pending_specimens"]) == (1, 2)
+    name = "합성" * 10
+    valid = {**form, "handed_by": unicodedata.normalize("NFD", name)}
+    response = send(client, HANDOFF, valid)
+    assert response.status_code == 303
+    saved = state(service)
+    assert len(saved[2]) == 1 and saved[2][0][0]["handed_by"] == name
+    assert len(saved[-1]) == len(saved[-2]) == 2
+    assert send(client, HANDOFF, valid).headers["location"] == response.headers["location"]
+    assert send(client, HANDOFF, {**valid, "handed_by": name}).status_code == 409
+    assert state(service) == saved
 
 
 def test_handoff_forgeries_defaults_and_changed_pending_set(logged):
