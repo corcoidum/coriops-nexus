@@ -24,18 +24,15 @@ def upload(request: Request, service: Service, case_id: UUID):
 
 
 @router.post("/lab/pdf/preview/{case_id}", dependencies=[Csrf])
-async def preview_pdf(request: Request, service: Service, case_id: UUID, file: Annotated[UploadFile, File()]):
-    actor = require(request, "ledger.result")
+def preview_pdf(request: Request, service: Service, case_id: UUID, file: Annotated[UploadFile, File()]):
+    # FastAPI의 동기 경로에서 권한 거부 감사·추출·회차 잠금·감사 대기를 모두 처리한다.
     assist = request.app.state.pdf_assist
-    try:
-        data = await file.read(assist.limits["maximum_upload_bytes"] + 1)
-    finally:
-        await file.close()
-    # 추출은 CPU 작업이므로 비동기 요청 루프를 막지 않는다.
-    from starlette.concurrency import run_in_threadpool
-    token = await run_in_threadpool(assist.create, actor, case_id, data)
-    audit(request, "IMPORT", "lab_pdf_preview", subjects=[service.subject_of(case_id)])
-    return RedirectResponse(f"/lab/pdf/preview/{token}", 303)
+    with file.file as stream:
+        actor = require(request, "ledger.result")
+        data = stream.read(assist.limits["maximum_upload_bytes"] + 1)
+    with assist.issuing(actor, case_id, data) as token:
+        audit(request, "IMPORT", "lab_pdf_preview", subjects=[service.subject_of(case_id)])
+        return RedirectResponse(f"/lab/pdf/preview/{token}", 303)
 
 
 @router.get("/lab/pdf/preview/{token}")

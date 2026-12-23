@@ -1,9 +1,13 @@
 """PDF 추출·환자 대조·직원 확정·만료와 중복 방지. 합성 파일만 쓴다."""
 
+from asyncio import CancelledError
 from dataclasses import replace
 from datetime import date, timedelta
+from io import BytesIO
+from types import SimpleNamespace
 from uuid import uuid4
 
+from fastapi import UploadFile
 from fastapi.testclient import TestClient
 import pytest
 
@@ -15,6 +19,7 @@ from app.modules.screening_lab.dashboard import LabDashboardService
 from app.modules.screening_lab.model import LabOrder
 from app.modules.screening_lab.store import MemoryLabStore
 from app.modules.screening_lab.pdf_assist import PdfAssist, extract_pdf, parse_text
+from app.modules.screening_lab import routes_pdf
 from ledger_helpers import FixedClock
 from pdf_helpers import TEXT, pdf_bytes
 
@@ -40,6 +45,25 @@ def test_real_pdf_text_extraction_preserves_values(setup):
     assert parsed.rows == (("AST", "52", "H"),)
     assert parsed.qualitative == {"HBsAg": "Neg", "Anti-HBs": "Pos", "Anti-HCV": "Neg"}
     assert parsed.unflagged_count == 1 and parsed.issues == ()
+
+
+def test_pdf_preview_cancelled_at_audit_closes_file_and_discards_only_new_token(setup, monkeypatch):
+    _, lab, assist, actor, case_id = setup
+    actor = replace(actor, permissions={"ledger.result": frozenset({"ADMIN"})})
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(pdf_assist=assist)),
+                              state=SimpleNamespace(actor=actor))
+    prior = assist.create(actor, case_id, pdf_bytes())
+    upload = UploadFile(BytesIO(pdf_bytes()))
+
+    def interrupt(*args, **kwargs):
+        assert upload.file.closed and len(assist._previews) == 2
+        raise CancelledError()
+
+    monkeypatch.setattr(routes_pdf, "audit", interrupt)
+    with pytest.raises(CancelledError):
+        routes_pdf.preview_pdf(request, lab, case_id, upload)
+    assert list(assist._previews) == [prior]
+    assert assist.get(prior, actor).case_id == case_id and lab.case(case_id).stage == "RESULT_PENDING"
 
 
 @pytest.mark.parametrize("data", [b"not-pdf", b"%PDF-broken", pdf_bytes(blank=True), pdf_bytes(encrypted=True)])

@@ -199,6 +199,17 @@ class PdfAssist:
                 now + timedelta(minutes=self.limits["preview_minutes"]), parsed, issues)
             return token
 
+    @contextmanager
+    def issuing(self, actor: Actor, case_id: UUID, data: bytes):
+        """발급 중 감사 실패·취소 시 이번 토큰만 없앤다. 기존 확정 재시도 토큰은 유지한다."""
+        token = self.create(actor, case_id, data)
+        try:
+            yield token
+        except BaseException:
+            with self._lock:
+                self._previews.pop(token, None)
+            raise
+
     def get(self, token: str, actor: Actor) -> Preview:
         with self._lock:
             preview = self._previews.get(token)
