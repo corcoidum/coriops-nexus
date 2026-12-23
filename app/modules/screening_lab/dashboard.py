@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import date
@@ -329,9 +330,12 @@ class LabDashboardService:
             self._save(case, replace(case, critical_reported_at=now, critical_reported_by=name,
                                      review_history=(*case.review_history, event)))
 
-    def check(self, case_id: UUID, checked_by: str, followup_note: str = "", *, version: int | None) -> None:
-        with self._lock:
-            case = self._get(case_id)
+    def check(self, case_id: UUID, checked_by: str, followup_note: str = "", *, version: int | None,
+              on_checked: Callable[[str], None] | None = None) -> None:
+        # DB 모드에서는 서비스 공용 잠금이나 목록 조회로 기다리지 않고 회차부터 선점한다.
+        # 감사도 이 트랜잭션에 참여하므로 COMMIT까지 행 잠금이 유지된다.
+        with self._store.transaction() if self.persistent else self.transaction():
+            case = self._store.lock_for_check(case_id) if self.persistent else self._get(case_id)
             self._version(case, version)
             if case.stage != "CHECK_PENDING":
                 raise UserError("위급 여부 검토와 필요한 원장 보고를 마친 확인 대기 항목만 종결할 수 있습니다.")
@@ -341,6 +345,8 @@ class LabDashboardService:
                 raise UserError(f"비고란은 {NOTE_MAX}자 이내 메모로 적어 주세요.", 422)
             record = replace(case.record, followup_note=note or None)
             self._save(case, replace(case, record=record, checked_at=self._clock.now(), checked_by=name))
+            if on_checked is not None:
+                on_checked(record.chart_no)
 
     @staticmethod
     def _alert_counts(cases: list[LabCase]) -> dict[str, int]:

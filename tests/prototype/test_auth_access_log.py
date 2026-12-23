@@ -2030,13 +2030,6 @@ def test_lab_re_review_commit_race(parts, clock, tmp_path, reported, failure):
                     assert sum(r.target_type == "lab_critical_mark" for r in logs(other)) == 1
                     assert logger.verify()["ok"]
                     return
-                read = Event()
-
-                def observed(connection, cursor, statement, parameters, context, many):
-                    if "FROM lab_cases" in statement:
-                        read.set()
-
-                event.listen(other, "after_cursor_execute", observed)
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     # 독립 연결이 A의 지연 트리거를 붙잡은 동안 B가 구버전 종결을 시도한다.
                     with service.engine.begin() as gate:
@@ -2051,7 +2044,8 @@ def test_lab_re_review_commit_race(parts, clock, tmp_path, reported, failure):
                             time.sleep(0.01)
                         during = gate.exec_driver_sql("SELECT version, review_history FROM lab_cases").one()
                         second = pool.submit(b.post, path + "check", data=close, follow_redirects=False)
-                        assert read.wait(10)
+                        # NOWAIT 충돌은 SELECT가 성공하기 전에 끝난다. 잠금을 풀기 전 응답 자체를 확인한다.
+                        assert second.result(timeout=3).status_code == 409 and not first.done()
                     result = first.result(timeout=10)
                     assert (result.status_code, second.result(timeout=10).status_code) == (500 if failure else 303, 409)
                 assert during.version == current + 1 and during.review_history[-1]["action"] == "REVIEW_STARTED"
@@ -2227,3 +2221,184 @@ def test_lab_unreported_alert_survives_interrupted_review_and_shift(parts, clock
                     and r.actor_label == "nextshift"] == [2] * missed
     finally:
         other.dispose()
+
+
+@pytest.mark.parametrize("reported", [False, True])
+@pytest.mark.parametrize("same_app", [False, True])
+def test_lab_check_rejects_inflight_review_before_start_rollback(parts, clock, tmp_path, reported, same_app):
+    app, auth, logger, service = parts
+    make_staff(auth, "starting", ["DOCTOR"])
+    make_staff(auth, "closing", ["ADMIN"])
+    other = create_engine(database_url())
+    app2 = app if same_app else create_app(
+        ManualDashboardService(clock=clock, store=PostgresStore(other), export_dir=tmp_path),
+        auth=AuthService(other, clock), access_log=AccessLogger(other, clock))
+    try:
+        with client_for(app) as a, client_for(app2) as b:
+            login(a, "starting")
+            login(b, "closing")
+            ta, tb = csrf(a), csrf(b)
+            assert ordered_intake(a, ta).status_code == 303
+            [case] = app.state.lab_service.snapshot()["cases"]
+            assert lab_result(a, ta, case.id, item_name=["AST", "Glu"], item_value=["52", "55"],
+                              item_flag=["H", "L"]).status_code == 303
+            path = f"/lab/cases/{case.id}/"
+            choice = {"critical_items": ["AST"]} if reported else {"no_critical": "1"}
+            assert a.post(path + "mark-critical", data={"csrf_token": ta, "version": 2, **choice},
+                          follow_redirects=False).status_code == 303
+            if reported:
+                assert a.post(path + "report-critical", data={"csrf_token": ta, "version": 3,
+                              "reported_items": ["AST"]}, follow_redirects=False).status_code == 303
+            current = 4 if reported else 3
+            mark = {"version": current, "critical_items": ["AST", "Glu"], "csrf_token": ta}
+            close = {"version": current, "csrf_token": tb}
+            assert path + "check" in b.get(f"/lab?selected_id={case.id}").text
+            before = PostgresLabStore(other).cases()
+            assert before[0].stage == "CHECK_PENDING"
+            with other.begin() as db:
+                db.exec_driver_sql("""
+                    CREATE FUNCTION synthetic_start_rollback() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN PERFORM pg_advisory_xact_lock(6149824); RAISE EXCEPTION 'SYNTHETIC_START_FAILURE'; END; $$
+                """)
+                db.exec_driver_sql("""
+                    CREATE CONSTRAINT TRIGGER synthetic_start_rollback AFTER INSERT ON access_logs
+                    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.target_type='lab_review_start')
+                    EXECUTE FUNCTION synthetic_start_rollback()
+                """)
+            try:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    with other.begin() as gate:
+                        gate.exec_driver_sql("SELECT pg_advisory_xact_lock(6149824)")
+                        first = pool.submit(a.post, path + "mark-critical", data=mark, follow_redirects=False)
+                        deadline = time.monotonic() + 10
+                        while not gate.exec_driver_sql("""
+                            SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory'
+                                AND objid=6149824 AND NOT granted)
+                        """).scalar_one():
+                            assert time.monotonic() < deadline and not first.done()
+                            time.sleep(0.01)
+                        second = pool.submit(b.post, path + "check", data=close, follow_redirects=False)
+                        returned = Event()
+                        second.add_done_callback(lambda _: returned.set())
+                        # A가 보유한 행 잠금과 감사 잠금을 해제하기 전에 B가 응답해야 한다.
+                        early = returned.wait(3)
+                        assert not first.done()
+                    failure, blocked = first.result(timeout=10), second.result(timeout=10)
+                    assert (failure.status_code, blocked.status_code, early) == (500, 409, True)
+                    assert "담당자" in blocked.text and "다시 조회" in blocked.text
+            finally:
+                with other.begin() as db:
+                    db.exec_driver_sql("DROP TRIGGER synthetic_start_rollback ON access_logs")
+                    db.exec_driver_sql("DROP FUNCTION synthetic_start_rollback()")
+            assert PostgresLabStore(other).cases() == before
+            assert not any(r.target_type in ("lab_review_start", "lab_check") for r in logs(other))
+            assert a.post(path + "mark-critical", data=mark, follow_redirects=False).status_code == 303
+            assert b.post(path + "check", data=close).status_code == 409
+            latest = {**close, "version": current + 2}
+            assert b.post(path + "check", data=latest).status_code == 400
+            assert b.post(path + "report-critical", data={**latest, "reported_items": ["AST"]}).status_code == 422
+            assert b.post(path + "report-critical", data={**latest, "reported_items": ["AST", "Glu"]},
+                          follow_redirects=False).status_code == 303
+            assert b.post(path + "check", data={**close, "version": current + 3}, follow_redirects=False).status_code == 303
+            assert PostgresLabStore(other).cases()[0].stage == "DONE"
+            assert [r.target_type for r in logs(other) if r.target_type in ("lab_review_start", "lab_check")] == [
+                "lab_review_start", "lab_check"]
+            assert logger.verify()["ok"]
+    finally:
+        other.dispose()
+
+
+def test_lab_check_locks_only_the_target_through_audit_and_propagates_other_db_errors(parts, monkeypatch):
+    app, auth, logger, service = parts
+    make_staff(auth, "rowcheck", ["ADMIN"])
+    engine = service.engine
+    with TestClient(app, base_url="https://testserver", client=OFFICE_PC, raise_server_exceptions=False) as client:
+        login(client, "rowcheck")
+        token = csrf(client)
+        first, second = uuid4(), uuid4()
+        for receipt, ref in ((first, "TEST-LOCK-1"), (second, "TEST-LOCK-2")):
+            source_order(engine, receipt, ref)
+            assert lab_intake(client, token, intake_id=str(receipt), report_ref=ref).status_code == 303
+            assert lab_result(client, token, receipt, report_ref=ref).status_code == 303
+            assert client.post(f"/lab/cases/{receipt}/mark-critical", data={"csrf_token": token, "version": 2,
+                               "no_critical": "1"}, follow_redirects=False).status_code == 303
+
+        def close(receipt):
+            return client.post(f"/lab/cases/{receipt}/check", data={"csrf_token": token, "version": 3},
+                               follow_redirects=False)
+
+        def unrelated_error(connection, cursor, statement, parameters, context, many):
+            if "FROM lab_cases" in statement and "NOWAIT" in statement:
+                cursor.execute("SELECT 1/0")
+
+        event.listen(engine, "before_cursor_execute", unrelated_error)
+        try:
+            assert close(first).status_code == 500
+        finally:
+            event.remove(engine, "before_cursor_execute", unrelated_error)
+        with engine.begin() as db:
+            db.exec_driver_sql("ALTER TABLE lab_cases ADD CONSTRAINT synthetic_check_fault CHECK (checked_at IS NULL)")
+        try:
+            assert close(first).status_code == 500
+        finally:
+            with engine.begin() as db:
+                db.exec_driver_sql("ALTER TABLE lab_cases DROP CONSTRAINT synthetic_check_fault")
+        assert not any(r.target_type == "lab_check" for r in logs(engine))
+        # 같은 환자·같은 날짜의 다른 회차가 잠겨 있어도 종결할 수 있다.
+        lock = text("SELECT id FROM lab_cases WHERE id=:id FOR UPDATE NOWAIT")
+        with engine.begin() as db:
+            db.execute(lock, {"id": first}).one()
+            assert close(second).status_code == 303
+
+        original = logger.record
+        locked = []
+
+        def inspect_audit(**values):
+            original(**values)
+            if values["target_type"] == "lab_check":
+                with engine.connect() as observer:
+                    with pytest.raises(DBAPIError) as exc:
+                        observer.execute(lock, {"id": first})
+                    locked.append(exc.value.orig.sqlstate)
+
+        monkeypatch.setattr(logger, "record", inspect_audit)
+        assert close(first).status_code == 303 and locked == ["55P03"]
+        assert all(c.stage == "DONE" for c in PostgresLabStore(engine).cases())
+        assert sum(r.target_type == "lab_check" for r in logs(engine)) == 2 and logger.verify()["ok"]
+
+
+def test_lab_committed_review_start_with_lost_response_remains_pending(parts, monkeypatch):
+    from app.kernel.database import after_commit
+
+    app, auth, logger, service = parts
+    make_staff(auth, "loststart", ["DOCTOR"])
+    with client_for(app) as client:
+        login(client, "loststart")
+        token = csrf(client)
+        assert ordered_intake(client, token).status_code == 303
+        [case] = PostgresLabStore(service.engine).cases()
+        assert lab_result(client, token, case.id).status_code == 303
+        path = f"/lab/cases/{case.id}/"
+        assert client.post(path + "mark-critical", data={"csrf_token": token, "version": 2, "no_critical": "1"},
+                           follow_redirects=False).status_code == 303
+        original = logger.record
+
+        def lost():
+            raise RuntimeError("SYNTHETIC_LOST_RESPONSE")
+
+        def after_start(**values):
+            original(**values)
+            if values["target_type"] == "lab_review_start":
+                after_commit(service.engine, lost)
+
+        monkeypatch.setattr(logger, "record", after_start)
+        data = {"csrf_token": token, "version": 3}
+        response = client.post(path + "mark-critical", data={**data, "critical_items": ["AST"]})
+        assert response.status_code == 500 and "재검토 시작" in response.text
+        [pending] = PostgresLabStore(service.engine).cases()
+        assert pending.version == 4 and pending.pending_items == ("AST",) and not pending.checked_at
+        assert client.post(path + "check", data=data).status_code == 409
+        assert client.post(path + "check", data={**data, "version": 4}).status_code == 400
+        assert [r.target_type for r in logs(service.engine) if r.target_type in (
+            "lab_critical_mark", "lab_review_start", "lab_check")] == ["lab_critical_mark", "lab_review_start"]
+        assert logger.verify()["ok"]

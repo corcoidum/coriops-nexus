@@ -11,7 +11,7 @@ from uuid import UUID
 from sqlalchemy import Boolean, CheckConstraint, Column, Date, DateTime, ForeignKey, Index, Integer, MetaData, Table, Text, insert, select, text, update
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PgUUID
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from app.kernel.database import connection, transaction
 from app.kernel.patients import PatientConflict, ensure_patient, patients
@@ -131,9 +131,27 @@ class PostgresLabStore:
     def transaction(self):
         return transaction(self.engine)
 
+    @staticmethod
+    def _case_query():
+        return select(lab_cases, patients.c.chart_no, patients.c.name.label("patient_name")).join(
+            patients, lab_cases.c.patient_id == patients.c.id)
+
+    def lock_for_check(self, case_id: UUID) -> LabCase:
+        # 환자 행이나 다른 회차를 잠그지 않는다. 시도 중인 검토가 롤백돼도 이 요청을 이어서 종결하지 않는다.
+        query = self._case_query().where(lab_cases.c.id == case_id).with_for_update(of=lab_cases, nowait=True)
+        with connection(self.engine) as connected:
+            try:
+                row = connected.execute(query).one_or_none()
+            except DBAPIError as error:
+                if getattr(error.orig, "sqlstate", None) != "55P03":  # lock_not_available
+                    raise
+                raise UserError("다른 작업이 진행 중입니다. 종결을 멈추고 다시 조회한 뒤 담당자와 확인해 주세요.", 409) from None
+        if row is None:
+            raise UserError("접수 항목을 찾을 수 없습니다.", 404)
+        return _from_row(row)
+
     def cases(self) -> list[LabCase]:
-        query = select(lab_cases, patients.c.chart_no, patients.c.name.label("patient_name")).join(
-            patients, lab_cases.c.patient_id == patients.c.id).order_by(lab_cases.c.created_at, lab_cases.c.id)
+        query = self._case_query().order_by(lab_cases.c.created_at, lab_cases.c.id)
         with connection(self.engine) as connected:
             return [_from_row(row) for row in connected.execute(query)]
 
@@ -156,5 +174,7 @@ class PostgresLabStore:
                         raise UserError("다른 화면에서 먼저 처리했습니다. 다시 조회해 주세요.", 409)
         except PatientConflict:
             raise UserError("같은 차트번호의 이름이 다릅니다. 원본을 대조해 주세요.", 409) from None
-        except IntegrityError:
+        except IntegrityError as error:
+            if getattr(error.orig, "sqlstate", None) != "23505":  # 중복 키 외의 제약 오류는 그대로 전파한다.
+                raise
             raise UserError("접수번호 또는 접수 요청이 겹칩니다. 기존 기록을 확인해 주세요.", 409) from None

@@ -188,9 +188,8 @@ def report_critical(request: Request, case_id: UUID, service: Service,
 def check(request: Request, case_id: UUID, service: Service, checked_by: Annotated[str, Form()] = "",
           followup_note: Annotated[str, Form()] = "", version: Annotated[int | None, Form()] = None):
     actor = require(request, "ledger.result")
-    with service.transaction():
-        service.check(case_id, actor.label if service.persistent else checked_by, followup_note, version=version)
-        audit(request, "UPDATE", "lab_check", subjects=[service.subject_of(case_id)])
+    service.check(case_id, actor.label if service.persistent else checked_by, followup_note, version=version,
+                  on_checked=lambda chart: audit(request, "UPDATE", "lab_check", subjects=[chart]))
     return case_redirect(case_id)
 
 
