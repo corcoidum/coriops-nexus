@@ -2344,6 +2344,46 @@ def competing_upload(client, mode, receipt, token):
     return client.post(url, data=data, files={"ledger_file": ("synthetic.xlsx", period_book("tissue", [row]))})
 
 
+@pytest.mark.parametrize("mode", ["pdf", "import"])
+def test_preview_audit_commit_failure_preserves_prior_tokens(parts, mode):
+    app, auth, logger, service = parts
+    make_staff(auth, "previewer", ["ADMIN"])
+    with TestClient(app, base_url="https://testserver", client=OFFICE_PC, raise_server_exceptions=False,
+                    follow_redirects=False) as client:
+        login(client, "previewer")
+        token = csrf(client)
+        assert ordered_intake(client, token).status_code == 303
+        [before] = PostgresLabStore(service.engine).cases()
+        first = competing_upload(client, mode, before.id, token)
+        assert first.status_code == 303
+        previews = app.state.pdf_assist._previews.copy()
+        excel = service._preview
+        history = logs(service.engine)
+        with service.engine.begin() as db:
+            db.exec_driver_sql("""
+                CREATE FUNCTION synthetic_preview_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'SYNTHETIC_PREVIEW_FAILURE'; END; $$
+            """)
+            db.exec_driver_sql("""
+                CREATE CONSTRAINT TRIGGER synthetic_preview_failure AFTER INSERT ON access_logs
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                WHEN (NEW.target_type IN ('lab_pdf_preview', 'excel_preview'))
+                EXECUTE FUNCTION synthetic_preview_failure()
+            """)
+        try:
+            failed = competing_upload(client, mode, before.id, token)
+            assert failed.status_code == 500 and "location" not in failed.headers
+        finally:
+            with service.engine.begin() as db:
+                db.exec_driver_sql("DROP TRIGGER synthetic_preview_failure ON access_logs")
+                db.exec_driver_sql("DROP FUNCTION synthetic_preview_failure()")
+        assert logs(service.engine) == history and logger.verify()["ok"]
+        assert PostgresLabStore(service.engine).cases() == [before]
+        assert app.state.pdf_assist._previews == previews and service._preview is excel
+        assert client.get(first.headers["location"]).status_code == 200
+        assert competing_upload(client, mode, before.id, token).status_code == 303
+
+
 @pytest.mark.parametrize("reported", [False, True])
 @pytest.mark.parametrize("mode", ["control", "pdf", "import", "reconcile", "denied_pdf", "denied_excel", "login"])
 def test_lab_single_uvicorn_during_review_rollback(parts, monkeypatch, reported, mode, loopback_listener):
@@ -2367,6 +2407,7 @@ def test_lab_single_uvicorn_during_review_rollback(parts, monkeypatch, reported,
           loopback_client(url, "uploader", PASSWORD) as c, loopback_client(url) as anonymous):
         path, mark, close, before = ready_for_re_review(a, b, app, engine, reported)
         token = csrf(c)
+        prior = len(logs(engine))
         with delayed_review_rollback(engine), ThreadPoolExecutor(max_workers=4) as pool:
             with engine.begin() as gate:
                 first = wait_for_review_commit(gate, pool, a, path, mark)
@@ -2412,6 +2453,9 @@ def test_lab_single_uvicorn_during_review_rollback(parts, monkeypatch, reported,
             assert times["held"] <= times["send"] <= times["check_asgi"] < times["check_response"] < times["release"]
             assert times["sent"] < times["release"]
             assert times["held"] < times["login_asgi"] < times["login_response"] < times["release"]
+            targets = {"pdf": "lab_pdf_preview", "import": "excel_preview", "reconcile": "excel_reconcile",
+                       "denied_pdf": "ledger.result", "denied_excel": "excel.import", "login": "login"}
+            assert [r.target_type for r in logs(engine)[prior:]] == ([] if mode == "control" else [targets[mode]])
         retry_after_rollback(a, b, engine, logger, path, mark, close, before)
 
 

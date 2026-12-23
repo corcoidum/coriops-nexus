@@ -60,7 +60,7 @@ async def login(request: Request, username: Annotated[str, Form()] = "", passwor
                    "outcome": error.code}
         await run_in_threadpool(lambda: request.app.state.access_log.record(**failure))
         return render(request, "login.html", {"error": error.message}, status_code=error.status_code)
-    audit(request, "LOGIN", "login", actor=actor)
+    await run_in_threadpool(audit, request, "LOGIN", "login", actor=actor)
     response = see_other("/account/password" if actor.must_change_password else "/")
     response.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="strict", secure=auth.policy.cookie_secure,
                         path="/")
