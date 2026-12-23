@@ -74,7 +74,9 @@ def test_ignored_note_column_never_reaches_storage_or_screen(service):
     app = create_app(service)
     token = service.preview_import(standard_workbook())
     with TestClient(app) as client:
-        preview_page = client.get(f"/ledger/excel?token={token}").text
+        preview_page = client.post("/ledger/preview", data={"csrf_token": app.state.csrf_token},
+                                   files={"ledger_file": ("합성.xlsx", standard_workbook())}).text
+        assert "파일 미리보기" in preview_page and 'name="token"' not in preview_page
         service.commit_import(token)
         dashboard = client.get("/dashboard").text
 
@@ -174,8 +176,8 @@ def test_invalid_rows_are_excluded_with_row_numbers_only(service):
     codes = [(i.row, i.code, i.column) for i in summary["issues"]]
     assert (2, "REQUIRED_MISSING", "차트번호") in codes
     assert (3, "INVALID_REQUIRED", "검사일") in codes
-    assert (5, "DUPLICATE_IN_FILE", "") in codes
-    assert summary["new_total"] == 1
+    assert (4, "DUPLICATE_REVIEW", "") in codes and (5, "DUPLICATE_REVIEW", "") in codes
+    assert summary["new_total"] == 0 and summary["blocked"]
     assert "이름만" not in repr(summary["issues"])
 
 
@@ -232,23 +234,18 @@ def test_bulk_not_required_closes_selected_imported_rows_together(service):
 
 # ---------- HTTP 경계
 
-def test_upload_route_previews_and_commit_route_saves(service):
-    app = create_app(service)
+def test_demo_cannot_enable_import_without_personal_login(service):
+    app = create_app(service, synthetic_imports=True)
     with TestClient(app) as client:
+        assert "/ledger/import/preview" not in client.get("/ledger/excel").text
         response = client.post("/ledger/import/preview", data={"csrf_token": app.state.csrf_token},
                                files={"ledger_file": ("합성.xlsx", standard_workbook())}, follow_redirects=False)
-        assert response.status_code == 303
-        token = response.headers["location"].split("token=")[1]
-        page = client.get(f"/ledger/excel?token={token}")
-        assert "신규 7건 DB에 저장" in page.text
-        committed = client.post("/ledger/import/commit", data={"csrf_token": app.state.csrf_token, "token": token},
-                                follow_redirects=False)
-        assert committed.status_code == 303
-    assert len(service._store.entries()) == 7
+        assert response.status_code == 403
+    assert not service._store.entries() and not service._previews
 
 
 def test_upload_requires_csrf_and_size_limit(service):
-    app = create_app(service)
+    app = create_app(service, synthetic_imports=True)
     with TestClient(app) as client:
         denied = client.post("/ledger/import/preview", data={"csrf_token": "INVALID"},
                              files={"ledger_file": ("합성.xlsx", standard_workbook())})
@@ -311,7 +308,7 @@ def test_reconcile_requires_valid_explicit_period_and_permission(service, change
     app = create_app(service)
     with TestClient(app) as client:
         assert compare(client, app, period_book("clo", [CLO_ROW]), **changes).status_code == status
-    assert not service._store.entries() and service._preview is None
+    assert not service._store.entries() and not service._previews
 
 
 @pytest.mark.parametrize("ledger", ["tissue", "clo"])
@@ -347,7 +344,7 @@ def test_reconcile_across_sheets_excludes_outside_before_matching_and_marks_erro
         ("시트 1", 3), ("시트 1", 4), ("시트 2", 3)]
     counts = [sheet["counts"] for sheet in result["sheets"]]
     assert [(c["duplicates"], c["invalid"], c["errors"], c["outside"]) for c in counts] == [(2, 2, 1, 1), (1, 0, 0, 1)]
-    assert service._preview is None and not service._store.entries()
+    assert not service._previews and not service._store.entries()
 
 
 def test_reconcile_correction_cancellation_reentry_and_review_are_read_only(service):
@@ -369,8 +366,8 @@ def test_reconcile_correction_cancellation_reentry_and_review_are_read_only(serv
         # 취소로 원본에서 사라진 것인지 누락인지 사람이 확인한다. 자동 삭제하지 않는다.
         assert "DB에만 1건" in compare(client, app, period_book("clo", [])).text
         assert "대조 미완료" in compare(client, app, period_book("clo", [[*CLO_ROW[:4], "!" * 30]])).text
-        assert client.post("/ledger/import/commit", data={"csrf_token": app.state.csrf_token}).status_code == 410
-    assert service._store.entries() == before and service._preview is None
+        assert client.post("/ledger/import/commit", data={"csrf_token": app.state.csrf_token}).status_code == 403
+    assert service._store.entries() == before and not service._previews
 
 
 def test_duplicate_db_candidates_are_not_arbitrarily_paired(service):
@@ -379,7 +376,8 @@ def test_duplicate_db_candidates_are_not_arbitrarily_paired(service):
     result = service.reconcile(period_book("clo", [CLO_ROW]), "clo", DAY, DAY)
     assert result["incomplete"] and result["same_total"] == result["new_total"] == 0
     assert result["db_duplicates"] == 1
-    assert result["issues"][0].code == "AMBIGUOUS" and result["missing_total"] == 2
+    assert result["issues"][0].code == "AMBIGUOUS"
+    assert result["missing_total"] == 0 and result["pending_total"] == 2
 
 
 def test_duplicate_hold_preserves_unrelated_numberless_exam_and_checks_identity(service):
@@ -393,15 +391,15 @@ def test_duplicate_hold_preserves_unrelated_numberless_exam_and_checks_identity(
     assert mixed["incomplete"] and mixed["pending_total"] == mixed["same_total"] == 1
     assert mixed["missing_total"] == mixed["difference_total"] == mixed["new_total"] == 0
 
-    # 접수번호가 같아도 다른 차트의 중복 행으로 DB 건을 보류하지 않는다.
+    # 같은 번호의 식별 충돌은 한 번만 보류한다. 무번호 행에 재배정하지 않는다.
     conflict = biopsy_row(DAY, "T870002", "T-8703", "합성다른검사", kind="colon", reported=DAY)
     blank = numbered.copy()
     blank[1] = ""
     result = service.reconcile(period_book("tissue", [conflict, conflict, blank, other]), "tissue", DAY, DAY)
-    assert result["incomplete"] and result["pending_total"] == 0
+    assert result["incomplete"] and result["pending_total"] == 1
     assert sum(i.code == "IDENTITY_MISMATCH" for i in result["issues"]) == 2
-    assert result["same_total"] == result["difference_total"] == 1
-    assert result["differences"][0]["fields"] == ["접수번호"]
+    assert result["same_total"] == 1 and result["difference_total"] == result["missing_total"] == 0
+    assert not result["differences"] and not result["missing"]
 
 
 def test_duplicate_ref_cannot_reserve_one_of_multiple_numberless_candidates(service):
@@ -409,8 +407,8 @@ def test_duplicate_ref_cannot_reserve_one_of_multiple_numberless_candidates(serv
         service.register("BIOPSY", "T-8704", "합성복수", DAY, procedure_type="colon", specimen_count="2")
     row = biopsy_row(DAY, "T870004", "T-8704", "합성복수", kind="colon", reported=DAY)
     result = service.reconcile(period_book("tissue", [row, row]), "tissue", DAY, DAY)
-    assert result["incomplete"] and result["pending_total"] == result["excel_total"] == 0
-    assert result["missing_total"] == 2 and sum(i.code == "AMBIGUOUS" for i in result["issues"]) == 2
+    assert result["incomplete"] and result["missing_total"] == result["excel_total"] == 0
+    assert result["pending_total"] == 2 and sum(i.code == "AMBIGUOUS" for i in result["issues"]) == 2
 
 
 def test_tissue_recovery_does_not_backdate_handoff_or_correct_results(service):
@@ -458,7 +456,7 @@ def test_other_ledgers_result_column_cannot_confirm_a_match(service, ledger):
         assert "선택한 장부의 결과 열이 아님" in page and "대조 미완료" in page
         assert "동일 0건" in page and "비교 항목 일치" not in page and "건너뜀" in page
         assert row[3 if ledger == "tissue" else 2] not in page and "/ledger/import/commit" not in page
-    assert service._store.entries() == before and service._preview is None
+    assert service._store.entries() == before and not service._previews
 
 
 @pytest.mark.parametrize("kind, original, corrected", [
@@ -522,3 +520,46 @@ def test_unnamed_column_reports_location_only_and_blank_padding_is_allowed(servi
         assert "머리글 없는 열" in page and "대조 미완료" in page and "동일 0건" in page
         assert "합성숨김표식" not in page and "비교 항목 일치" not in page
     assert service._store.entries() == before
+
+
+@pytest.mark.parametrize("change", ["same", "name", "blank", "procedure", "formula"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_import_holds_whole_book_when_an_identity_is_unclear(service, change, reverse):
+    row = biopsy_row(DAY, "T-8301", "T-8301", "합성한건")
+    other = row.copy()
+    if change == "name":
+        other[3] = "합성충돌"
+    if change in ("blank", "procedure"):
+        other[1] = ""
+    if change == "procedure":
+        row[1], other[8] = "", ""
+    if change == "formula":
+        other[1] = "=1+1"
+    unrelated = biopsy_row(DAY, "T-8302", "T-8302", "합성다른건")
+    sheets = [[row], [other, unrelated]]
+    book = period_book("tissue", *(reversed(sheets) if reverse else sheets))
+    token = service.preview_import(book, "tissue")
+    summary = service.preview(token)
+    assert summary["blocked"] and summary["issue_total"] >= 1
+    if change != "formula":
+        assert summary["new_total"] == 1 and summary["issue_total"] >= 2
+    with pytest.raises(DashboardError) as error:
+        service.commit_import(token)
+    assert error.value.status_code == 409 and not service._store.entries() and not service._store.imports()
+
+
+def test_distinct_numbered_repeats_and_one_numberless_candidate(service):
+    rows = [biopsy_row(DAY, ref, "T-8303", "합성반복") for ref in ("T-8331", "T-8332")]
+    book = period_book("tissue", rows)
+    assert service.commit_import(service.preview_import(book, "tissue")) == 2
+    blank = rows[0].copy()
+    blank[1] = ""
+    summary = service.preview(service.preview_import(period_book("tissue", [blank]), "tissue"))
+    assert summary["blocked"] and summary["new_total"] == 0
+    assert summary["issues"][0].code == "AMBIGUOUS"
+    service.register("BIOPSY", "T-8304", "합성반복", DAY, procedure_type="stomach", specimen_count="1")
+    for row in rows:
+        row[2], row[1] = "T-8304", row[1] + "B"
+    summary = service.preview(service.preview_import(period_book("tissue", rows), "tissue"))
+    assert summary["blocked"] and summary["new_total"] == 0
+    assert [i.code for i in summary["issues"]] == ["AMBIGUOUS", "AMBIGUOUS"]

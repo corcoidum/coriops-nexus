@@ -26,7 +26,7 @@ from sqlalchemy.engine import Engine
 import yaml
 
 from .clock import Clock, SystemClock
-from .database import connection as database_connection, transaction as database_transaction
+from .database import after_commit, connection as database_connection, transaction as database_transaction
 
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config" / "rules.yaml"
@@ -208,7 +208,7 @@ class TaskTx(Protocol):
 
 
 class TaskStore(Protocol):
-    def sync_rules(self, book: RuleBook, now: datetime) -> None: ...
+    def sync_rules(self, book: RuleBook, now: datetime, committed: Callable[[], None]) -> None: ...
     @contextmanager
     def locked(self) -> Iterator[TaskTx]: ...
     def tasks(self) -> list[Task]: ...
@@ -257,8 +257,8 @@ class MemoryTaskStore:
         self._runs: list[RuleRun] = []
         self._lock = RLock()
 
-    def sync_rules(self, book, now):
-        return None
+    def sync_rules(self, book, now, committed):
+        committed()
 
     @contextmanager
     def locked(self):
@@ -342,9 +342,8 @@ class PostgresTaskStore:
 
     def __init__(self, engine: Engine):
         self._engine = engine
-        self._rule_ids: dict[str, UUID] = {}
 
-    def sync_rules(self, book, now):
+    def sync_rules(self, book, now, committed):
         with database_transaction(self._engine) as connection:
             connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": LOCK_KEY})
             stored = {row.rule_id: row for row in connection.execute(select(rules))}
@@ -360,13 +359,16 @@ class PostgresTaskStore:
             # 설정에서 빠진 규칙은 지우지 않고 끈다(기존 할 일의 출처를 남긴다).
             for rule_id in set(stored) - set(book.specs):
                 connection.execute(update(rules).where(rules.c.rule_id == rule_id).values(enabled=False, updated_at=now))
-            self._rule_ids = {row.rule_id: row.id for row in connection.execute(select(rules.c.rule_id, rules.c.id))}
+            # 중첩 savepoint 성공은 아직 최상위 업무의 성공이 아니다.
+            after_commit(self._engine, committed)
 
     @contextmanager
     def locked(self):
         with database_transaction(self._engine) as connection:
             connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": LOCK_KEY})
-            yield _PostgresTx(connection, self._rule_ids)
+            # 이 연결에서 보이는 규칙만 참조한다. 다른 업무의 미확정 UUID를 공유하지 않는다.
+            ids = {row.rule_id: row.id for row in connection.execute(select(rules.c.rule_id, rules.c.id))}
+            yield _PostgresTx(connection, ids)
 
     def tasks(self):
         with database_connection(self._engine) as connection:
@@ -407,25 +409,29 @@ class TaskEngine:
 
     def _sync(self, now: datetime) -> None:
         if not self._synced:
-            self.store.sync_rules(self.book, now)
-            self._synced = True
+            self.store.sync_rules(self.book, now, self._mark_synced)
+
+    def _mark_synced(self) -> None:
+        self._synced = True
 
     def invalidate_sync(self) -> None:
-        """바깥 업무가 rollback되면 DB에 저장되지 않은 규칙 ID를 다시 읽는다."""
+        """바깥 업무가 rollback되면 다음 실행에서 규칙 설정을 다시 확인한다."""
         self._synced = False
 
-    def run(self, subjects: set[UUID] | None = None) -> RuleRun:
+    def run(self, subjects: set[UUID] | None = None, *, atomic: bool = False) -> RuleRun:
         """규칙을 돌려 할 일을 맞춘다. subjects를 주면 그 대상만 열고 닫는다(업무 기록 직후)."""
         now = self._clock.now()
         self._sync(now)
         scope = "ALL" if subjects is None else "SUBJECTS"
         try:
-            candidates = [c for c in self._evaluate(now) if c.rule_id in self.book.specs]
-            if subjects is not None:
-                candidates = [c for c in candidates if c.subject_id in subjects]
-            run_id = uuid4()
-            wanted = {c.dedupe_key: c for c in candidates}
             with self.store.locked() as tx:
+                # 앞선 업무의 COMMIT을 기다린 뒤 잠금을 가진 연결로 원행과 열린 할 일을 함께 읽는다.
+                now = self._clock.now()
+                candidates = [c for c in self._evaluate(now) if c.rule_id in self.book.specs]
+                if subjects is not None:
+                    candidates = [c for c in candidates if c.subject_id in subjects]
+                run_id = uuid4()
+                wanted = {c.dedupe_key: c for c in candidates}
                 # 조건이 풀린 열린 할 일은 저절로 닫는다.
                 stale = [t.id for t in tx.open_tasks(subjects) if t.dedupe_key not in wanted]
                 # 처음 보는 키만 만든다. 이미 있던 키(열림·닫힘 모두)는 다시 만들지 않는다.
@@ -438,7 +444,12 @@ class TaskEngine:
                 tx.auto_resolve(stale, now)
                 tx.insert(new)
             return run
-        except Exception as error:  # 업무 기록은 이미 끝났다. 실패를 실행 기록에 남기고 화면은 계속 쓴다.
+        except Exception as error:
+            # 업무와 함께 롤백할 때는 연결 단절·잠금 시간 초과를 호출자가 구분해야 한다.
+            # 같은 트랜잭션의 실패 기록도 취소되므로 여기서 잠금을 다시 기다리지 않는다.
+            if atomic:
+                raise
+            # 일반 업무는 종전대로 실패를 실행 기록에 남기고 화면은 계속 쓴다.
             # DB 오류 문구에는 입력값이 섞일 수 있어 예외 종류만 남긴다.
             logger.error("규칙 실행 실패: %s", type(error).__name__)
             run = RuleRun(uuid4(), now, self._clock.now(), scope, "FAILED", self.book.config_hash,

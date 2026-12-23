@@ -96,3 +96,12 @@ def period_book(ledger: str, *sheets: list, headers: bool = True) -> bytes:
     data = BytesIO()
     book.save(data)
     return data.getvalue()
+
+
+
+def import_token(response):
+    assert response.status_code == 200 and "location" not in response.headers
+    tokens = re.findall(r'name="token" value="([^"]+)"', response.text)
+    assert len(tokens) == 2 and tokens[0] == tokens[1]
+    assert tokens[0] not in str(response.url) and tokens[0] not in str(response.headers)
+    return tokens[0]
