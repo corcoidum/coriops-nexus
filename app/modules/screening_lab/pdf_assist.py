@@ -149,6 +149,7 @@ class PdfAssist:
         self.limits = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))["limits"]
         self._previews: dict[str, Preview] = {}
         self._lock = RLock()
+        self._confirming: set[str] = set()
         self._extract_slot = BoundedSemaphore(self.limits["maximum_parallel_extractions"])
 
     @staticmethod
@@ -163,7 +164,7 @@ class PdfAssist:
             issues.append("선택한 환자와 PDF 식별정보가 일치하지 않습니다.")
         if identity.get("received_date", "").replace(".", "-") != record.received_date.isoformat():
             issues.append("원의뢰의 원내 접수일이 불명확하거나 일치하지 않습니다. 원본 날짜를 고치지 말고 원의뢰를 대조한 뒤 수기로 입력하세요.")
-        if case.stage != "RESULT_PENDING":
+        if case.record.received:
             issues.append("이미 결과가 입력된 접수입니다.")
         else:
             try:
@@ -210,27 +211,45 @@ class PdfAssist:
                 self._previews.pop(token, None)
             raise
 
+    def _owned(self, token: str, actor: Actor) -> Preview:
+        # 호출자가 공용 잠금 안에서 소유자·유효 시간과 예약 상태만 대조한다.
+        preview = self._previews.get(token)
+        if preview is None or preview.owner != self._owner(actor):
+            raise UserError("이 세션의 미리보기를 찾을 수 없습니다. 다시 올려 주세요.", 404)
+        if preview.expires_at <= self.lab.now():
+            self._previews.pop(token)
+            raise UserError("미리보기 시간이 지났습니다. 다시 올려 주세요.", 410)
+        return preview
+
+    def _checked(self, preview: Preview) -> Preview:
+        case = self.lab.case(preview.case_id)
+        issues = preview.issues or self._issues(case, preview.parsed)
+        if case.version != preview.version:
+            issues = (*issues, "미리보기 이후 접수가 바뀌었습니다. 다시 올려 주세요.")
+        return replace(preview, issues=issues)
+
     def get(self, token: str, actor: Actor) -> Preview:
         with self._lock:
-            preview = self._previews.get(token)
-            if preview is None or preview.owner != self._owner(actor):
-                raise UserError("이 세션의 미리보기를 찾을 수 없습니다. 다시 올려 주세요.", 404)
-            if preview.expires_at <= self.lab.now():
-                self._previews.pop(token)
-                raise UserError("미리보기 시간이 지났습니다. 다시 올려 주세요.", 410)
-            case = self.lab.case(preview.case_id)
-            issues = preview.issues or self._issues(case, preview.parsed)
-            if case.version != preview.version:
-                issues = (*issues, "미리보기 이후 접수가 바뀌었습니다. 다시 올려 주세요.")
-            return replace(preview, issues=issues)
+            preview = self._owned(token, actor)
+        return self._checked(preview)
 
     @contextmanager
     def confirmed(self, token: str, actor: Actor, confirmed: bool, no_flagged: bool):
         with self._lock:
-            preview = self.get(token, actor)
+            preview = self._owned(token, actor)
+            if token in self._confirming:
+                raise UserError("이미 확정 처리 중입니다. 저장 여부를 다시 확인해 주세요.", 409)
+            self._confirming.add(token)
+        # 다른 회차의 선점·오류 복귀를 막지 않도록 DB 조회와 감사 커밋은 잠금 밖에서 한다.
+        try:
+            preview = self._checked(preview)
             if preview.issues:
                 raise UserError("저장할 수 없습니다. 원의뢰와 접수일·분류·회차·번호를 다시 대조해 주세요.", 422)
             if not confirmed or (not preview.parsed.rows and not no_flagged):
                 raise UserError("원본 대조와 H/L 표시 없음 여부를 확인해 주세요.", 422)
             yield preview
-            self._previews.pop(token)
+            with self._lock:
+                self._previews.pop(token, None)
+        finally:
+            with self._lock:
+                self._confirming.discard(token)

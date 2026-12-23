@@ -11,8 +11,9 @@ from sqlalchemy.pool import NullPool
 from app.kernel.access_log import AccessLogger
 from app.kernel.database import transaction
 from scripts.audit_checkpoint import compare
-from scripts.backup_check import table_signatures
-from scripts.backup_lab_check import check_lab_app, check_lab_sql
+from scripts.backup_check import ledger_rows, table_signatures
+from scripts.backup_corrections import read_rows, verify_rows
+from scripts.backup_lab_check import RECEIPTS, check_lab_app, check_lab_sql, expected, expected_alerts
 from scripts.backup_seed import FixedClock, lab_client
 from scripts.backup_recovery import rehearse
 
@@ -61,21 +62,33 @@ def trials(app, reader, context):
     rejected(app, reader, context, "DUPLICATE_SUPPLEMENT")
 
 
+def reconcile_reviews(app, reader, clock, *, resumed=False, closed=False):
+    # 재검토 중단·교대 확정·완전 보고 후에 각각 원접수 SQL과 이력 SQL, 앱을 별도 대조한다.
+    with reader.connect() as db:
+        check_lab_sql(db, closed, resumed=resumed)
+        verify_rows(read_rows(db))
+        stages = sorted((r[1], r[3]) for r in ledger_rows(db) if r[1] in RECEIPTS)
+        wanted = sorted((chart, expected(chart, closed, resumed=resumed)[0]["stage"]) for chart in RECEIPTS)
+        if stages != wanted or sum(s == "CRITICAL_PENDING" for _, s in stages) != expected_alerts(closed, resumed)["critical"]:
+            raise RuntimeError("LAB_STAGE_MISMATCH")
+    check_lab_app(app, clock, closed, resumed=resumed)
+
+
 def lab_trials(app, reader, context):
     clock = FixedClock()
     clock.minute = 6
     if compare(AccessLogger(reader), context["anchor"]) != "MATCH":
         raise RuntimeError("LAB_BASELINE_MISMATCH")
-    with reader.connect() as db:
-        check_lab_sql(db)
-    check_lab_app(app, clock)
+    reconcile_reviews(app, reader, clock)
 
     # 사본 안에서도 각 오류를 savepoint로 되돌린다. 양쪽 대조가 독립적으로 실패해야 한다.
     for ref, change in (("TEST-LAB-01", "items=jsonb_set(items, '{0,critical}', 'false')"),
                         ("TEST-LAB-02", "critical_reported_by='lab-review'"),
                         ("TEST-LAB-03", "review_history='[]'"),
                         ("TEST-LAB-04", "review_history=review_history - 2"),
-                        ("TEST-LAB-05", "checked_at=NULL")):
+                        ("TEST-LAB-05", "checked_at=NULL"),
+                        ("TEST-LAB-08", "review_history=jsonb_set(review_history, '{1,items}', '[]')"),
+                        ("TEST-LAB-09", "review_history=review_history - 1")):
         with transaction(app) as db:
             rollback = db.begin_nested()
             try:
@@ -96,7 +109,7 @@ def lab_trials(app, reader, context):
 
     with lab_client(app, clock, "lab-resume") as post:
         before = signatures(reader)
-        for suffix, version in (("3105", 6), ("3106", 5)):
+        for suffix, version in (("3105", 6), ("3106", 8)):
             path = "/lab/cases/00000000-0000-0000-0000-00000000" + suffix
             post(path + "/check", 409, version=version)
             if signatures(reader) != before:
@@ -116,19 +129,48 @@ def lab_trials(app, reader, context):
         post(pending + "/mark-critical", 409, version=5, critical_items=["AST"])
         if signatures(reader) != before:
             raise RuntimeError("INTERRUPTED_REVIEW_CHANGED_DATA")
+        interrupted = [
+            ("/lab/cases/00000000-0000-0000-0000-000000003107", 6, ["AST", "Hb"]),
+            ("/lab/cases/00000000-0000-0000-0000-000000003108", 8, ["AST", "Hb", "GGT"]),
+            ("/lab/cases/00000000-0000-0000-0000-000000003109", 7, ["AST", "Hb", "GGT"]),
+        ]
+        for path, version, items in interrupted:
+            post(path + "/check", 409, version=version)
+            post(path + "/report-critical", 400, version=version, reported_items=["Hb"])
+        if signatures(reader) != before:
+            raise RuntimeError("INTERRUPTED_HOLD_CHANGED_DATA")
+        for path, version, items in interrupted:
+            post(path + "/mark-critical", version=version, critical_items=items)
+        reconcile_reviews(app, reader, clock, resumed=True)
+        confirmed = signatures(reader)
+        for path, version, items in interrupted:
+            post(path + "/check", 409, version=version + 1)
+            post(path + "/report-critical", 422, version=version + 1, reported_items=items[:-1])
+        if signatures(reader) != confirmed:
+            raise RuntimeError("PARTIAL_HELD_REPORT_CHANGED_DATA")
+        for path, version, items in interrupted:
+            post(path + "/report-critical", version=version + 1, reported_items=items)
+            full = signatures(reader)
+            post(path + "/check", 409, version=version + 2)
+            if signatures(reader) != full:
+                raise RuntimeError("REPORTED_REVIEW_CHANGED_DATA")
         post(pending + "/mark-critical", version=5, critical_items=["AST", "Hb"])
+        held = "/lab/cases/00000000-0000-0000-0000-000000003106"
+        post(held + "/report-critical", version=8, reported_items=["AST", "Hb"])
+        reported = signatures(reader)
+        post(held + "/check", 409, version=9)
+        if signatures(reader) != reported:
+            raise RuntimeError("REPORTED_HOLD_CHANGED_DATA")
         for suffix, version in (("3101", 3), ("3102", 4), ("3103", 6), ("3104", 6)):
             path = "/lab/cases/00000000-0000-0000-0000-00000000" + suffix
             if suffix != "3102":
                 post(path + "/report-critical", version=version, reported_items=["AST", "Hb"])
                 version += 1
             post(path + "/check", version=version)
-    with reader.connect() as db:
-        check_lab_sql(db, closed=True)
-    check_lab_app(app, clock, closed=True)
+    reconcile_reviews(app, reader, clock, closed=True)
     after = signatures(reader)
     if ({name for name in before if before[name] != after[name]} != {"lab_cases", "access_logs"}
-            or after["access_logs"][0] != before["access_logs"][0] + 8
+            or after["access_logs"][0] != before["access_logs"][0] + 9 + 2 * len(interrupted)
             or compare(AccessLogger(reader), context["anchor"]) != "APPENDED"):
         raise RuntimeError("LAB_RECOVERY_CHAIN_MISMATCH")
 

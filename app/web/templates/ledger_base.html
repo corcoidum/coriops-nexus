@@ -19,6 +19,7 @@
   {% if lab %}
   <a class="nav-item nav-critical {% if critical_count %}has-pending{% endif %} {% if nav == '/critical' or (nav == '/lab' and stage == 'CRITICAL_PENDING') %}active{% endif %}" href="/critical"><span aria-hidden="true">!</span> 위급치 보고 <span class="nav-badge" aria-label="보고 대기 {{ critical_count }}건">{{ critical_count }}</span></a>
   {% endif %}
+  {% if auth_enabled %}<a class="nav-item {% if nav.startswith('/corrections') %}active{% endif %}" href="/corrections">정정·취소 미결</a>{% endif %}
   <nav class="nav-group tissue" aria-label="병리">
   <div class="sidebar-section">병리</div>
   <a class="nav-item {% if nav == '/dashboard' and stage != 'FOLLOWUP' %}active{% endif %}" href="/dashboard"><span aria-hidden="true">▦</span> 조직검체 장부</a>

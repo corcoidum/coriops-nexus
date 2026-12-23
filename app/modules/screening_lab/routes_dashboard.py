@@ -171,7 +171,7 @@ def register(request: Request, service: Service, fields: Annotated[dict, Depends
 def bind_order(request: Request, case_id: UUID, service: Service, report_ref: Annotated[str, Form()] = "",
                version: Annotated[int | None, Form()] = None):
     actor = require(request, "ledger.result")
-    with case_action(request, service, actor, case_id), service.transaction():
+    with case_action(request, service, actor, case_id), service.result_transaction(case_id):
         service.bind_order(case_id, report_ref, version)
         audit(request, "UPDATE", "lab_order", subjects=[service.subject_of(case_id)])
     return case_redirect(case_id)
@@ -191,7 +191,7 @@ def enter_result(request: Request, case_id: UUID, service: Service,
         if len(qual_name) != len(qual_value) or len(set(qual_name)) != len(qual_name):
             raise UserError("간염 항목과 결과를 다시 대조해 주세요.", 422)
         rows = [(name or "", value or "", flag or "") for name, value, flag in zip_longest(item_name, item_value, item_flag)]
-        with service.transaction():
+        with service.result_transaction(case_id):
             record = service.case(case_id).record
             if form_date(received_date) != record.received_date or sorted(exam_kinds) != sorted(record.exam_kinds):
                 raise UserError("원의뢰의 원내 접수일·분류가 일치하지 않습니다. 원의뢰 회차를 다시 선택해 주세요.", 422)
