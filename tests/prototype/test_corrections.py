@@ -136,7 +136,8 @@ def test_pre_result_stop_replay_restart_and_handover(logged, clock):
     with intake.another(clock, "firstshift") as restarted, intake.another(clock, "secondshift") as b:
         assert send(restarted, path, data).headers["location"] == path
         assert send(restarted, path, {**data, "reason": "UNKNOWN"}).status_code == 409
-        assert send(b, path, data).status_code == 409
+        foreign = send(b, path, data)
+        assert foreign.status_code == 409 and path not in foreign.text
         assert send(a, f"/corrections/lab/{uuid4()}", data).status_code == 409
         assert 'name="request_id"' not in a.get(path).text
         takeover = form(b, path, action="TAKEOVER", evidence="STOP")
@@ -157,6 +158,16 @@ def test_pre_result_stop_replay_restart_and_handover(logged, clock):
     with pytest.raises(DBAPIError, match="CORRECTION_EVENTS_EXIST"):
         command.downgrade(auth.alembic_config(), "0009_form_events")
     assert events(service) == saved
+
+
+def test_wrong_existing_target_never_becomes_recovery_link(logged):
+    a, service = logged
+    key, path = lab(a)
+    other = uuid4()
+    assert auth.lab_intake(a, auth.csrf(a), intake_id=str(other), repeat=True).status_code == 303
+    wrong = send(a, f"/corrections/lab/{other}", form(a, path))
+    assert wrong.status_code == 409 and str(other) not in wrong.text and str(key) not in wrong.text
+    assert not events(service)
 
 
 def test_missing_response_after_real_commit_returns_to_saved_event(logged, monkeypatch):

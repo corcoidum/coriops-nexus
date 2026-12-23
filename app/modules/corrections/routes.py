@@ -61,7 +61,7 @@ def submit(request: Request, domain: Domain, key: UUID, fields: Annotated[dict, 
     # 쓰기 트랜잭션 종료 후 실제 원접수만 재조회한다. 장애 중에는 수기 인계를 유지한다.
     request.state.correction_failure = True
     try:
-        if service.known(domain, key):
+        if service.recovery_target(actor, domain, key, fields):
             request.state.correction_path = path
     except Exception:
         pass
