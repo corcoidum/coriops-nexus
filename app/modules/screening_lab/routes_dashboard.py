@@ -45,6 +45,9 @@ def case_redirect(case_id: UUID) -> RedirectResponse:
 def lab_dashboard(request: Request, service: Service, stage: str = "ALL", selected_id: UUID | None = None,
                   new: bool = False, resume: bool = False):
     if stage == "CRITICAL_PENDING":
+        require(request, "ledger.view")
+        if selected_id is not None:
+            service.case(selected_id)
         suffix = f"?selected_id={selected_id}" if selected_id else ""
         return RedirectResponse(f"/critical{suffix}", status_code=303)
     return dashboard_page(request, service, stage, selected_id, new=new, resume=resume)
@@ -71,8 +74,12 @@ def dashboard_page(request: Request, service: LabDashboardService, stage: str,
         context["selected"] = next((case for case in context["cases"] if case.review_in_progress), None)
         if context["selected"] is None:
             raise UserError("이 목록의 재검토 미결 건이 없습니다. 다시 조회해 주세요.", 409)
-    if critical_view and context["selected"] and context["selected"].stage != "CRITICAL_PENDING":
-        raise UserError("원장 보고 대기 항목이 아닙니다. 위급치 보고 목록에서 다시 선택해 주세요.", 422)
+    if selected_id is not None and context["selected"] is None:
+        # snapshot이 존재를 확인한 회차다. 필터의 첫 행이나 다른 단계의 폼을 대신 열지 않는다.
+        return render(request, "manual_error.html", {
+            "message": "선택한 회차가 현재 목록에 없습니다. 같은 회차의 최신 상태를 다시 조회해 주세요.",
+            "lab_case_id": selected_id,
+        }, status_code=422)
     context.update(critical_view=critical_view, notice=notice, new=new, stop_guide=STOP_GUIDE)
     audit(request, "LIST", "lab_list", subjects=[case.record.chart_no for case in context["cases"]])
     if context["selected"] is not None and not new:

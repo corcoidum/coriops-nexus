@@ -155,7 +155,13 @@ class LabDashboardService:
             counts = {key: sum(case.stage == key for case in all_cases) for key in STAGE_LABELS}
             cases = [case for case in all_cases if stage == "ALL" or case.stage == stage
                      or (stage == "HELD" and case.hold)]
-            selected = self._get(selected_id) if selected_id else (cases[0] if cases else None)
+            # 목록과 상세 사이에 다른 연결의 보류·검토가 커밋돼도 한 조회의 버전만 사용한다.
+            if selected_id is None:
+                selected = cases[0] if cases else None
+            else:
+                selected = next((case for case in cases if case.id == selected_id), None)
+                if selected is None and not any(case.id == selected_id for case in all_cases):
+                    raise UserError("접수 항목을 찾을 수 없습니다.", 404)
             return {
                 "cases": cases,
                 "counts": counts,

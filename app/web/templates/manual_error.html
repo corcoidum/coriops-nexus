@@ -1,5 +1,9 @@
 <!doctype html>
 <html lang="ko">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>입력 확인 · CoriOps Nexus</title><link rel="stylesheet" href="/static/dashboard.css"></head>
-<body><main class="error-page"><span class="eyebrow">CORIOPS NEXUS · 합성 시연</span><h1>입력을 확인해 주세요</h1><p>{{ message }}</p><a class="button primary" href="/dashboard">대시보드로 돌아가기</a></main></body>
+<body><main class="error-page"><span class="eyebrow">CORIOPS NEXUS · 합성 시연</span><h1>입력을 확인해 주세요</h1><p>{{ message }}</p>
+{% if lab_case_id %}
+<p>종결을 중지하세요. 자동 재전송하지 말고 담당자와 최신 회차·버전·이력 및 원본을 대조하세요.</p>
+<a class="button primary" href="/lab?selected_id={{ lab_case_id }}">같은 혈액 회차의 최신 상태 조회</a>
+{% else %}<a class="button primary" href="/dashboard">대시보드로 돌아가기</a>{% endif %}</main></body>
 </html>
