@@ -16,6 +16,10 @@ headers:
   report_ref: [REPORT_REF, 접수번호]
   received_date: [RECEIVED_DATE, 접수일, 검사일]
   report_date: [REPORT_DATE, 보고일, 결과보고일, 회신날짜]
+# 원의뢰에 별도 회차·분류가 명시된 합성 배치에서는 이 값도 일치해야 한다.
+optional_headers:
+  exam_kinds: [EXAM_KINDS, 검사분류, 분류]
+  intake_id: [INTAKE_ID, 회차]
 # A20·L18에서 확인한 보험코드만 대응한다. 검사 분류나 임상 의미를 추정하지 않는다.
 insurance_codes:
   D0002050: Hb

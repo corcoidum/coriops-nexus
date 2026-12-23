@@ -11,7 +11,7 @@ from sqlalchemy.exc import DBAPIError
 from app.kernel.access_log import AccessLogger
 from app.kernel.database import transaction
 from scripts import backup_seed, prepare_db
-from scripts.backup_check import AUDIT_TABLES
+from scripts.backup_check import PROTECTED_TABLES
 
 
 def denied(engine, statement: str) -> None:
@@ -143,7 +143,7 @@ def restore_admin():
 def probe_triggers() -> None:
     """복원본 전용. 소유 역할로 실제 행을 겨냥하고 성공·실패 모두 명시적으로 롤백한다."""
     admin = restore_admin()
-    for table in AUDIT_TABLES:
+    for table in PROTECTED_TABLES:
         with admin.connect() as db:
             try:
                 db.exec_driver_sql("SET LOCAL ROLE nexus_migrator")

@@ -1816,3 +1816,71 @@ def test_lab_two_connections_review_race(parts, clock, tmp_path):
             if event.contains(engine, "before_cursor_execute", before_update):
                 event.remove(engine, "before_cursor_execute", before_update)
         other.dispose()
+
+
+def test_lab_0006_preserves_unverified_checked_and_critical_rows(parts, clock):
+    app, auth, logger, service = parts
+    make_staff(auth, "oldlab", ["ADMIN"])
+    with client_for(app) as client:
+        login(client, "oldlab")
+        token = csrf(client)
+        assert ordered_intake(client, token).status_code == 303
+        [first] = app.state.lab_service.snapshot()["cases"]
+        assert lab_result(client, token, first.id).status_code == 303
+        second = uuid4()
+        source_order(service.engine, second, "T-LEGACY-2")
+        assert lab_intake(client, token, intake_id=str(second), report_ref="T-LEGACY-2").status_code == 303
+        assert lab_result(client, token, second, report_ref="T-LEGACY-2").status_code == 303
+    config = alembic_config()
+    before = logger.verify()
+    command.downgrade(config, "0006_export_actor")
+    try:
+        with service.engine.begin() as db:
+            db.execute(text("UPDATE lab_cases SET checked_at=now(), checked_by='oldlab' WHERE id=:id"), {"id": first.id})
+            db.execute(text("""
+                UPDATE lab_cases SET critical_marked_at=now(), critical_marked_by='oldlab',
+                    items=jsonb_set(items, '{0,critical}', 'true') WHERE id=:id
+            """), {"id": second})
+            old = dict(db.exec_driver_sql("SELECT id, to_jsonb(c) FROM lab_cases c").all())
+    finally:
+        command.upgrade(config, "head")
+    with service.engine.connect() as db:
+        rows = dict(db.exec_driver_sql("""
+            SELECT id, to_jsonb(c) - 'reviewed_at' - 'reviewed_by' - 'review_history' FROM lab_cases c
+        """).all())
+        assert rows == old and db.exec_driver_sql("SELECT count(*) FROM lab_orders").scalar_one() == 0
+    assert logger.verify() == before and before["ok"]
+    lab = LabDashboardService(clock=clock, store=PostgresLabStore(service.engine))
+    assert lab.case(first.id).stage == "REVIEW_PENDING" and lab.case(first.id).checked_by == "oldlab"
+    assert lab.case(second).stage == "CRITICAL_PENDING" and not lab.case(second).reviewed
+    with client_for(app) as client:
+        login(client, "oldlab")
+        data = {"csrf_token": csrf(client), "version": 2}
+        assert "정정 검토 전까지 보류" in client.get(f"/lab?selected_id={first.id}").text
+        assert client.post(f"/lab/cases/{first.id}/check", data=data).status_code == 400
+        assert client.post(f"/lab/cases/{second}/report-critical", data={**data, "reported_items": ["AST"]}).status_code == 400
+        assert client.post(f"/lab/cases/{second}/mark-critical", data={**data, "critical_items": ["AST"]},
+                           follow_redirects=False).status_code == 303
+        assert lab.case(second).review_history[0]["action"] == "LEGACY"
+        assert lab.case(second).stage == "CRITICAL_PENDING"
+
+
+@pytest.mark.parametrize("mismatch", [
+    {"day": date(2026, 11, 4)}, {"kinds": ("일반검진9종",)}, {"chart": "T-OTHER"}, {"name": "테스트다름"},
+])
+def test_lab_wrong_source_cannot_bind_at_registration_or_later(parts, mismatch):
+    app, auth, _, service = parts
+    make_staff(auth, "sourcelab", ["ADMIN"])
+    receipt = uuid4()
+    source_order(service.engine, receipt, **mismatch)
+    with client_for(app) as client:
+        login(client, "sourcelab")
+        token = csrf(client)
+        assert lab_intake(client, token, intake_id=str(receipt), report_ref="TEST-LAB-0101").status_code == 422
+        assert not app.state.lab_service.snapshot()["cases"]
+        assert lab_intake(client, token, intake_id=str(receipt)).status_code == 303
+        original = app.state.lab_service.case(receipt)
+        assert client.post(f"/lab/cases/{receipt}/bind-order", data={
+            "csrf_token": token, "version": 1, "report_ref": "TEST-LAB-0101"}).status_code == 422
+        assert app.state.lab_service.case(receipt) == original
+        assert not any(row.target_type == "lab_order" for row in logs(service.engine))

@@ -103,8 +103,9 @@ class LabDashboardService:
             existing = next((case for case in self._store.cases() if case.id == case_id), None)
             if existing is not None:
                 old = existing.record
-                if record.report_ref != old.report_ref or (old.chart_no, old.patient_name, old.received_date, old.exam_kinds, old.sex, old.age) != (
-                        record.chart_no, record.patient_name, record.received_date, record.exam_kinds, record.sex, record.age):
+                if (old.chart_no, old.patient_name, old.received_date, old.exam_kinds, old.sex, old.age, old.report_ref) != (
+                        record.chart_no, record.patient_name, record.received_date, record.exam_kinds,
+                        record.sex, record.age, record.report_ref):
                     raise UserError("이미 사용한 접수 요청입니다. 기존 기록을 확인해 주세요.", 409)
                 return case_id
             if record.report_ref:
@@ -264,7 +265,7 @@ class LabDashboardService:
             name = self._name(marked_by, "확인한 관리자")
             flagged = {item.name for item in case.record.items if item.flag}
             chosen = set(item_names)
-            if none == bool(chosen) or not chosen <= flagged or len(chosen) != len(item_names):
+            if (not chosen and not none) or (chosen and none) or not chosen <= flagged or len(chosen) != len(item_names):
                 raise UserError("H/L 항목 중 위급치를 선택하거나 위급치 없음을 명시해 주세요.", 422)
             if not set(case.critical_names) <= chosen:
                 raise UserError("이전 선택을 해제할 수 없습니다. 기존 보고를 보존하고 정정 검토를 요청하세요.", 409)

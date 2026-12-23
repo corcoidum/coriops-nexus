@@ -55,7 +55,11 @@ class LabCase:
 
     @property
     def reviewed(self) -> bool:
-        return self.reviewed_at is not None and bool(self.reviewed_by)
+        if not self.reviewed_at or not self.reviewed_by:
+            return False
+        review = next((e for e in reversed(self.review_history) if e.get("action") == "REVIEW"), None)
+        return (review is not None and review.get("by") == self.reviewed_by
+                and review.get("items") == list(self.critical_names))
 
     @property
     def reported(self) -> bool:
@@ -63,7 +67,8 @@ class LabCase:
         if not self.critical_reported_at or not self.critical_reported_by or not self.review_history:
             return False
         last = self.review_history[-1]
-        return last["action"] == "REPORT" and last["items"] == list(self.critical_names)
+        return (last.get("action") == "REPORT" and last.get("items") == list(self.critical_names)
+                and last.get("by") == self.critical_reported_by)
 
     @property
     def stage(self) -> str:

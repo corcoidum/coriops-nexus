@@ -41,7 +41,7 @@ def parse_text(content: str) -> ParsedResult:
     config = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
     policy = load_policy()
     headers = {alias: key for key, aliases in config["headers"].items() for alias in aliases}
-    headers.update({"EXAM_KINDS": "exam_kinds", "검사분류": "exam_kinds", "INTAKE_ID": "intake_id", "회차": "intake_id"})
+    headers.update({alias: key for key, aliases in config["optional_headers"].items() for alias in aliases})
     names = {name.casefold(): name for name in (*policy.item_names, *policy.qualitative_names)}
     names.update({code.casefold(): name for code, name in config["insurance_codes"].items()})
     identity: dict[str, str] = {}

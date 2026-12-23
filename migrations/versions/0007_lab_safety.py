@@ -22,6 +22,11 @@ def upgrade():
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.CheckConstraint("report_ref <> '' AND report_ref = btrim(report_ref)", name="ck_lab_order_ref"),
     )
+    # 미리보기나 대조 도중 원의뢰가 교체되지 않도록 기존 추가 전용 보호를 재사용한다.
+    op.execute("CREATE TRIGGER lab_orders_no_update BEFORE UPDATE OR DELETE ON lab_orders "
+               "FOR EACH ROW EXECUTE FUNCTION coriops_append_only()")
+    op.execute("CREATE TRIGGER lab_orders_no_truncate BEFORE TRUNCATE ON lab_orders "
+               "FOR EACH STATEMENT EXECUTE FUNCTION coriops_append_only()")
     op.add_column("lab_cases", sa.Column("reviewed_at", sa.DateTime(timezone=True)))
     op.add_column("lab_cases", sa.Column("reviewed_by", sa.Text()))
     op.add_column("lab_cases", sa.Column("review_history", pg.JSONB(), nullable=False, server_default="[]"))

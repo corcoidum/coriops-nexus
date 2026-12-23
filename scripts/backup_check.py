@@ -16,7 +16,7 @@ from scripts.backup_seed import FixedClock
 from scripts.prepare_db import TABLES
 
 
-AUDIT_TABLES = ("access_logs", "access_log_reviews", "permission_history", "ledger_exports")
+PROTECTED_TABLES = ("access_logs", "access_log_reviews", "permission_history", "ledger_exports", "lab_orders")
 
 
 # 접수 순서와 이월·회신을 먼저 정한 대조용 원본. seed·DB·출력 파일로부터 만들지 않는다.
@@ -107,7 +107,7 @@ def check_owners(rows):
 def check_triggers(rows):
     # PostgreSQL 16 tgtype 플래그. BEFORE(2), ROW(1), DELETE(8), UPDATE(16), TRUNCATE(32).
     expected = {(table, f"{table}_{suffix}", flags, "O", True, True)
-                for table in AUDIT_TABLES
+                for table in PROTECTED_TABLES
                 for suffix, flags in (("no_update", 2 | 1 | 8 | 16), ("no_truncate", 2 | 32))}
     if {tuple(row) for row in rows} != expected:
         raise ValueError("APPEND_ONLY_TRIGGER_MISMATCH")
