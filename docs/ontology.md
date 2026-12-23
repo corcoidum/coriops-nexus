@@ -1,6 +1,6 @@
 # Ontology 데이터 사전
 
-> 원천: `ontology/coriops.yaml` · SHA-256 `c1a7424eab7f7b9a879f7f3cb92cee27db7a6b3adaa90ad3ee0144c99daed9e8`
+> 원천: `ontology/coriops.yaml` · SHA-256 `094b0544362f985ac1426cac814a7bb34fa5f25737a381c410c62fd80ad90574`
 > `python scripts/gen_docs.py`가 만든 문서다. 직접 고치지 말고 YAML을 고친 뒤 다시 만든다.
 
 실제 운영 흐름(A04~A13)에 맞춘 정식 모델이다. `implemented`는 실제 테이블이 있고 시험(`tests/prototype/test_ontology.py`)이 열·타입·NULL·FK·UNIQUE 일치를 검사한다. `planned`는 표시된 단계에서 구현한다.
@@ -29,6 +29,7 @@
 | [ResultCode](#resultcode) | endoscopy_pathology | 구현됨 | 등록값 `config/result_codes.yaml` | 등록 결과 코드. 화면에서 편집하지 않는다 |
 | [Rule](#rule) | kernel | 구현됨 | 테이블 `rules` | 상태·기한·누락을 찾는 규칙 1개. 제목·담당·일수는 config/rules.yaml에서 맞춘다 |
 | [RuleRun](#rulerun) | kernel | 구현됨 | 테이블 `rule_runs` | 규칙 실행 1회. 전체(ALL) 또는 방금 바뀐 검사(SUBJECTS) |
+| [LabOrder](#laborder) | screening_lab | 구현됨 | 테이블 `lab_orders` | 결과와 독립된 원의뢰 대조표. 회차 UUID와 접수번호가 각각 유일하며 앱은 조회만 한다 |
 | [LabReceipt](#labreceipt) | screening_lab | 구현됨 | 테이블 `lab_cases` | 공통 환자에 연결된 혈액 접수·결과·직원 처리 사실. 임상 판단은 하지 않는다 |
 | [Task](#task) | kernel | 구현됨 | 테이블 `tasks` | 규칙이 만든 할 일 1건. 같은 규칙·대상·기준날짜는 한 번만 |
 
@@ -378,6 +379,20 @@ Sydney 표기 HP-/Neu++/Mon++/Atr+/IM-의 구조화
 
 제약: 이름·차트번호를 기록하지 않음 / 실패해도 업무 기록은 되돌리지 않고 실패만 남김
 
+### LabOrder
+
+결과와 독립된 원의뢰 대조표. 회차 UUID와 접수번호가 각각 유일하며 앱은 조회만 한다
+
+위치 `screening_lab` · 구현됨 · 테이블 `lab_orders` · FHIR `ServiceRequest`
+
+| 필드 | 타입 | NULL | 제약 |
+|---|---|---|---|
+| chart_no | string | 금지 | — |
+| patient_name | string | 금지 | — |
+| received_date | date | 금지 | — |
+| exam_kinds | jsonb | 금지 | — |
+| report_ref | string | 금지 | unique=True |
+
 ### LabReceipt
 
 공통 환자에 연결된 혈액 접수·결과·직원 처리 사실. 임상 판단은 하지 않는다
@@ -397,6 +412,9 @@ Sydney 표기 HP-/Neu++/Mon++/Atr+/IM-의 구조화
 | items | jsonb | 금지 | — |
 | result_received | boolean | 금지 | — |
 | followup_note | string | 허용 | — |
+| reviewed_at | timestamptz | 허용 | — |
+| reviewed_by | string | 허용 | — |
+| review_history | jsonb | 금지 | — |
 | critical_marked_at | timestamptz | 허용 | — |
 | critical_reported_at | timestamptz | 허용 | — |
 | result_entered_at | timestamptz | 허용 | — |

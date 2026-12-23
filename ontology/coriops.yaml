@@ -327,6 +327,18 @@ classes:
       resolved_count: {type: integer}
       error_code: {type: string, nullable: true}
     constraints: [이름·차트번호를 기록하지 않음, 실패해도 업무 기록은 되돌리지 않고 실패만 남김]
+  LabOrder:
+    layer: screening_lab
+    description: 결과와 독립된 원의뢰 대조표. 회차 UUID와 접수번호가 각각 유일하며 앱은 조회만 한다
+    fhir: ServiceRequest
+    status: implemented
+    table: lab_orders
+    fields:
+      chart_no: {type: string}
+      patient_name: {type: string}
+      received_date: {type: date}
+      exam_kinds: {type: jsonb}
+      report_ref: {type: string, unique: true}
   LabReceipt:
     layer: screening_lab
     description: 공통 환자에 연결된 혈액 접수·결과·직원 처리 사실. 임상 판단은 하지 않는다
@@ -345,6 +357,9 @@ classes:
       items: {type: jsonb}
       result_received: {type: boolean}
       followup_note: {type: string, nullable: true}
+      reviewed_at: {type: timestamptz, nullable: true}
+      reviewed_by: {type: string, nullable: true}
+      review_history: {type: jsonb}
       critical_marked_at: {type: timestamptz, nullable: true}
       critical_reported_at: {type: timestamptz, nullable: true}
       result_entered_at: {type: timestamptz, nullable: true}

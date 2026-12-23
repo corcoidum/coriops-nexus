@@ -8,7 +8,7 @@ from datetime import datetime
 from threading import RLock
 from uuid import UUID
 
-from sqlalchemy import Boolean, Column, Date, DateTime, ForeignKey, Index, Integer, MetaData, Table, Text, insert, select, text, update
+from sqlalchemy import Boolean, CheckConstraint, Column, Date, DateTime, ForeignKey, Index, Integer, MetaData, Table, Text, insert, select, text, update
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PgUUID
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
@@ -22,6 +22,16 @@ from .model import LabCase
 
 
 metadata = MetaData()
+lab_orders = Table(
+    "lab_orders", metadata,
+    Column("id", PgUUID(as_uuid=True), primary_key=True),
+    Column("chart_no", Text, nullable=False), Column("patient_name", Text, nullable=False),
+    Column("received_date", Date, nullable=False), Column("exam_kinds", JSONB, nullable=False),
+    Column("report_ref", Text, nullable=False, unique=True),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    CheckConstraint("report_ref <> '' AND report_ref = btrim(report_ref)", name="ck_lab_order_ref"),
+)
 lab_cases = Table(
     "lab_cases", metadata,
     Column("id", PgUUID(as_uuid=True), primary_key=True),
@@ -29,6 +39,8 @@ lab_cases = Table(
     Column("received_date", Date, nullable=False), Column("report_ref", Text, nullable=False),
     Column("sex", Text), Column("age", Text), Column("exam_kinds", JSONB, nullable=False),
     Column("entrusted_date", Date), Column("report_date", Date), Column("items", JSONB, nullable=False),
+    Column("reviewed_at", DateTime(timezone=True)), Column("reviewed_by", Text),
+    Column("review_history", JSONB, nullable=False, server_default="[]"),
     Column("result_received", Boolean, nullable=False), Column("followup_note", Text),
     *[Column(name, DateTime(timezone=True)) for name in
       ("critical_marked_at", "critical_reported_at", "result_entered_at", "checked_at")],
@@ -85,7 +97,8 @@ def _from_row(row) -> LabCase:
     record = LabRecord(**{f.name: values[f.name] for f in fields(LabRecord) if f.name != "items"},
                        items=tuple(LabItem(**item) for item in values["items"]))
     record = replace(record, exam_kinds=tuple(record.exam_kinds))
-    return LabCase(record=record, **{f.name: values[f.name] for f in fields(LabCase) if f.name != "record"})
+    return LabCase(record=record, review_history=tuple(values["review_history"]),
+                   **{f.name: values[f.name] for f in fields(LabCase) if f.name not in {"record", "review_history"}})
 
 
 class PostgresLabStore:

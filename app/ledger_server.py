@@ -28,7 +28,9 @@ def check_runtime() -> None:
                          'public.' || quote_ident(tablename), 'TRUNCATE,TRIGGER,REFERENCES')
                        OR (tablename IN ('access_logs','permission_history','access_log_reviews','ledger_exports')
                            AND has_table_privilege('public.' || quote_ident(tablename), 'UPDATE,DELETE'))))
-                  AND (SELECT version_num FROM public.alembic_version) = '0006_export_actor'
+                  AND (SELECT version_num FROM public.alembic_version) = '0007_lab_safety'
+                  AND has_table_privilege('public.lab_orders', 'SELECT')
+                  AND NOT has_table_privilege('public.lab_orders', 'INSERT,UPDATE,DELETE')
                 FROM pg_roles WHERE rolname=current_user
             """))
             if not allowed:

@@ -28,12 +28,21 @@ def seed_legacy():
     clock = FixedClock()
     staff = AuthService(engine, clock).create_staff("backup-check", "테스트백업직원", ["ADMIN"], os.environ["PGPASSWORD"],
         changed_by=None, reason="합성 백업 리허설", must_change_password=False)
-    lab = LabDashboardService(clock=clock, store=PostgresLabStore(engine))
-    with lab.transaction():
-        case_id = lab.register(chart_no="T-BACKUP0001", patient_name="테스트백업", received_date=date(2026, 11, 5),
-                               exam_kinds=["일반검진6종"], registered_by="backup-check")
-        lab.enter_result(case_id, report_ref="TEST-BACKUP-0001", report_date=date(2026, 11, 5),
-            rows=[("AST", "52", "H")], qualitative={}, no_flagged=False, entered_by="backup-check")
+    # 최신 ORM에는 0005에 없는 검토 열이 있다. 구버전 원행을 그대로 만든다.
+    from app.kernel.database import transaction
+    with transaction(engine) as db:
+        db.exec_driver_sql("""
+            INSERT INTO patients (id, chart_no, name, created_at, updated_at)
+            VALUES (gen_random_uuid(), 'T-BACKUP0001', '테스트백업', now(), now())
+        """)
+        db.exec_driver_sql("""
+            INSERT INTO lab_cases (id, patient_id, received_date, exam_kinds, report_ref, report_date,
+                items, result_received, result_entered_at, result_entered_by, registered_by,
+                critical_marked_by, critical_reported_by, checked_by, created_at, updated_at, version)
+            SELECT gen_random_uuid(), id, '2026-11-05', '["일반검진6종"]', 'TEST-BACKUP-0001', '2026-11-05',
+                '[{"name":"AST","value":"52","flag":"H","critical":false}]', true, now(), 'backup-check',
+                'backup-check', '', '', '', now(), now(), 2 FROM patients WHERE chart_no='T-BACKUP0001'
+        """)
         AccessLogger(engine, clock).record(actor_id=staff, actor_label="backup-check", client_ip="127.0.0.1",
             action="CREATE", target_type="backup_rehearsal", subjects=["T-BACKUP0001"])
     engine.dispose()

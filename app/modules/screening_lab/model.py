@@ -23,6 +23,13 @@ class LabCase:
     created_at: datetime | None = None
     updated_at: datetime | None = None
     version: int = 0
+    reviewed_at: datetime | None = None
+    reviewed_by: str | None = None
+    review_history: tuple[dict, ...] = ()
+
+    @property
+    def critical_names(self) -> tuple[str, ...]:
+        return tuple(item.name for item in self.record.items if item.critical)
 
     @property
     def critical(self) -> bool:
