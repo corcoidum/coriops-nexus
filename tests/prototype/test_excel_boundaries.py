@@ -104,6 +104,9 @@ def test_compact_dates_must_be_unambiguous(logged, index, value):
     content = excel(("Biopsy", BIOPSY_HEADERS, [bad, row("R002", "T-2002")]))
     for ledger in ("", "tissue"):
         blocked(logged, content, ledger)
+        for path in (PREVIEW, INSPECT):
+            preview = upload(logged[0], content, ledger, path).context["preview"]
+            assert preview["new_total"] == preview["sheets"][0]["counts"]["invalid"] == 1
     page = compare(logged[0], content)
     assert "대조 미완료" in page.text and "형식 오류" in page.text
     assert page.context["preview"]["new_total"] == 1
@@ -128,7 +131,8 @@ def test_excel_dates_eight_digits_explicit_separators_and_real_blanks(logged):
 
 
 @pytest.mark.parametrize("scenario", ["multiple", "unknown", "exact", "blank", "two_numbers",
-                                      "names", "db_name", "empty", "clo", "clo_duplicate"])
+                                      "names", "db_name", "empty", "clo", "clo_duplicate",
+                                      "revised", "coexist", "coexist_exact", "duplicate_blank"])
 def test_period_candidates_are_order_independent_and_held_once(logged, scenario):
     client, service = logged
     ledger = "clo" if scenario.startswith("clo") else "tissue"
@@ -145,6 +149,15 @@ def test_period_candidates_are_order_independent_and_held_once(logged, scenario)
         if scenario == "exact":
             rows.append(first)
             same, pending = 2, 1
+    elif scenario in ("revised", "coexist", "coexist_exact", "duplicate_blank"):
+        service.commit_import(service.preview_import(period_book(ledger, [first]), ledger))
+        rows = [first, row("R001", count=5)] if scenario == "revised" else [row(), row()]
+        if scenario.startswith("coexist"):
+            service.register("BIOPSY", "T-2001", "합성대조", DAY, procedure_type="stomach", specimen_count="2")
+            rows, pending = [row()], 2
+            if scenario == "coexist_exact":
+                rows.append(first)
+                same, pending = 1, 1
     elif ledger == "clo":
         for _ in range(2):
             service.register("CLO", "T-2001", "합성대조", DAY, sex="M")
@@ -260,3 +273,56 @@ def test_receipt_only_on_committed_post_never_by_url_or_shared_session(logged):
     with safety.auth.client_for(safety.create_app(safety.intake.ManualDashboardService())) as demo:
         no_receipt(demo)
     assert before == state(service)
+
+
+@pytest.mark.parametrize("change", ["kind", "kind_name", "chart", "date", "invalid_date", "duplicate"])
+def test_conflicting_number_has_no_missing_or_difference_link(logged, change):
+    client, service = logged
+    original = row("X001")
+    actual_missing = row("X099", "T-2099")
+    actual_missing[3] = "합성누락"
+    initial = period_book("tissue", [original, actual_missing])
+    service.commit_import(service.preview_import(initial, "tissue"))
+    with service.engine.connect() as db:
+        keys = dict(db.exec_driver_sql("SELECT p.chart_no, e.id FROM exams e JOIN patients p ON p.id=e.patient_id").all())
+    before = state(service)
+    conflict = original.copy()
+    if change in ("kind", "kind_name", "duplicate"):
+        conflict[8] = "colon"
+    if change == "kind_name":
+        conflict[3] = "합성오류"
+    if change == "chart":
+        conflict[2] = "T-2101"
+    if change in ("date", "invalid_date"):
+        conflict[0] = DAY.replace(day=4) if change == "date" else 2026112
+    rows = [conflict, row("X055", "T-2055")]
+    if change == "duplicate":
+        rows.append(conflict)
+    for order in (rows, rows[::-1]):
+        for sheets in ([order], [[r] for r in order]):
+            content = period_book("tissue", *sheets)
+            page = upload(client, content, "tissue", "/ledger/reconcile", start="2026-11-04", end=str(DAY))
+            summary = page.context["preview"]
+            assert summary["pending_total"] == summary["missing_total"] == summary["new_total"] == 1
+            assert summary["same_total"] == summary["difference_total"] == 0
+            assert [item["entry"].id for item in summary["missing"]] == [keys["T-2099"]]
+            assert page.text.count("selected_id=") == 1 and f'selected_id={keys["T-2099"]}' in page.text
+            assert all(value not in page.text for value in (str(keys["T-2001"]), "합성대조", "T-2001", "X001"))
+            assert sum(s["counts"]["invalid"] for s in summary["sheets"]) == len(rows) - 1
+            if change != "invalid_date":
+                assert any(i.code == "IDENTITY_MISMATCH" for i in summary["issues"])
+            assert state(service) == before
+    blocked(logged, content, "tissue")
+
+
+def test_count_each_excluded_row_once_while_preserving_multiple_diagnostics(logged):
+    one, two = row("X001"), row()
+    two[3] = "합성불일치"
+    for order in ([one, two], [two, one]):
+        content = period_book("tissue", [*order, row("X055", "T-2055")])
+        for path in (INSPECT, PREVIEW):
+            page = upload(logged[0], content, "tissue", path)
+            preview = page.context["preview"]
+            counts = preview["sheets"][0]["counts"]
+            assert (counts["new"], counts["invalid"], preview["issue_total"]) == (1, 2, 4)
+            assert COMMIT not in page.text

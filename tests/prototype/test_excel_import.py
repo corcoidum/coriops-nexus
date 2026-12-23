@@ -391,15 +391,15 @@ def test_duplicate_hold_preserves_unrelated_numberless_exam_and_checks_identity(
     assert mixed["incomplete"] and mixed["pending_total"] == mixed["same_total"] == 1
     assert mixed["missing_total"] == mixed["difference_total"] == mixed["new_total"] == 0
 
-    # 접수번호가 같아도 다른 차트의 중복 행으로 DB 건을 보류하지 않는다.
+    # 같은 번호의 식별 충돌은 한 번만 보류한다. 무번호 행에 재배정하지 않는다.
     conflict = biopsy_row(DAY, "T870002", "T-8703", "합성다른검사", kind="colon", reported=DAY)
     blank = numbered.copy()
     blank[1] = ""
     result = service.reconcile(period_book("tissue", [conflict, conflict, blank, other]), "tissue", DAY, DAY)
-    assert result["incomplete"] and result["pending_total"] == 0
+    assert result["incomplete"] and result["pending_total"] == 1
     assert sum(i.code == "IDENTITY_MISMATCH" for i in result["issues"]) == 2
-    assert result["same_total"] == result["difference_total"] == 1
-    assert result["differences"][0]["fields"] == ["접수번호"]
+    assert result["same_total"] == 1 and result["difference_total"] == result["missing_total"] == 0
+    assert not result["differences"] and not result["missing"]
 
 
 def test_duplicate_ref_cannot_reserve_one_of_multiple_numberless_candidates(service):

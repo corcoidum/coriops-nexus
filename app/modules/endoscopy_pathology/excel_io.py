@@ -39,6 +39,7 @@ FIELD_LABELS = {
 }
 ISSUE_LABELS = {
     "REQUIRED_MISSING": "필수 값 없음(가져오지 않음)",
+    "INVALID_DATE": "날짜 형식 오류(원본 확인 필요)",
     "INVALID_VALUE": "형식 오류(원본 확인 필요)",
     "INVALID_REQUIRED": "필수 값 형식 오류(가져오지 않음)",
     "NAME_MISMATCH": "같은 차트번호에 다른 이름(가져오지 않음)",
@@ -196,6 +197,7 @@ class SheetResult:
     kind: str
     sheet: str
     rows: list[RowDraft] = field(default_factory=list)
+    undated_refs: set[str] = field(default_factory=set, repr=False)
     ignored_headers: list[str] = field(default_factory=list)
     unknown_headers: list[str] = field(default_factory=list)
     skipped: bool = False
@@ -361,7 +363,7 @@ class LedgerReader:
             cells = {name: values[index].value for index, name in columns.items() if index < len(values)}
             if all(_text(value) == "" for value in cells.values()):
                 continue
-            draft = self._row(kind, sheet.sheet, row_no, cells, today, issues, period=period)
+            draft = self._row(sheet, row_no, cells, today, issues, period=period)
             if draft is None:
                 continue
             if period and (draft.review_codes or any(not f.registered for f in draft.findings)):
@@ -370,7 +372,10 @@ class LedgerReader:
             sheet.rows.append(draft)
         return sheet
 
-    def _row(self, kind, sheet, row_no, cells, today, issues, *, period: tuple[date, date] | None) -> RowDraft | None:
+    def _row(self, source: SheetResult, row_no, cells, today, issues, *,
+             period: tuple[date, date] | None) -> RowDraft | None:
+        kind, sheet = source.kind, source.sheet
+
         def bad(field_name: str, code: str = "INVALID_VALUE"):
             issues.append(Issue(sheet, row_no, code, FIELD_LABELS[field_name]))
 
@@ -381,6 +386,10 @@ class LedgerReader:
             exam_date = _date(cells.get("exam_date"))
         except ValueError:
             bad("exam_date", "INVALID_REQUIRED")
+            # 검사일을 추정하지 않는다. 유효한 번호는 기간 내 같은 번호의 누락 단정만 막는다.
+            ref = _text(cells.get("report_ref"))
+            if period and REPORT_REF.fullmatch(ref):
+                source.undated_refs.add(ref)
             return None
         if period and exam_date and not period[0] <= exam_date <= period[1]:
             bad("exam_date", "OUTSIDE")
@@ -403,7 +412,7 @@ class LedgerReader:
             try:
                 setattr(draft, field_name, _date(cells.get(field_name)))
             except ValueError:
-                bad(field_name)
+                bad(field_name, "INVALID_DATE")
                 invalid_date = True
         try:
             draft.age = _int(cells.get("age"), 0, 130)
