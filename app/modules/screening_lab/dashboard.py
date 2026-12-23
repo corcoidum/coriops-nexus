@@ -27,12 +27,14 @@ from .store import MemoryLabStore, PostgresLabStore
 
 STAGE_LABELS = {
     "RESULT_PENDING": "결과 미수신",
+    "REVIEW_PENDING": "위급 여부 검토 대기",
     "CRITICAL_PENDING": "원장 보고 대기",
     "CHECK_PENDING": "확인 대기",
     "DONE": "확인 완료",
 }
 STAGE_ACTIONS = {
     "RESULT_PENDING": "결과 입력",
+    "REVIEW_PENDING": "위급 여부 검토",
     "CRITICAL_PENDING": "원장 보고 기록",
     "CHECK_PENDING": "확인 기록",
     "DONE": "기록 보기",
@@ -251,35 +253,60 @@ class LabDashboardService:
                              result_received=True)
             self._save(case, replace(case, record=record, result_entered_at=now, result_entered_by=name))
 
-    def mark_critical(self, case_id: UUID, item_names: list[str], marked_by: str) -> None:
-        """관리자가 확인한 위급치를 표기한다(B15). 시스템은 수치로 위급치를 고르지 않는다."""
+    def mark_critical(self, case_id: UUID, item_names: list[str], marked_by: str, *,
+                      version: int | None, none: bool = False) -> None:
+        """결과별로 명시적 없음 또는 선택을 기록한다. 추가 표기하면 전체를 다시 보고한다."""
         with self._lock:
             case = self._get(case_id)
-            if case.stage != "CHECK_PENDING" or case.critical:
-                raise UserError("결과 입력 후 확인 대기 상태에서 표기해 주세요.")
+            self._version(case, version)
+            if not case.record.received or case.checked_at:
+                raise UserError("결과 입력 후 종결 전의 기록만 검토할 수 있습니다.")
             name = self._name(marked_by, "확인한 관리자")
             flagged = {item.name for item in case.record.items if item.flag}
             chosen = set(item_names)
-            if not chosen or not chosen <= flagged:
-                raise UserError("H/L로 입력된 항목 중에서 위급치를 골라 주세요.", 422)
+            if none == bool(chosen) or not chosen <= flagged or len(chosen) != len(item_names):
+                raise UserError("H/L 항목 중 위급치를 선택하거나 위급치 없음을 명시해 주세요.", 422)
+            if not set(case.critical_names) <= chosen:
+                raise UserError("이전 선택을 해제할 수 없습니다. 기존 보고를 보존하고 정정 검토를 요청하세요.", 409)
+            if case.reviewed and set(case.critical_names) == chosen:
+                raise UserError("이미 검토한 내용입니다. 다시 조회해 주세요.", 409)
+            now = self.now()
             items = tuple(replace(item, critical=item.name in chosen) for item in case.record.items)
+            history = case.review_history
+            if not case.reviewed and case.critical:
+                # 구버전의 표기·보고는 승인으로 간주하지 않고 원래 근거를 보존한다.
+                history += ({"action": "LEGACY", "items": list(case.critical_names), "version": case.version,
+                             "by": case.critical_marked_by, "reported_by": case.critical_reported_by,
+                             "at": case.critical_marked_at and case.critical_marked_at.isoformat(),
+                             "reported_at": case.critical_reported_at and case.critical_reported_at.isoformat()},)
+            history += ({"action": "REVIEW", "items": [item.name for item in items if item.critical],
+                         "by": name, "at": now.isoformat(), "version": case.version + 1},)
             self._save(case, replace(case, record=replace(case.record, items=items),
-                                    critical_marked_at=self._clock.now(), critical_marked_by=name))
+                                     reviewed_at=now, reviewed_by=name, review_history=history,
+                                     critical_marked_at=now if chosen else None, critical_marked_by=name if chosen else "",
+                                     critical_reported_at=None, critical_reported_by=""))
 
-    def report_critical(self, case_id: UUID, reported_by: str) -> None:
-        """직원이 위급치를 원장에게 보고했음을 기록한다. 원장 지시 내용은 받지 않는다."""
+    def report_critical(self, case_id: UUID, reported_by: str, *, version: int | None, item_names: list[str]) -> None:
         with self._lock:
             case = self._get(case_id)
-            if case.stage != "CRITICAL_PENDING":
-                raise UserError("원장 보고 대기 항목에서 기록해 주세요.")
+            self._version(case, version)
+            if case.stage != "CRITICAL_PENDING" or not case.reviewed or case.checked_at:
+                raise UserError("위급 여부 검토를 확정한 뒤 원장 보고를 기록해 주세요.")
+            if sorted(item_names) != sorted(case.critical_names):
+                raise UserError("선택된 위급 항목 전체를 대조하고 보고해 주세요.", 422)
             name = self._name(reported_by, "보고한 직원")
-            self._save(case, replace(case, critical_reported_at=self._clock.now(), critical_reported_by=name))
+            now = self.now()
+            event = {"action": "REPORT", "items": list(case.critical_names), "by": name,
+                     "at": now.isoformat(), "version": case.version + 1}
+            self._save(case, replace(case, critical_reported_at=now, critical_reported_by=name,
+                                     review_history=(*case.review_history, event)))
 
-    def check(self, case_id: UUID, checked_by: str, followup_note: str = "") -> None:
+    def check(self, case_id: UUID, checked_by: str, followup_note: str = "", *, version: int | None) -> None:
         with self._lock:
             case = self._get(case_id)
+            self._version(case, version)
             if case.stage != "CHECK_PENDING":
-                raise UserError("확인 대기 항목에서 기록해 주세요.")
+                raise UserError("위급 여부 검토와 필요한 원장 보고를 마친 확인 대기 항목만 종결할 수 있습니다.")
             name = self._name(checked_by, "확인한 직원")
             note = followup_note.strip()
             if len(note) > NOTE_MAX:
@@ -305,6 +332,10 @@ class LabDashboardService:
             cases = {}
             for number, record in enumerate(synthetic_records(), 1):
                 case = LabCase(UUID(int=number), record)
+                if record.received:
+                    case = replace(case, reviewed_at=now, reviewed_by="테스트관리자",
+                                   review_history=({"action": "REVIEW", "items": list(case.critical_names),
+                                                    "by": "테스트관리자", "at": now.isoformat(), "version": 0},))
                 if any(item.critical for item in record.items):
                     # 시연 자료의 위급치는 관리자가 이미 표기한 상태로 둔다.
                     case = replace(case, critical_marked_at=now, critical_marked_by="테스트관리자")

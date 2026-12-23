@@ -46,13 +46,19 @@ def first_in(app, stage: str):
 
 
 def post(client, app, path: str, **data: str):
+    if path.endswith(("/check", "/report-critical", "/mark-critical")):
+        case = next((c for c in lab(app).snapshot()["cases"] if str(c.id) == path.split("/")[3]), None)
+        if case:
+            data.setdefault("version", str(case.version))
+            if path.endswith("/report-critical"):
+                data.setdefault("reported_items", list(case.critical_names))
     return client.post(path, data={"csrf_token": app.state.csrf_token, **data}, follow_redirects=False)
 
 
 def test_seed_covers_every_stage(app):
     snap = lab(app).snapshot()
     assert snap["total"] == 10
-    assert snap["counts"] == {"RESULT_PENDING": 1, "CRITICAL_PENDING": 2, "CHECK_PENDING": 7, "DONE": 0}
+    assert snap["counts"] == {"RESULT_PENDING": 1, "REVIEW_PENDING": 0, "CRITICAL_PENDING": 2, "CHECK_PENDING": 7, "DONE": 0}
 
 
 def test_sidebar_links_to_lab_and_page_lists_results(client):
@@ -76,7 +82,7 @@ def test_list_masks_names_and_detail_shows_selected_name(client, app):
 
 def test_stat_cards_link_to_each_stage(client, app):
     page = client.get("/lab").text
-    for stage in ("RESULT_PENDING", "CRITICAL_PENDING", "CHECK_PENDING", "DONE"):
+    for stage in ("RESULT_PENDING", "REVIEW_PENDING", "CRITICAL_PENDING", "CHECK_PENDING", "DONE"):
         href = "/critical" if stage == "CRITICAL_PENDING" else f"/lab?stage={stage}"
         assert f'href="{href}"' in page
         filtered = client.get(href)
@@ -320,13 +326,13 @@ def test_more_than_five_flagged_items_can_be_saved(client, app):
     assert [item.name for item in entered.record.items if item.flag] == names
 
 
-def test_entered_result_lists_flagged_and_hepatitis_then_waits_for_check(client, app):
+def test_entered_result_lists_flagged_and_hepatitis_then_waits_for_review(client, app):
     case = first_in(app, "RESULT_PENDING")
     response = client.post(f"/lab/cases/{case.id}/result",
                            data={"csrf_token": app.state.csrf_token, **result_form()}, follow_redirects=False)
     assert response.status_code == 303
     entered = next(c for c in lab(app).snapshot()["cases"] if c.id == case.id)
-    assert entered.stage == "CHECK_PENDING" and entered.result_entered_by == "테스트직원"
+    assert entered.stage == "REVIEW_PENDING" and entered.result_entered_by == "테스트직원"
     assert lab(app).result_text(entered) == "AST 52 H, GGT 70 H, HBsAg Neg, Anti-HBs Pos"
     assert entered.record.report_ref == "TEST-L00006"
 

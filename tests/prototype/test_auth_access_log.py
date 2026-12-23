@@ -913,13 +913,13 @@ def test_lab_persistent_workflow_survives_new_service_and_ignores_forged_staff(p
         assert case.registered_by == "labdoctor" and case.stage == "RESULT_PENDING"
         assert lab_result(client, token, case.id).status_code == 303
         assert client.post(f"/lab/cases/{case.id}/mark-critical", data={"csrf_token": token,
-                           "critical_items": ["AST"], "marked_by": "FORGED"}).status_code == 200
+                           "version": 2, "critical_items": ["AST"], "marked_by": "FORGED"}).status_code == 200
         assert "원장 보고 대기 1건" in client.get("/critical").text
-        assert client.post(f"/lab/cases/{case.id}/check", data={"csrf_token": token}).status_code == 400
+        assert client.post(f"/lab/cases/{case.id}/check", data={"csrf_token": token, "version": 3}).status_code == 400
         assert client.post(f"/lab/cases/{case.id}/report-critical", data={"csrf_token": token,
-                           "reported_by": "FORGED", "back": "critical"}, follow_redirects=False).status_code == 303
+                           "version": 3, "reported_items": ["AST"], "reported_by": "FORGED", "back": "critical"}, follow_redirects=False).status_code == 303
         assert client.post(f"/lab/cases/{case.id}/check", data={"csrf_token": token,
-                           "checked_by": "FORGED", "followup_note": "테스트 대조 완료"}).status_code == 200
+                           "version": 4, "checked_by": "FORGED", "followup_note": "테스트 대조 완료"}).status_code == 200
         restarted = LabDashboardService(clock=clock, store=PostgresLabStore(service.engine))
         [saved] = restarted.snapshot()["cases"]
         assert saved.id == case.id and saved.stage == "DONE"
@@ -967,7 +967,9 @@ def test_lab_audit_failure_rolls_back_changes(parts, monkeypatch, operation, tar
             if operation in {"mark", "report", "check"}:
                 lab_result(client, token, case.id)
             if operation == "report":
-                lab.mark_critical(case.id, ["AST"], "atomiclab")
+                lab.mark_critical(case.id, ["AST"], "atomiclab", version=2)
+            if operation == "check":
+                lab.mark_critical(case.id, [], "atomiclab", version=2, none=True)
         before = lab.snapshot()
         original = logger.record
         def fail(**kwargs):
@@ -982,7 +984,8 @@ def test_lab_audit_failure_rolls_back_changes(parts, monkeypatch, operation, tar
                 lab_result(client, token, case.id)
             else:
                 suffix = {"mark": "mark-critical", "report": "report-critical", "check": "check"}[operation]
-                client.post(f"/lab/cases/{case.id}/{suffix}", data={"csrf_token": token, "critical_items": ["AST"]})
+                client.post(f"/lab/cases/{case.id}/{suffix}", data={"csrf_token": token, "critical_items": ["AST"],
+                            "reported_items": ["AST"], "version": 2 if operation == "mark" else 3})
         assert lab.snapshot()["cases"] == before["cases"]
 
 
@@ -1375,7 +1378,8 @@ def test_blood_recovery_previous_month_duplicate_and_recheck(parts, clock):
     with pytest.raises(UserError) as error:
         lab.enter_result(case_id, **{**report, "report_date": date(2026, 11, 3)})
     assert error.value.status_code == 409
-    lab.check(case_id, "테스트재확인")
+    lab.mark_critical(case_id, [], "테스트재확인", version=2, none=True)
+    lab.check(case_id, "테스트재확인", version=3)
     snapshot = lab.paper_snapshot(original, date(2026, 11, 5))
     assert len(snapshot["rows"]) == 1 and len(snapshot["headers"]) == 13
     values = snapshot["rows"][0]["values"]
@@ -1626,7 +1630,7 @@ def test_lab_same_day_pdf_cannot_take_another_receipt(parts):
         assert sum(row.target_type == "lab_pdf_commit" for row in logs(service.engine)) == 1
 
 
-def test_lab_two_sessions_failed_review_cannot_close(parts, monkeypatch):
+def test_lab_two_sessions_failed_review_cannot_close(parts):
     app, auth, logger, service = parts
     make_staff(auth, "reviewera", ["DOCTOR"])
     make_staff(auth, "reviewerb", ["ADMIN"])
@@ -1642,16 +1646,25 @@ def test_lab_two_sessions_failed_review_cannot_close(parts, monkeypatch):
         base = f"/lab/cases/{case.id}/"
         mark = {"csrf_token": ta, "version": 2, "critical_items": ["Hb"]}
         check = {"csrf_token": tb, "version": 2}
-        original = logger.record
-
-        def fail(**kwargs):
-            original(**kwargs)
-            if kwargs["target_type"] == "lab_critical_mark":
-                raise RuntimeError("SYNTHETIC_AUDIT_FAILURE")
-
-        with monkeypatch.context() as patch:
-            patch.setattr(logger, "record", fail)
+        page = b.get(f"/lab?selected_id={case.id}").text
+        assert "위급 여부 미검토" in page and 'name="version" value="2"' in page and base + "check" not in page
+        # 검토와 감사 INSERT가 끝난 뒤 실제 PostgreSQL의 최상위 COMMIT에서만 실패시킨다.
+        with service.engine.begin() as db:
+            db.exec_driver_sql("""
+                CREATE FUNCTION synthetic_review_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'SYNTHETIC_COMMIT_FAILURE'; END; $$
+            """)
+            db.exec_driver_sql("""
+                CREATE CONSTRAINT TRIGGER synthetic_fail_at_commit AFTER INSERT ON access_logs
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.target_type='lab_critical_mark')
+                EXECUTE FUNCTION synthetic_review_failure()
+            """)
+        try:
             assert a.post(base + "mark-critical", data=mark, follow_redirects=False).status_code == 500
+        finally:
+            with service.engine.begin() as db:
+                db.exec_driver_sql("DROP TRIGGER synthetic_fail_at_commit ON access_logs")
+                db.exec_driver_sql("DROP FUNCTION synthetic_review_failure()")
         with service.engine.connect() as db:
             assert db.exec_driver_sql("SELECT version, critical_marked_at FROM lab_cases").one() == (2, None)
         assert not any(row.target_type == "lab_critical_mark" for row in logs(service.engine))
@@ -1659,6 +1672,35 @@ def test_lab_two_sessions_failed_review_cannot_close(parts, monkeypatch):
         retry = a.post(base + "mark-critical", data=mark, follow_redirects=False)
         assert (closed.status_code, retry.status_code, app.state.lab_service.case(case.id).stage) == (
             400, 303, "CRITICAL_PENDING")
+        page = b.get(f"/critical?selected_id={case.id}").text
+        assert "선택된 위급 항목 1건" in page and 'name="reported_items" value="Hb"' in page
+        assert 'name="reported_items" value="AST"' not in page
+        assert b.post(base + "check", data={**check, "version": 3}).status_code == 400
+        report = {"csrf_token": tb, "version": 3, "reported_items": ["Hb"]}
+        assert b.post(base + "report-critical", data=report, follow_redirects=False).status_code == 303
+        assert b.post(base + "check", data=check).status_code == 409  # v2 화면은 v4 확인 불가
+        assert b.post(base + "check", data={"csrf_token": tb}).status_code == 409
+        assert a.post(base + "mark-critical", data={**mark, "version": 4, "no_critical": "1",
+                      "critical_items": []}).status_code == 409
+        assert a.post(base + "mark-critical", data={**mark, "version": 4, "critical_items": ["AST", "Hb"]},
+                      follow_redirects=False).status_code == 303
+        assert b.post(base + "check", data={**check, "version": 4}).status_code == 409
+        assert b.post(base + "check", data={**check, "version": 5}).status_code == 400
+        assert b.post(base + "report-critical", data=report).status_code == 409
+        assert b.post(base + "report-critical", data={**report, "version": 5}).status_code == 422
+        assert "선택된 위급 항목 2건" in b.get(f"/critical?selected_id={case.id}").text
+        assert b.post(base + "report-critical", data={**report, "version": 5, "reported_items": ["Hb", "AST"]},
+                      follow_redirects=False).status_code == 303
+        assert b.post(base + "check", data={**check, "version": 6}, follow_redirects=False).status_code == 303
+        with service.engine.connect() as db:
+            row = db.exec_driver_sql("SELECT version, reviewed_by, checked_by, review_history FROM lab_cases").one()
+            assert row[:3] == (7, "reviewera", "reviewerb")
+            assert [(item["action"], item["items"], item["version"]) for item in row.review_history] == [
+                ("REVIEW", ["Hb"], 3), ("REPORT", ["Hb"], 4),
+                ("REVIEW", ["AST", "Hb"], 5), ("REPORT", ["AST", "Hb"], 6)]
+        assert [r.detail_count for r in logs(service.engine) if r.target_type == "lab_critical_report"] == [1, 2]
+        assert sum(r.target_type == "lab_check" for r in logs(service.engine)) == 1
+        assert logger.verify()["ok"] and "확인된 기록입니다" in b.get(f"/lab?selected_id={case.id}").text
 
 
 def test_lab_late_order_repeat_manual_dates_and_reference(parts, monkeypatch):
@@ -1703,3 +1745,74 @@ def test_lab_late_order_repeat_manual_dates_and_reference(parts, monkeypatch):
         assert lab_result(client, token, second, **args, report_ref="TEST-LAB-0202").status_code == 303
         assert [row.target_type for row in logs(service.engine) if row.target_type in {"lab_order", "lab_result"}] == [
             "lab_order", "lab_order", "lab_result", "lab_result"]
+
+
+def test_lab_no_critical_is_explicit_and_permission_bound(parts):
+    app, auth, _, service = parts
+    make_staff(auth, "labmgr", ["ADMIN"])
+    make_staff(auth, "labstaff", ["NURSE"])
+    with client_for(app) as a, client_for(app) as b:
+        login(a, "labmgr")
+        login(b, "labstaff")
+        ta, tb = csrf(a), csrf(b)
+        assert ordered_intake(a, ta).status_code == 303
+        [case] = app.state.lab_service.snapshot()["cases"]
+        assert lab_result(a, ta, case.id, item_name=[], item_flag=[], item_value=[], no_flagged="1").status_code == 303
+        base = f"/lab/cases/{case.id}/"
+        data = {"csrf_token": ta, "version": 2}
+        for route in ("mark-critical", "report-critical", "check", "bind-order"):
+            assert b.post(base + route, data={**data, "csrf_token": tb}).status_code == 403
+            assert a.post(base + route, data={**data, "csrf_token": tb}).status_code == 403
+        assert a.post(base + "check", data=data).status_code == 400
+        assert a.post(base + "mark-critical", data=data).status_code == 422
+        assert a.post(base + "mark-critical", data={**data, "no_critical": "1", "marked_by": "FORGED"},
+                      follow_redirects=False).status_code == 303
+        assert a.post(base + "check", data={**data, "version": 3}, follow_redirects=False).status_code == 303
+        saved = LabDashboardService(store=PostgresLabStore(service.engine)).case(case.id)
+        assert saved.stage == "DONE" and saved.reviewed_by == "labmgr" and not saved.critical
+        assert saved.review_history[0]["items"] == [] and not saved.critical_reported_at
+
+
+def test_lab_two_connections_review_race(parts, clock, tmp_path):
+    app, auth, logger, service = parts
+    make_staff(auth, "labone", ["DOCTOR"])
+    make_staff(auth, "labtwo", ["ADMIN"])
+    other = create_engine(database_url())
+    app2 = create_app(ManualDashboardService(clock=clock, store=PostgresStore(other), export_dir=tmp_path),
+                      auth=AuthService(other, clock), access_log=AccessLogger(other, clock))
+    from threading import Barrier
+    barrier = Barrier(2, timeout=10)
+    pids = set()
+
+    def before_update(connection, cursor, statement, parameters, context, many):
+        if statement.startswith("UPDATE lab_cases"):
+            pids.add(connection.connection.driver_connection.info.backend_pid)
+            barrier.wait()
+
+    try:
+        with client_for(app) as a, client_for(app2) as b:
+            login(a, "labone")
+            login(b, "labtwo")
+            ta, tb = csrf(a), csrf(b)
+            assert ordered_intake(a, ta).status_code == 303
+            [case] = app.state.lab_service.snapshot()["cases"]
+            assert lab_result(a, ta, case.id).status_code == 303
+            for engine in (service.engine, other):
+                event.listen(engine, "before_cursor_execute", before_update)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                path = f"/lab/cases/{case.id}/mark-critical"
+                futures = [pool.submit(client.post, path, data={"csrf_token": token, "version": 2, **choice},
+                                       follow_redirects=False)
+                           for client, token, choice in [(a, ta, {"critical_items": ["AST"]}), (b, tb, {"no_critical": "1"})]]
+                assert sorted(f.result(timeout=15).status_code for f in futures) == [303, 409]
+            assert len(pids) == 2
+            saved = app2.state.lab_service.case(case.id)
+            assert saved.version == 3 and len(saved.review_history) == 1 and not saved.checked_at
+            assert saved.stage == ("CRITICAL_PENDING" if saved.reviewed_by == "labone" else "CHECK_PENDING")
+            assert [r.actor_label for r in logs(other) if r.target_type == "lab_critical_mark"] == [saved.reviewed_by]
+            assert logger.verify()["ok"]
+    finally:
+        for engine in (service.engine, other):
+            if event.contains(engine, "before_cursor_execute", before_update):
+                event.remove(engine, "before_cursor_execute", before_update)
+        other.dispose()

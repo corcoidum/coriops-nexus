@@ -115,7 +115,7 @@ def test_preview_kept_on_failed_write_and_consumed_only_after_success(setup):
         result = preview.parsed
         lab.enter_result(case_id, version=preview.version, report_ref=result.identity["report_ref"], report_date=result.report_date,
             rows=list(result.rows), qualitative=result.qualitative, no_flagged=False, entered_by=actor.label)
-    assert lab.case(case_id).stage == "CHECK_PENDING" and not lab.case(case_id).critical
+    assert lab.case(case_id).stage == "REVIEW_PENDING" and not lab.case(case_id).critical
     with pytest.raises(UserError):
         assist.get(token, actor)
     new_token = assist.create(actor, case_id, pdf_bytes())
@@ -146,7 +146,7 @@ def test_pdf_http_preview_does_not_save_until_confirmation(setup):
         path = f"/lab/pdf/commit/{token}"
         assert client.post(path, data={"csrf_token": app.state.csrf_token}).status_code == 422
         assert client.post(path, data={"csrf_token": app.state.csrf_token, "acknowledged": "1"}).status_code == 200
-        assert lab.case(case_id).stage == "CHECK_PENDING"
+        assert lab.case(case_id).stage == "REVIEW_PENDING"
         assert client.post(path, data={"csrf_token": app.state.csrf_token, "acknowledged": "1"}).status_code == 404
 
 

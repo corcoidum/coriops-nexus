@@ -131,21 +131,25 @@ def enter_result(request: Request, case_id: UUID, service: Service,
 
 @router.post("/lab/cases/{case_id}/mark-critical", dependencies=[Csrf])
 def mark_critical(request: Request, case_id: UUID, service: Service,
+                  version: Annotated[int | None, Form()] = None, no_critical: Annotated[str, Form()] = "",
                   critical_items: Annotated[list[str], Form()] = (), marked_by: Annotated[str, Form()] = ""):
     actor = require(request, "lab.critical_mark")
     with service.transaction():
-        service.mark_critical(case_id, list(critical_items), actor.label if service.persistent else marked_by)
-        audit(request, "UPDATE", "lab_critical_mark", subjects=[service.subject_of(case_id)])
+        service.mark_critical(case_id, list(critical_items), actor.label if service.persistent else marked_by,
+                              version=version, none=no_critical == "1")
+        audit(request, "UPDATE", "lab_critical_mark", count=len(critical_items), subjects=[service.subject_of(case_id)])
     return case_redirect(case_id)
 
 
 @router.post("/lab/cases/{case_id}/report-critical", dependencies=[Csrf])
 def report_critical(request: Request, case_id: UUID, service: Service,
+                    version: Annotated[int | None, Form()] = None, reported_items: Annotated[list[str], Form()] = (),
                     reported_by: Annotated[str, Form()] = "", back: Annotated[str, Form()] = ""):
     actor = require(request, "ledger.result")
     with service.transaction():
-        service.report_critical(case_id, actor.label if service.persistent else reported_by)
-        audit(request, "UPDATE", "lab_critical_report", subjects=[service.subject_of(case_id)])
+        service.report_critical(case_id, actor.label if service.persistent else reported_by,
+                                version=version, item_names=list(reported_items))
+        audit(request, "UPDATE", "lab_critical_report", count=len(reported_items), subjects=[service.subject_of(case_id)])
     if back == "critical":
         return RedirectResponse("/critical?notice=reported", status_code=303)
     return case_redirect(case_id)
@@ -153,10 +157,10 @@ def report_critical(request: Request, case_id: UUID, service: Service,
 
 @router.post("/lab/cases/{case_id}/check", dependencies=[Csrf])
 def check(request: Request, case_id: UUID, service: Service, checked_by: Annotated[str, Form()] = "",
-          followup_note: Annotated[str, Form()] = ""):
+          followup_note: Annotated[str, Form()] = "", version: Annotated[int | None, Form()] = None):
     actor = require(request, "ledger.result")
     with service.transaction():
-        service.check(case_id, actor.label if service.persistent else checked_by, followup_note)
+        service.check(case_id, actor.label if service.persistent else checked_by, followup_note, version=version)
         audit(request, "UPDATE", "lab_check", subjects=[service.subject_of(case_id)])
     return case_redirect(case_id)
 

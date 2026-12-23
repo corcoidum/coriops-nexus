@@ -111,7 +111,7 @@ def review_clo(service):
 # 시험자가 독립 원접수와 수기 장부에서 각각 확인한 합성 증빙. 운영 입력을 받지 않는다.
 INTAKE = ("T-3002", date(2026, 11, 5))
 EXCEL = ("T-3002", date(2026, 11, 5), "TEST-RECOVERY-02", date(2026, 11, 6))
-RECOVERED = (*ORIGINAL, ("LAB", "T-3002", "2026-11-05", "CHECK_PENDING", None, "2026-11-06", None,
+RECOVERED = (*ORIGINAL, ("LAB", "T-3002", "2026-11-05", "REVIEW_PENDING", None, "2026-11-06", None,
                          "TEST-RECOVERY-02"))
 
 

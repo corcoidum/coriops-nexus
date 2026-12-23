@@ -27,7 +27,7 @@ ORIGINAL = (
     ("CLO", "T-2001", "2026-10-31", "RESULT_PENDING", None, None, None, None),
     ("CLO", "T-2002", "2026-11-05", "CLOSED", None, "2026-11-05", None, None),
     ("LAB", "T-3001", "2026-10-31", "RESULT_PENDING", None, None, None, ""),
-    ("LAB", "T-BACKUP0001", "2026-11-05", "CHECK_PENDING", None, "2026-11-05", None, "TEST-BACKUP-0001"),
+    ("LAB", "T-BACKUP0001", "2026-11-05", "REVIEW_PENDING", None, "2026-11-05", None, "TEST-BACKUP-0001"),
 )
 
 
@@ -59,9 +59,10 @@ def database_rows(db):
         UNION ALL
         SELECT 'LAB', p.chart_no, l.received_date::text,
           CASE WHEN NOT l.result_received AND l.items='[]' THEN 'RESULT_PENDING'
-               WHEN l.checked_at IS NULL AND l.result_entered_by='backup-check'
+               WHEN l.checked_at IS NULL AND l.reviewed_at IS NULL AND l.reviewed_by IS NULL
+                 AND l.review_history='[]' AND l.result_entered_by='backup-check'
                  AND ((l.items->0->>'value'='52' AND l.report_ref='TEST-BACKUP-0001') OR
-                      (l.result_received AND l.items='[]' AND l.report_ref='TEST-RECOVERY-02')) THEN 'CHECK_PENDING' END,
+                      (l.result_received AND l.items='[]' AND l.report_ref='TEST-RECOVERY-02')) THEN 'REVIEW_PENDING' END,
           l.entrusted_date::text, l.report_date::text, NULL, l.report_ref
         FROM lab_cases l LEFT JOIN patients p ON l.patient_id=p.id
     """).tuples().all()

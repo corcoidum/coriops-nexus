@@ -1272,6 +1272,11 @@ input:focus,select:focus {
   grid-template-columns:repeat(4,minmax(0,1fr));
 }
 
+.lab-receipt {
+  overflow-wrap:anywhere;
+  white-space:normal;
+}
+
 .stage-pill.critical_pending {
   background:#fdecea;
   color:#b33a31;

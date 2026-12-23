@@ -54,10 +54,27 @@ class LabCase:
         return any(item.flag for item in self.record.items)
 
     @property
+    def reviewed(self) -> bool:
+        return self.reviewed_at is not None and bool(self.reviewed_by)
+
+    @property
+    def reported(self) -> bool:
+        # 같은 시각이어도 이번 검토 뒤의 동일 항목 전체 보고만 인정한다.
+        if not self.critical_reported_at or not self.critical_reported_by or not self.review_history:
+            return False
+        last = self.review_history[-1]
+        return last["action"] == "REPORT" and last["items"] == list(self.critical_names)
+
+    @property
     def stage(self) -> str:
         if not self.record.received:
             return "RESULT_PENDING"
-        if self.critical and self.critical_reported_at is None:
+        if not self.reviewed:
+            # 이전 미보고 알림을 이관 때문에 숨기지 않는다.
+            if self.critical and not self.critical_reported_at:
+                return "CRITICAL_PENDING"
+            return "REVIEW_PENDING"
+        if self.critical and not self.reported:
             return "CRITICAL_PENDING"
         return "CHECK_PENDING" if self.checked_at is None else "DONE"
 
