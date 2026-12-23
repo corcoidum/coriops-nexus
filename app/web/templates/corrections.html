@@ -29,6 +29,7 @@
   <ol>{% for event in history %}
     <li>{{ event.created_at.astimezone(kst).strftime('%Y.%m.%d %H:%M:%S') }} · {{ event.actor_label }} · {{ actions[event.action] }} · {{ reasons[event.reason] }} · {{ evidence[event.evidence] }}
       <span class="cell-sub lab-receipt">원접수 v{{ event.source_version }} · 요청 {{ event.id }}</span>
+      <span class="cell-sub">{{ "감사 연결 번호 있음" if event.audit_linked else "감사 연결 미상 · 수기 근거 대조 필요" }}</span>
       {% for flag in event.basis.flags %}{{ reasons[flag] }} {% endfor %}
     </li>
   {% endfor %}</ol>

@@ -52,7 +52,8 @@ def submit(request: Request, domain: Domain, key: UUID, fields: Annotated[dict, 
     path = f"/corrections/{domain}/{key}"
     try:
         service.submit(actor, domain, key, fields,
-                       lambda chart, action: audit(request, "CREATE", "correction_" + action.lower(), [chart]))
+                       lambda chart, action, event: audit(request, "CREATE", "correction_" + action.lower(),
+                                                          [chart], event_id=event))
         return RedirectResponse(path, 303)
     except UserError as error:
         failure = error

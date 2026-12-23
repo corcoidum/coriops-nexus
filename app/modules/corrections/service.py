@@ -4,13 +4,13 @@ from dataclasses import dataclass
 from datetime import date
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import Text, cast, func, select, update
 from sqlalchemy.exc import DBAPIError
 
 from app.kernel.auth import Actor
 from app.kernel.database import connection, transaction
 from app.kernel.form_requests import FormJournal, conflict
-from app.kernel.security_db import form_events
+from app.kernel.security_db import access_logs, form_events
 from app.kernel.web import UserError
 from app.modules.endoscopy_pathology.ledger_db import PostgresStore, exams
 from app.modules.screening_lab.store import PostgresLabStore, lab_cases
@@ -131,8 +131,17 @@ class CorrectionService:
         if not target:
             raise UserError("원접수를 찾을 수 없습니다.", 404)
         column = events.c.lab_id if domain == "lab" else events.c.exam_id
-        history = db.execute(select(events).where(column == key).order_by(events.c.step)).all()
+        history = db.execute(self._history(target.chart).where(column == key).order_by(events.c.step)).all()
         return target, history
+
+    @staticmethod
+    def _history(chart):
+        # 이전 버전은 계정·차트·시각이 같아도 연결 여부를 추정하지 않는다.
+        a, e = access_logs.c, events.c
+        linked = select(a.id).where(a.id == e.id, a.outcome == "OK:" + cast(e.id, Text),
+                                    a.actor_id == e.actor_id, a.subject_ref == chart, a.action == "CREATE",
+                                    a.target_type == "correction_" + func.lower(e.action)).exists()
+        return select(events, linked.label("audit_linked"))
 
     def read(self, domain, key):
         with transaction(self.engine) as db:
@@ -196,4 +205,6 @@ class CorrectionService:
                 evidence=evidence, basis=target.basis, actor_id=actor.staff_id, actor_label=actor.label,
                 created_at=now, updated_at=now))
             form.complete(key)
-            on_saved(target.chart, action)
+            on_saved(target.chart, action, form.key)
+            if not db.execute(self._history(target.chart).where(events.c.id == form.key)).one().audit_linked:
+                raise RuntimeError("CORRECTION_AUDIT_MISSING")

@@ -360,3 +360,51 @@ def test_unbound_and_absent_order_are_not_number_conflicts(logged):
     assert str(key) not in a.get("/corrections").text
     assert send(a, f"/lab/cases/{key}/bind-order", dict(report_ref="TEST-OWN", version=1)).status_code == 303
     assert lab_service.case(key).order_state == "MATCH"
+
+
+def test_new_audit_keys_disambiguate_repeats_and_preserve_old_unlinked_event(logged, parts, clock, monkeypatch):
+    from app.kernel.database import transaction
+    from app.kernel.form_requests import digest
+    from app.modules.corrections.log import events as journal
+
+    a, service = logged
+    key, path = lab(a)
+    # 0010 초기 버전의 추가 전용 행과 키 없는 OK 감사. 기존 행을 갱신하지 않는다.
+    old = form(a, path)
+    request = UUID(old["request_id"])
+    with transaction(service.engine) as db:
+        actor, targets = db.exec_driver_sql("SELECT actor_id, targets FROM form_events WHERE request_id=%s",
+                                            (request,)).one()
+        db.exec_driver_sql("UPDATE lab_cases SET version=2 WHERE id=%s", (key,))
+        db.execute(journal.insert().values(id=request, lab_id=key, source_version=1, step=1, action="CORRECT",
+                   reason="INTAKE", evidence="REGISTER", basis=targets[3], actor_id=actor, actor_label="firstshift",
+                   created_at=clock.now(), updated_at=clock.now()))
+        a.app.state.forms.append(request, actor, "STOP_lab", "DONE", digest({k: [v] for k, v in old.items()}),
+                                 result_id=key)
+        parts[2].record(actor_id=actor, actor_label="firstshift", client_ip="127.0.0.1", action="CREATE",
+                        target_type="correction_correct", subjects=["T-L0101"])
+    saved = events(service)[0]
+    assert "감사 연결 미상" in a.get(path).text and send(a, path, old).status_code == 303
+    for i in range(2):
+        repeat = uuid4()
+        assert auth.lab_intake(a, auth.csrf(a), intake_id=str(repeat), repeat=True).status_code == 303
+        link = f"/corrections/lab/{repeat}"
+        data = form(a, link)
+        with monkeypatch.context() as patch:
+            patch.setattr(parts[2], "record", lambda **kwargs: None)
+            assert send(a, link, data).status_code == 500
+        assert send(a, link, data).status_code == send(a, link, data).status_code == 303
+    with intake.another(clock, "secondshift") as b:
+        takeover = form(b, path, action="TAKEOVER")
+        assert send(b, path, takeover).status_code == 303
+        html = b.get(path).text
+        assert html.count("감사 연결 미상") == html.count("감사 연결 번호 있음") == 1
+    with service.engine.connect() as db:
+        rows = db.exec_driver_sql("""
+            SELECT e.id, e.lab_id, a.outcome FROM correction_events e
+            JOIN access_logs a ON a.id=e.id AND a.actor_id=e.actor_id
+            WHERE a.outcome='OK:'||e.id::text AND a.target_type='correction_'||lower(e.action)
+        """).all()
+        assert len(rows) == len({r.lab_id for r in rows}) == 3 and request not in {r.id for r in rows}
+        assert next(e for e in events(service) if e.id == request) == saved
+        assert parts[2].verify()["ok"]
