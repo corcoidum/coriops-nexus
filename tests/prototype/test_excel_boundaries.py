@@ -326,3 +326,49 @@ def test_count_each_excluded_row_once_while_preserving_multiple_diagnostics(logg
             counts = preview["sheets"][0]["counts"]
             assert (counts["new"], counts["invalid"], preview["issue_total"]) == (1, 2, 4)
             assert COMMIT not in page.text
+
+
+@pytest.mark.parametrize("ledger", ["tissue", "clo"])
+@pytest.mark.parametrize("clue", ["name", "result", "both", "field"])
+@pytest.mark.parametrize("damaged", [True, False])
+def test_foreign_ledger_is_not_a_summary_even_when_required_header_is_damaged(logged, ledger, clue, damaged):
+    tissue = ("Biopsy", BIOPSY_HEADERS, [row("X088", "T-2088")])
+    clo = ("CLO", CLO, [SHORT])
+    normal, other = (tissue, clo) if ledger == "tissue" else (clo, tissue)
+    title, headers, rows = other
+    if clue in ("name", "result"):
+        # 공통 5열만 남겨 장부명과 결과 열을 독립적으로 시험한다.
+        headers = [*CLO[:-1], headers[-1] if ledger == "tissue" else "조직검사결과"]
+        rows = [SHORT]
+    if clue == "field":
+        # 조직 전용 열 또는 CLO 전용 결과 열이 단독으로 남는다.
+        headers = ["결과" if h == "조직검사결과" else h for h in headers]
+    if clue == "name":
+        headers = [*headers[:-1], "결과"]
+    if clue in ("result", "field"):
+        title = "합성월별"
+    if damaged:
+        headers = ["미등록열" if h == "수진자명" else h for h in headers]
+    foreign = (title, headers, rows)
+    for sheets in ((normal, foreign), (foreign, normal)):
+        content = excel(*sheets)
+        blocked(logged, content, ledger)
+        if clue == "both" and damaged:
+            blocked(logged, content, "")
+
+
+@pytest.mark.parametrize("header", ["미등록", None, "removed"])
+@pytest.mark.parametrize("result", ["+", None])
+def test_monthly_damaged_clo_with_or_without_result_never_partially_saves(logged, header, result):
+    good = ("Biopsy", BIOPSY_HEADERS, [row("X001", "T-2011")])
+    headers, record = CLO.copy(), [*SHORT[:-1], result]
+    if header == "removed":
+        headers.pop(2)
+        record.pop(2)
+    else:
+        headers[2] = header
+    for result_header in ("CLO결과", "결과"):
+        headers[-1] = result_header
+        problem = ("합성월별", headers, [record])
+        for sheets in ((good, problem), (problem, good)):
+            blocked(logged, excel(*sheets), "tissue")

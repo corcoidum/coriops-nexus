@@ -318,16 +318,7 @@ class LedgerReader:
                 sheet.unknown_headers.append(f"{get_column_letter(index + 1)}열")
         present = set(columns.values())
         missing = [FIELD_LABELS[f] for f in self.config.required_fields if f not in present]
-        # 제외된 요약 시트는 장부의 오류 목록과 정렬 대상에 섞지 않는다.
-        if missing and optional:
-            return None
-        issues.extend(duplicates)
-        if missing:
-            issues.extend(Issue(sheet.sheet, 0, "MISSING_HEADER", label) for label in missing)
-            sheet.skipped = True
-            return sheet
-        if sheet.skipped:
-            return sheet
+        # 손상된 타 장부를 단순 요약으로 제외하면 다른 시트만 저장될 수 있다.
         # 값이나 결과의 의미를 추정하지 않는다. 일반 별칭과 기존 단축 장부는 유지한다.
         tissue_fields = {"procedure_type", "site", "specimen_count", "sydney"}
         if ((named_kind and named_kind != kind)
@@ -341,6 +332,17 @@ class LedgerReader:
                 issues.append(Issue(sheet.sheet, 0, "WRONG_RESULT_HEADER", result_header))
                 sheet.skipped = True
                 return sheet
+        # 제외된 요약 시트는 장부의 오류 목록과 정렬 대상에 섞지 않는다.
+        ledger_columns = tissue_fields | {"chart_no", "patient_name", "report_ref", "result"}
+        if missing and optional and not named_kind and not present & ledger_columns:
+            return None
+        issues.extend(duplicates)
+        if missing:
+            issues.extend(Issue(sheet.sheet, 0, "MISSING_HEADER", label) for label in missing)
+            sheet.skipped = True
+            return sheet
+        if sheet.skipped:
+            return sheet
         if period:
             expected = ("sex", "result") if kind == "CLO" else (
                 "age", "sex", "procedure_type", "report_ref", "specimen_count", "site", "entrusted_on", "registered_by",
