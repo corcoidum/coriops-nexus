@@ -13,6 +13,7 @@ from io import BytesIO
 from itertools import chain
 from pathlib import Path
 import re
+import unicodedata
 import zipfile
 from xml.etree.ElementTree import ParseError
 
@@ -47,7 +48,7 @@ ISSUE_LABELS = {
     "IDENTITY_MISMATCH": "접수번호는 같지만 환자·검사 정보가 다름(가져오지 않음)",
     "MISSING_HEADER": "첫 행에 필수 열 없음(시트 전체 건너뜀)",
     "UNASSIGNED_SHEET": "장부 또는 머리글 위치 불명 · 원본은 그대로 보존하세요. 별도 사본에서만 시트 종류와 첫 행 머리글을 바로잡고 다시 대조하세요.",
-    "HEADER_VARIANT": "등록되지 않은 열 표기 · 원본 첫 행의 공백과 대소문자를 확인하세요",
+    "HEADER_VARIANT": "등록되지 않은 열 표기 · 원본은 그대로 보존하세요. 별도 사본에서만 첫 행 머리글을 등록된 표기로 바로잡고 다시 대조하세요.",
     "TOO_MANY_ROWS": "행 수 초과(시트 전체 건너뜀)",
     "UNNAMED_COLUMN": "머리글 없는 열에 값이 있음 · 원본 확인 필요",
     "REVIEW_SYDNEY": "위내시경 Sydney 표기 외 특이소견은 원본 수동 확인 필요",
@@ -254,7 +255,11 @@ def _int(value, low: int, high: int) -> int | None:
 
 def _header_key(value: str) -> str:
     """충돌 탐지 전용. 실제 열 배정에는 등록된 별칭만 사용한다."""
-    return "".join(value.split()).casefold()
+    # 분해된 한글 사이의 공백·제어 문자·결합 표식을 먼저 걷어 낸 뒤 한글과 전각을 정규화한다.
+    visible = "".join(ch for ch in value if not ch.isspace()
+                      and unicodedata.category(ch) not in {"Cf", "Mn", "Me"}
+                      and ch not in "\u115f\u1160\u3164\uffa0")  # 한글 채움 문자
+    return unicodedata.normalize("NFKC", visible).casefold()
 
 
 class LedgerReader:

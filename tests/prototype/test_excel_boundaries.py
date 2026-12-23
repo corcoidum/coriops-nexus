@@ -1,6 +1,7 @@
 """합성 XLSX 원본과 직원 화면, 별도 PostgreSQL 조회로 가져오기 경계를 확인한다."""
 
 from io import BytesIO
+import unicodedata
 
 from openpyxl import Workbook
 import pytest
@@ -580,3 +581,77 @@ def test_recheck_only_a_copy_with_safe_error_locations(logged, errors, columns):
             "DATE(", "TODAY(", "#VALUE!", "#REF!", "#N/A", 'name="token"', COMMIT))
         assert not page.context.get("token") and "reference" not in summary
         assert not service._previews and state(service) == before
+
+
+@pytest.mark.parametrize("variant", [
+    unicodedata.normalize("NFD", "CLO결과"), "ＣＬＯ결과", "C\u200bLO결과",
+    unicodedata.normalize("NFD", "ｃＬＯ 결\u2060과"), "CLO\ufeff결과", "CLO결\ufe0f과",
+], ids=["nfd", "wide", "zero-width", "combined", "bom", "variation"])
+def test_unicode_result_variants_are_never_selected_or_discarded(logged, variant):
+    client, service = logged
+    before = state(service)
+    normal = ("Biopsy", BIOPSY_HEADERS, [row("X010", "T-9010")])
+    for headers in (["CLO결과", variant], [variant, "CLO결과"]):
+        for values in (["-", "+"], ["" if name == "CLO결과" else "+" for name in headers]):
+            content = excel(("11월", [*CLO[:-1], *headers], [[*SHORT[:-1], *values]]))
+            blocked(logged, content, "clo")
+            page = upload(client, content, "clo", INSPECT)
+            assert "같은 항목의 열" in page.text and "별도 사본에서만" in page.text
+            assert variant not in page.text and "대조 번호" not in page.text
+    foreign = excel(("Biopsy", [*BIOPSY_HEADERS, variant], [[*row("X010"), "+"]]))
+    for ledger in ("", "tissue"):
+        blocked(logged, foreign, ledger)
+    assert "선택한 장부의 결과 열이 아님" in compare(client, foreign).text
+    single = ("CLO", [*CLO[:-1], variant], [SHORT])
+    for ledger in ("", "clo"):
+        blocked(logged, excel(single), ledger)
+    monthly = excel(("11월", [*CLO[:-1], variant], [SHORT]))
+    for ledger in ("clo", "tissue"):
+        blocked(logged, monthly, ledger)
+    shifted = ("11월", ["합성제목"], [[], [variant], ["+"]])
+    for ledger in ("", "tissue"):
+        blocked(logged, excel(normal, shifted), ledger)
+    assert safety.intake.send(client, COMMIT, dict(token="invalid")).status_code == 410
+    assert not service._previews and state(service) == before
+
+
+@pytest.mark.parametrize("alias", [unicodedata.normalize("NFD", "시행날짜"), "차\u200d트번호",
+                                    "검\u200b체수량", unicodedata.normalize("NFD", "조직검사결과")])
+def test_unicode_aliases_are_only_used_to_detect_conflicts(logged, alias):
+    content = excel(("Biopsy", [*BIOPSY_HEADERS, alias], [[*row("X010"), "합성숨김"]]))
+    blocked(logged, content, "")
+    page = upload(logged[0], content, "tissue", INSPECT)
+    assert "같은 항목의 열" in page.text and "합성숨김" not in page.text and alias not in page.text
+
+
+@pytest.mark.parametrize("ledger", ["tissue", "clo", ""])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_exact_headers_preserve_every_result_and_blank_with_a_summary(logged, ledger, reverse):
+    client, service = logged
+    tissue = ("Biopsy" if not ledger else "11월 조직", BIOPSY_HEADERS, [
+        row("X010", "T-9010"), biopsy_row(DAY, "X011", "T-9011", "합성대조", result="")])
+    clo = ("CLO" if not ledger else "11월 CLO", CLO,
+           [[DAY, f"T-902{i}", "합성대조", "M", result] for i, result in enumerate(["-", "+", ""])])
+    sheets = [("합성요약", ["검사일", "시행날짜"], [[DAY, DAY]])]
+    expected = []
+    if ledger != "clo":
+        sheets.append(tissue)
+        expected.extend([("T-9010", "BIOPSY", "", "H"), ("T-9011", "BIOPSY", None, None)])
+    if ledger != "tissue":
+        sheets.append(clo)
+        expected.extend([("T-9020", "CLO", "-", None), ("T-9021", "CLO", "+", None),
+                         ("T-9022", "CLO", None, None)])
+    content = excel(*(sheets[::-1] if reverse else sheets))
+    for path in (INSPECT, PREVIEW):
+        page = upload(client, content, ledger, path)
+        assert f"읽지 않은 시트: 시트 {len(sheets) if reverse else 1}" in page.text
+        assert page.context["preview"]["new_total"] == len(expected)
+        assert (COMMIT in page.text) == (path == PREVIEW)
+    assert safety.intake.send(client, COMMIT, dict(token=import_token(page))).status_code == 200
+    with service.engine.connect() as db:
+        rows = db.exec_driver_sql(
+            "SELECT p.chart_no, e.kind, r.result_code, r.findings->0->>'code' FROM exams e "
+            "JOIN patients p ON e.patient_id=p.id LEFT JOIN exam_results r ON r.exam_id=e.id ORDER BY p.chart_no"
+        ).all()
+        assert rows == expected
+    assert len(state(service)[-1]) == len(expected)
