@@ -91,7 +91,8 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
 
     def error_page(request: Request, message: str, status_code: int):
         return app.state.templates.TemplateResponse(
-            request=request, name="manual_error.html", context={"message": message}, status_code=status_code)
+            request=request, name="manual_error.html", context={"message": message, "status_code": status_code},
+            status_code=status_code)
 
     @app.middleware("http")
     async def security(request: Request, call_next):
