@@ -1,5 +1,6 @@
 """2A 합성 PostgreSQL. 원자료·미결·폼 완료·감사를 별도 연결에서 대조한다."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 import re
 from uuid import UUID, uuid4
@@ -43,6 +44,53 @@ def lab(client):
     assert auth.ordered_intake(client, auth.csrf(client)).status_code == 303
     [case] = client.app.state.lab_service.snapshot()["cases"]
     return case.id, f"/corrections/lab/{case.id}"
+
+
+def test_upgrade_0009_keeps_completed_intake_and_issued_handoff(logged):
+    a, service = logged
+    data = intake.intake(a, "BIOPSY")
+    location = send(a, intake.REGISTER, data).headers["location"]
+    handoff = intake.handoff(a)
+    config = auth.alembic_config()
+
+    def rows():
+        with service.engine.connect() as db:
+            return [db.exec_driver_sql(f"SELECT to_jsonb(t) FROM {table} t ORDER BY id").all()
+                    for table in ("exams", "specimens", "patients", "form_events", "access_logs")]
+
+    command.downgrade(config, "0009_form_events")
+    try:
+        before = rows()
+        assert all(before)
+    finally:
+        command.upgrade(config, "head")
+    assert rows() == before and events(service) == []
+    assert send(a, intake.REGISTER, data).headers["location"] == location
+    assert send(a, intake.HANDOFF, handoff).status_code == 303
+
+
+@pytest.mark.parametrize("rollback", [True, False])
+def test_pending_commit_prevents_concurrent_check_even_on_rollback(logged, clock, rollback):
+    a, service = logged
+    with intake.another(clock, "secondshift") as b:
+        base, mark, close, before = auth.ready_for_re_review(a, b, a.app, service.engine, reported=False)
+        path = f"/corrections/lab/{before[0].id}"
+        data = dict(form(a, path), csrf_token=mark["csrf_token"])
+        with auth.delayed_review_rollback(service.engine, "correction_correct", rollback), ThreadPoolExecutor(2) as pool:
+            with service.engine.begin() as gate:
+                first = auth.wait_for_review_commit(gate, pool, a, path, data, "")
+                second = pool.submit(b.post, base + "check", data=close, follow_redirects=False)
+                assert second.result(timeout=3).status_code == 409 and not first.done()
+                assert events(service) == []
+            result = first.result(timeout=10)
+        if rollback:
+            assert result.status_code == 500 and events(service) == []
+            assert a.app.state.lab_service.case(before[0].id) == before[0]
+            assert send(a, path, data).status_code == 303
+        else:
+            assert result.status_code == 303
+        assert send(b, base + "check", {"version": 4}).status_code == 409
+        assert len(events(service)) == 1 and not any(r.target_type == "lab_check" for r in auth.logs(service.engine))
 
 
 def test_late_mismatch_detected_without_submit_and_rollback_recovery(logged):
