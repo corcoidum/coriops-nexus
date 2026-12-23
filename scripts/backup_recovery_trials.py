@@ -96,7 +96,7 @@ def lab_trials(app, reader, context):
 
     with lab_client(app, clock, "lab-resume") as post:
         before = signatures(reader)
-        for suffix, version in (("3105", 6), ("3106", 5)):
+        for suffix, version in (("3105", 6), ("3106", 8)):
             path = "/lab/cases/00000000-0000-0000-0000-00000000" + suffix
             post(path + "/check", 409, version=version)
             if signatures(reader) != before:
@@ -117,6 +117,12 @@ def lab_trials(app, reader, context):
         if signatures(reader) != before:
             raise RuntimeError("INTERRUPTED_REVIEW_CHANGED_DATA")
         post(pending + "/mark-critical", version=5, critical_items=["AST", "Hb"])
+        held = "/lab/cases/00000000-0000-0000-0000-000000003106"
+        post(held + "/report-critical", version=8, reported_items=["AST", "Hb"])
+        reported = signatures(reader)
+        post(held + "/check", 409, version=9)
+        if signatures(reader) != reported:
+            raise RuntimeError("REPORTED_HOLD_CHANGED_DATA")
         for suffix, version in (("3101", 3), ("3102", 4), ("3103", 6), ("3104", 6)):
             path = "/lab/cases/00000000-0000-0000-0000-00000000" + suffix
             if suffix != "3102":
@@ -128,7 +134,7 @@ def lab_trials(app, reader, context):
     check_lab_app(app, clock, closed=True)
     after = signatures(reader)
     if ({name for name in before if before[name] != after[name]} != {"lab_cases", "access_logs"}
-            or after["access_logs"][0] != before["access_logs"][0] + 8
+            or after["access_logs"][0] != before["access_logs"][0] + 9
             or compare(AccessLogger(reader), context["anchor"]) != "APPENDED"):
         raise RuntimeError("LAB_RECOVERY_CHAIN_MISMATCH")
 

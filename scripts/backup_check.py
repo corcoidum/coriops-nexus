@@ -12,6 +12,7 @@ from app.modules.endoscopy_pathology.ledger_db import PostgresStore
 from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
 from app.modules.screening_lab.dashboard import LabDashboardService
 from app.modules.screening_lab.store import PostgresLabStore
+from scripts.backup_corrections import negative_controls, read_rows, verify_rows
 from scripts.backup_lab_check import check_lab_app, check_lab_sql
 from scripts.backup_seed import FixedClock
 from scripts.prepare_db import TABLES
@@ -34,7 +35,7 @@ ORIGINAL = (
     ("LAB", "T-3103", "2026-11-05", "CRITICAL_PENDING", None, "2026-11-05", None, "TEST-LAB-03"),
     ("LAB", "T-3104", "2026-11-05", "REVIEW_PENDING", None, "2026-11-05", None, "TEST-LAB-04"),
     ("LAB", "T-3105", "2026-11-05", "HOLD", None, "2026-11-05", None, "TEST-LAB-05"),
-    ("LAB", "T-3106", "2026-11-05", "HOLD", None, "2026-11-05", None, "TEST-LAB-06"),
+    ("LAB", "T-3106", "2026-11-05", "CRITICAL_PENDING", None, "2026-11-05", None, "TEST-LAB-06"),
 )
 
 
@@ -58,19 +59,13 @@ def check_corrections(rows):
 
 def database_rows(db):
     check_lab_sql(db)
+    verify_rows(read_rows(db))
     check_corrections(db.exec_driver_sql("""
         SELECT e.step, e.source_version, e.action, e.evidence, s.username
         FROM correction_events e JOIN staff s ON s.id=e.actor_id AND e.actor_label=s.username
         JOIN lab_cases l ON l.id=e.lab_id AND l.version=4 AND NOT l.result_received AND l.items='[]'
         JOIN patients p ON p.id=l.patient_id AND p.chart_no='T-3001'
-        JOIN form_events d ON d.request_id=e.id AND d.actor_id=e.actor_id AND d.result_id=l.id
-             AND d.phase='DONE' AND d.operation='STOP_lab' AND length(d.fingerprint)=64
-        JOIN form_events i ON i.request_id=e.id AND i.phase='ISSUED' AND i.actor_id=e.actor_id
-             AND i.operation=d.operation AND i.targets->>0=l.id::text AND i.targets->3=e.basis
-        JOIN access_logs a ON a.actor_id=e.actor_id AND a.subject_ref=p.chart_no AND a.outcome='OK'
-             AND a.action='CREATE' AND a.target_type='correction_'||lower(e.action)
-        WHERE e.reason='DUPLICATE' AND e.basis->>'order'='ABSENT' AND e.basis->>'received'='false'
-          AND e.created_at='2026-11-05T01:05:00Z' AND a.at=e.created_at ORDER BY e.step
+        WHERE e.reason='DUPLICATE' ORDER BY e.step
     """))
     check_handoffs(db.exec_driver_sql("""
         SELECT h.case_count, h.specimen_count, count(s.exam_id), sum(s.specimen_count)
@@ -79,7 +74,7 @@ def database_rows(db):
     # 합성 사례의 단계 근거를 원표에서 직접 읽는다. 앱의 단계 함수와 공유하지 않는다.
     return db.exec_driver_sql("""
         SELECT e.kind, p.chart_no, e.exam_date::text,
-          CASE WHEN e.kind='BIOPSY' AND s.handoff_id IS NULL THEN 'HANDOFF_PENDING'
+          CASE WHEN e.kind='BIOPSY' AND s.entrusted_on IS NULL THEN 'HANDOFF_PENDING'
                WHEN r.id IS NULL THEN 'RESULT_PENDING'
                WHEN e.kind='CLO' AND r.result_code='+' THEN 'CLOSED' END,
           s.entrusted_on::text, r.reported_on::text, CASE WHEN e.kind='BIOPSY' THEN s.specimen_count END, NULL
@@ -87,7 +82,9 @@ def database_rows(db):
         LEFT JOIN exam_results r ON r.exam_id=e.id
         UNION ALL
         SELECT 'LAB', p.chart_no, l.received_date::text,
-          CASE WHEN EXISTS(SELECT FROM correction_events WHERE lab_id=l.id) THEN 'HOLD'
+          CASE WHEN l.reviewed_at IS NOT NULL AND l.critical_marked_at IS NOT NULL
+                    AND l.critical_reported_at IS NULL THEN 'CRITICAL_PENDING'
+               WHEN EXISTS(SELECT FROM correction_events WHERE lab_id=l.id) THEN 'HOLD'
                WHEN EXISTS(SELECT FROM lab_holds WHERE case_id=l.id) THEN 'HOLD'
                WHEN NOT l.result_received AND l.items='[]' THEN 'RESULT_PENDING'
                WHEN l.checked_at IS NULL AND l.review_history->-1->>'action'='REVIEW_STARTED'
@@ -235,7 +232,9 @@ def snapshot(db):
     """).all()
     if set(grants) != {(table, "nexus_backup", "SELECT", "NO") for table in tables}:
         raise ValueError("BACKUP_GRANT_MISMATCH")
-    return {"counts": dict(Counter(row[0] for row in rows)), "tables": tables, "owners": owners,
+    evidence = read_rows(db)
+    return {"correction_events_verified": verify_rows(evidence), "correction_negative_controls": negative_controls(evidence),
+            "counts": dict(Counter(row[0] for row in rows)), "tables": tables, "owners": owners,
             "fk": [tuple(row) for row in foreign_keys]}
 
 

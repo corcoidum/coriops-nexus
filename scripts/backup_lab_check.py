@@ -22,7 +22,7 @@ RECEIPTS = {
     "T-3103": ("3103", "TEST-LAB-03", ["AST"], 6, "CRITICAL_PENDING"),
     "T-3104": ("3104", "TEST-LAB-04", ["AST"], 5, "REVIEW_PENDING"),
     "T-3105": ("3105", "TEST-LAB-05", ["Hb"], 6, "HOLD"),
-    "T-3106": ("3106", "TEST-LAB-06", ["Hb"], 5, "HOLD"),
+    "T-3106": ("3106", "TEST-LAB-06", ["Hb"], 8, "CRITICAL_PENDING"),
 }
 
 
@@ -61,6 +61,17 @@ def expected(chart, closed=False):
             checked_by, checked_at = report, at(4)
             audit.append((at(4), report, "UPDATE", "lab_check", None, "OK"))
         audit.append((at(4), review, "CREATE", "lab_hold", None, "OK"))
+        if chart == "T-3106":
+            selected, marked_at = ["AST", "Hb"], at(4)
+            event("REVIEW_STARTED", selected, review, 4, 6)
+            event("REVIEW", selected, review, 4, 7)
+            reported_by, reported_at = "", None
+            audit.append((at(5), review, "VIEW", "correction_entry", None, "OK"))
+            audit.append((at(5), review, "CREATE", "correction_correct", None,
+                          "OK:00000000-0000-4000-8000-000000000004"))
+            if closed:
+                version, stage, reported_by, reported_at = 9, "HOLD", resume, at(6)
+                event("REPORT", selected, resume, 6, version)
     elif closed:
         checked_by, checked_at = resume, at(6)
         if chart != "T-3102":
@@ -81,7 +92,8 @@ def expected(chart, closed=False):
                critical_reported_by=reported_by, critical_reported_at=reported_at, review_history=history,
                checked_by=checked_by, checked_at=checked_at, version=version, stage=stage,
                hold_reason=hold_reason, held_at=at(4) if hold_reason else None,
-               held_by=review if hold_reason else None, hold_version=version if hold_reason else None)
+               held_by=review if hold_reason else None, hold_version={"T-3105": 6, "T-3106": 5}.get(chart),
+               correction_pending=chart == "T-3106")
     return row, audit
 
 
@@ -110,7 +122,11 @@ def check_lab_sql(db, closed=False):
                    l.items, l.reviewed_by, l.reviewed_at, l.critical_marked_by, l.critical_marked_at,
                    l.critical_reported_by, l.critical_reported_at, l.review_history, l.checked_by, l.checked_at,
                    h.reason AS hold_reason, h.created_at AS held_at, h.held_by, h.case_version AS hold_version,
-                   l.version, CASE WHEN h.id IS NOT NULL THEN 'HOLD' WHEN l.checked_at IS NOT NULL THEN 'DONE'
+                   EXISTS(SELECT FROM correction_events WHERE lab_id=l.id) AS correction_pending,
+                   l.version, CASE WHEN l.critical_reported_at IS NULL AND l.reviewed_at IS NOT NULL
+                                        AND l.critical_marked_at IS NOT NULL THEN 'CRITICAL_PENDING'
+                       WHEN h.id IS NOT NULL OR EXISTS(SELECT FROM correction_events WHERE lab_id=l.id) THEN 'HOLD'
+                       WHEN l.checked_at IS NOT NULL THEN 'DONE'
                        WHEN l.review_history->-1->>'action'='REVIEW_STARTED' THEN 'REVIEW_PENDING'
                        WHEN l.critical_reported_at IS NULL THEN 'CRITICAL_PENDING' ELSE 'CHECK_PENDING' END AS stage
             FROM lab_cases l JOIN patients p ON l.patient_id=p.id
@@ -146,7 +162,7 @@ def check_lab_app(engine, clock, closed=False):
             raise ValueError("LAB_ORDER_MISMATCH")
         fields = ("id", "registered_by", "result_entered_by", "result_entered_at", "reviewed_by", "reviewed_at",
                   "critical_marked_by", "critical_marked_at", "critical_reported_by", "critical_reported_at",
-                  "checked_by", "checked_at", "version", "stage")
+                  "checked_by", "checked_at", "version", "stage", "correction_pending")
         row = {key: getattr(case, key) for key in fields}
         hold = case.hold
         row.update(hold_reason=hold and hold.reason, held_at=hold and hold.at,
@@ -160,6 +176,6 @@ def check_lab_app(engine, clock, closed=False):
             raise ValueError("LAB_AUDIT_MISMATCH")
         audit = [(r.at, r.actor_label, r.action, r.target_type, r.detail_count, r.outcome) for r in reversed(logs)]
         check_receipt(chart, row, audit, closed)
-    if lab.alert_counts() != dict(critical=0 if closed else 2, holds=2, unreported_reviews=0,
+    if lab.alert_counts() != dict(critical=0 if closed else 3, holds=2, unreported_reviews=0,
                                   other_reviews=0 if closed else 1):
         raise ValueError("LAB_ALERT_MISMATCH")

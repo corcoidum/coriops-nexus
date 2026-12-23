@@ -254,8 +254,26 @@ def test_missing_hold_evidence_is_not_accepted(chart, key):
     from scripts.backup_lab_check import check_receipt, expected
 
     row, audit = expected(chart)
-    assert expected(chart, closed=True) == (row, audit)
+    later, later_audit = expected(chart, closed=True)
+    if chart == "T-3106":
+        assert later[key] == row[key] and row["stage"] == "CRITICAL_PENDING" and later["stage"] == "HOLD"
+        assert row["correction_pending"] and later["correction_pending"] and later_audit[:-1] == audit
+    else:
+        assert (later, later_audit) == (row, audit)
     with pytest.raises(ValueError, match="LAB_REVIEW_MISMATCH"):
         check_receipt(chart, {**row, key: None}, audit)
     with pytest.raises(ValueError, match="LAB_AUDIT_MISMATCH"):
         check_receipt(chart, row, audit[:-1])
+
+
+def test_correction_register_rejects_swapped_and_extra_rows():
+    from scripts.backup_corrections import expected_rows, negative_controls, verify_rows
+
+    rows = expected_rows()
+    assert verify_rows(list(reversed(rows))) == 4
+    assert negative_controls(rows) == 9
+    for index in range(len(rows)):
+        with pytest.raises(ValueError, match="CORRECTION_KEY_MISMATCH"):
+            verify_rows(rows[:index] + rows[index + 1:])
+        with pytest.raises(ValueError, match="CORRECTION_KEY_MISMATCH"):
+            verify_rows(rows + [rows[index]])

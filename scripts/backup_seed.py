@@ -7,6 +7,7 @@ import secrets
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from uuid import UUID, uuid4
 
 from sqlalchemy import create_engine, text
 
@@ -57,10 +58,14 @@ def lab_client(engine, clock, username):
         requests = [client.get("/lab?new=1").text.split('name="request_id" value="')[1].split('"')[0]
                     for _ in REVIEW_NUMBERS] if username == "lab-review" else []
 
-        def post(path, expected=303, **fields):
+        def post(path, expected=303, *, request_key=None, **fields):
             if path.startswith("/corrections/"):
-                page = client.get(path).text
+                # 독립 대장의 합성 발급 번호만 고정한다. 저장·감사·검증은 실제 앱을 거친다.
+                with patch("app.kernel.form_requests.uuid4", side_effect=[UUID(request_key), uuid4()]):
+                    page = client.get(path).text
                 fields["request_id"] = page.split('name="request_id" value="')[1].split('"')[0]
+                if fields["request_id"] != request_key:
+                    raise RuntimeError("REQUEST_KEY_MISMATCH")
             if path == "/lab/cases":
                 fields["request_id"] = requests.pop()
             if client.post(path, data={"csrf_token": token, **fields}).status_code != expected:
@@ -100,6 +105,7 @@ def seed_reviews(engine, clock):
         report(paths[5] + "/check", version=4)
         review(paths[5] + "/hold", version=5, reason="LATE_REPLY", confirmed="1")
         review(paths[6] + "/hold", version=4, reason="CORRECTION", confirmed="1")
+        review(paths[6] + "/mark-critical", version=5, critical_items=["AST", "Hb"])
         review(paths[3] + "/mark-critical", version=4, critical_items=["AST", "Hb"])
         # 네 번째는 시작 커밋 뒤 확정 진입 시점의 중단만 모의한다. 시작과 감사는 실제 DB에 남는다.
         with patch.object(LabDashboardService, "mark_critical", side_effect=RuntimeError("SYNTHETIC_STOP")) as stop:
@@ -111,9 +117,15 @@ def seed_reviews(engine, clock):
             """).scalar_one()
         path = f"/corrections/lab/{key}"
         clock.minute = 5
-        review(path, version=1, action="CANCEL", reason="DUPLICATE", evidence="REGISTER", confirmed="1")
-        report(path, version=2, action="TAKEOVER", reason="DUPLICATE", evidence="STOP", confirmed="1")
-        report(path, version=3, action="RECHECK", reason="DUPLICATE", evidence="ORDER", confirmed="1")
+        review(path, request_key="00000000-0000-4000-8000-000000000001",
+               version=1, action="CANCEL", reason="DUPLICATE", evidence="REGISTER", confirmed="1")
+        report(path, request_key="00000000-0000-4000-8000-000000000002",
+               version=2, action="TAKEOVER", reason="DUPLICATE", evidence="STOP", confirmed="1")
+        report(path, request_key="00000000-0000-4000-8000-000000000003",
+               version=3, action="RECHECK", reason="DUPLICATE", evidence="ORDER", confirmed="1")
+        review("/corrections/lab/00000000-0000-0000-0000-000000003106",
+               request_key="00000000-0000-4000-8000-000000000004",
+               version=7, action="CORRECT", reason="HOLD", evidence="REPORT", confirmed="1")
 
 
 def seed_legacy():
@@ -166,7 +178,8 @@ def seed_ledgers():
             service.receive(clo, "", "+", "")
             lab = LabDashboardService(clock=clock, store=PostgresLabStore(engine))
             lab.register(chart_no="T-3001", patient_name="합성혈액가", received_date=october,
-                         exam_kinds=["일반검진6종"], registered_by="backup-check")
+                         exam_kinds=["일반검진6종"], registered_by="backup-check",
+                         intake_id=UUID("00000000-0000-0000-0000-000000003001"))
             AccessLogger(engine, clock).record(actor_id=staff, actor_label="backup-check", client_ip="local",
                 action="CREATE", target_type="backup_rehearsal", subjects=["T-1001", "T-1002", "T-2001", "T-2002", "T-3001"])
         service.export(actor_id=staff)
