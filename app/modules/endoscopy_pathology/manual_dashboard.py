@@ -855,6 +855,25 @@ class ManualDashboardService:
             conflicts[key] = ", ".join(sorted(fields))
         return conflicts
 
+    @staticmethod
+    def _mixed_keys(parsed: ParsedWorkbook) -> set[tuple]:
+        """번호가 다 있거나 검사종류로 구분되는 반복은 허용한다. 빈칸을 회차 근거로 쓰지 않는다."""
+        groups = defaultdict(list)
+        for sheet in parsed.sheets:
+            for draft in sheet.rows:
+                groups[draft.kind, draft.chart_no, draft.exam_date].append(draft)
+        mixed = set()
+        for rows in groups.values():
+            blanks = {row.procedure_type for row in rows if not row.report_ref}
+            for row in rows:
+                for procedure in blanks:
+                    if procedure and row.procedure_type and procedure != row.procedure_type:
+                        continue
+                    if row.report_ref or procedure != row.procedure_type:
+                        mixed.add(row.key)
+                        mixed.add((row.kind, row.chart_no, row.exam_date, procedure))
+        return mixed
+
     def _classify(self, parsed: ParsedWorkbook, existing: list[LedgerEntry], *,
                   reconcile: bool = False) -> tuple[dict, list[RowDraft]]:
         by_ref = {(e.kind, e.report_ref): e for e in existing if e.report_ref}
@@ -869,7 +888,8 @@ class ManualDashboardService:
         matched: set[UUID] = set()
         pending: set[UUID] = set()
         pairs: list[tuple[RowDraft, LedgerEntry, dict]] = []
-        duplicates = self._duplicate_fields(parsed) if reconcile else {}
+        duplicates = self._duplicate_fields(parsed)
+        mixed = set() if reconcile else self._mixed_keys(parsed)
         review_rows = {(i.sheet, i.row) for i in issues if i.row}
         name_conflicts = {(i.sheet, i.row) for i in issues if i.code == "NAME_MISMATCH"}
         result_reviews = {(i.sheet, i.row) for i in issues if i.code in ("REVIEW_SYDNEY", "REVIEW_RESULT")}
@@ -880,18 +900,20 @@ class ManualDashboardService:
                     "REQUIRED_MISSING", "INVALID_REQUIRED", "NAME_MISMATCH", "UNREADABLE_CELL")),
                 "errors": sum(issue_counts[sheet.sheet, code] for code in (
                     "INVALID_REQUIRED", "INVALID_VALUE", "UNREADABLE_CELL", "UNNAMED_COLUMN")),
-                "duplicates": issue_counts[sheet.sheet, "DUPLICATE_IN_FILE"],
+                "duplicates": 0,
                 "outside": issue_counts[sheet.sheet, "OUTSIDE"],
             }
-            if not reconcile:
-                matched.clear()
             for draft in sheet.rows:
                 # 중복은 첫 행도 보류한다. 연결된 DB 건을 엑셀 누락으로 중복 집계하지 않는다.
                 duplicate = draft.key in duplicates
                 if duplicate:
                     issues.append(Issue(sheet.sheet, draft.row, "DUPLICATE_REVIEW", duplicates[draft.key]))
                     counts["duplicates"] += 1
-                review = reconcile and (duplicate or (sheet.sheet, draft.row) in review_rows)
+                if draft.key in mixed:
+                    issues.append(Issue(sheet.sheet, draft.row, "MIXED_IDENTITY"))
+                    counts["invalid"] += 1
+                    continue
+                review = duplicate or (reconcile and (sheet.sheet, draft.row) in review_rows)
                 if (sheet.sheet, draft.row) in name_conflicts:
                     continue
                 if draft.chart_no in names and names[draft.chart_no] != draft.patient_name:
@@ -910,11 +932,15 @@ class ManualDashboardService:
                                   if (not draft.procedure_type or not e.procedure_type
                                       or e.procedure_type == draft.procedure_type)
                                   and (not e.report_ref or not draft.report_ref)]
-                    if reconcile and len(candidates) > 1:
+                    if len(candidates) > 1:
                         issues.append(Issue(sheet.sheet, draft.row, "AMBIGUOUS"))
                         counts["invalid"] += 1
                         continue
-                    match = next((e for e in candidates if reconcile or e.id not in matched), None)
+                    match = candidates[0] if candidates else None
+                if not reconcile and match and match.correction_pending:
+                    issues.append(Issue(sheet.sheet, draft.row, "PENDING_CORRECTION"))
+                    counts["invalid"] += 1
+                    continue
                 if review:
                     if match is not None:
                         pending.add(match.id)
@@ -923,8 +949,6 @@ class ManualDashboardService:
                     counts["new"] += 1
                     new_rows.append(draft)
                     continue
-                if not reconcile:
-                    matched.add(match.id)  # 가져오기 미리보기는 기존처럼 시트 안에서 즉시 배정한다.
                 pairs.append((draft, match, counts))
             if reconcile:
                 review_count = sum((sheet.sheet, d.row) in result_reviews for d in sheet.rows)
@@ -933,14 +957,14 @@ class ManualDashboardService:
             sheets.append({"kind": sheet.kind, "sheet": sheet.sheet, "counts": counts, "skipped": sheet.skipped,
                            "ignored_headers": sheet.ignored_headers, "unknown_headers": sheet.unknown_headers,
                            "review": review_count})
-        # 대조는 모든 시트의 보류 건을 먼저 정한다. 번호 없는 행도 보류된 DB 건을 쓸 수 없다.
+        # 번호가 다른 여러 행이 하나의 무번호 원접수에 걸려도 첫 행을 임의 배정하지 않는다.
+        hits = Counter(match.id for _, match, _ in pairs)
         for draft, match, counts in pairs:
-            if reconcile:
-                if match.id in pending or match.id in matched:
-                    issues.append(Issue(draft.sheet, draft.row, "AMBIGUOUS"))
-                    counts["invalid"] += 1
-                    continue
-                matched.add(match.id)
+            if match.id in pending or match.id in matched or (not reconcile and hits[match.id] > 1):
+                issues.append(Issue(draft.sheet, draft.row, "AMBIGUOUS"))
+                counts["invalid"] += 1
+                continue
+            matched.add(match.id)
             fields = self._diff(draft, match, reconcile=reconcile)
             if fields:
                 counts["different"] += 1
@@ -953,7 +977,7 @@ class ManualDashboardService:
                        for e in existing if e.id not in matched and e.id not in pending]
         sheet_order = {s.sheet: index for index, s in enumerate(parsed.sheets)}
         summary = {
-            "sheets": sheets, "other_sheets": parsed.other_sheets,
+            "sheets": sheets, "other_sheets": parsed.other_sheets, "blocked": bool(issues),
             "issues": sorted(issues, key=lambda i: (sheet_order[i.sheet], i.row))[:PREVIEW_LIST_MAX], "issue_total": len(issues),
             "differences": differences[:PREVIEW_LIST_MAX], "difference_total": len(differences),
             "missing": missing[:PREVIEW_LIST_MAX], "missing_total": len(missing), "new_total": len(new_rows),
@@ -1031,6 +1055,8 @@ class ManualDashboardService:
         with self._lock:
             preview = self._current_preview(token)
             self._preview = None
+            if preview.summary["blocked"]:
+                raise DashboardError("파일 전체 저장을 보류했습니다. 원접수와 다시 대조하세요.", 409)
             if not preview.new_rows:
                 raise DashboardError("새로 저장할 행이 없습니다.", 422)
             digest = sha256(json.dumps(sorted(d.normalized() for d in preview.new_rows), default=str,

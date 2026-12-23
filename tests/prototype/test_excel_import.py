@@ -174,8 +174,8 @@ def test_invalid_rows_are_excluded_with_row_numbers_only(service):
     codes = [(i.row, i.code, i.column) for i in summary["issues"]]
     assert (2, "REQUIRED_MISSING", "차트번호") in codes
     assert (3, "INVALID_REQUIRED", "검사일") in codes
-    assert (5, "DUPLICATE_IN_FILE", "") in codes
-    assert summary["new_total"] == 1
+    assert (4, "DUPLICATE_REVIEW", "") in codes and (5, "DUPLICATE_REVIEW", "") in codes
+    assert summary["new_total"] == 0 and summary["blocked"]
     assert "이름만" not in repr(summary["issues"])
 
 
@@ -522,3 +522,46 @@ def test_unnamed_column_reports_location_only_and_blank_padding_is_allowed(servi
         assert "머리글 없는 열" in page and "대조 미완료" in page and "동일 0건" in page
         assert "합성숨김표식" not in page and "비교 항목 일치" not in page
     assert service._store.entries() == before
+
+
+@pytest.mark.parametrize("change", ["same", "name", "blank", "procedure", "formula"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_import_holds_whole_book_when_an_identity_is_unclear(service, change, reverse):
+    row = biopsy_row(DAY, "T-8301", "T-8301", "합성한건")
+    other = row.copy()
+    if change == "name":
+        other[3] = "합성충돌"
+    if change in ("blank", "procedure"):
+        other[1] = ""
+    if change == "procedure":
+        row[1], other[8] = "", ""
+    if change == "formula":
+        other[1] = "=1+1"
+    unrelated = biopsy_row(DAY, "T-8302", "T-8302", "합성다른건")
+    sheets = [[row], [other, unrelated]]
+    book = period_book("tissue", *(reversed(sheets) if reverse else sheets))
+    token = service.preview_import(book, "tissue")
+    summary = service.preview(token)
+    assert summary["blocked"] and summary["issue_total"] >= 1
+    if change != "formula":
+        assert summary["new_total"] == 1 and summary["issue_total"] >= 2
+    with pytest.raises(DashboardError) as error:
+        service.commit_import(token)
+    assert error.value.status_code == 409 and not service._store.entries() and not service._store.imports()
+
+
+def test_distinct_numbered_repeats_and_one_numberless_candidate(service):
+    rows = [biopsy_row(DAY, ref, "T-8303", "합성반복") for ref in ("T-8331", "T-8332")]
+    book = period_book("tissue", rows)
+    assert service.commit_import(service.preview_import(book, "tissue")) == 2
+    blank = rows[0].copy()
+    blank[1] = ""
+    summary = service.preview(service.preview_import(period_book("tissue", [blank]), "tissue"))
+    assert summary["blocked"] and summary["new_total"] == 0
+    assert summary["issues"][0].code == "AMBIGUOUS"
+    service.register("BIOPSY", "T-8304", "합성반복", DAY, procedure_type="stomach", specimen_count="1")
+    for row in rows:
+        row[2], row[1] = "T-8304", row[1] + "B"
+    summary = service.preview(service.preview_import(period_book("tissue", rows), "tissue"))
+    assert summary["blocked"] and summary["new_total"] == 0
+    assert [i.code for i in summary["issues"]] == ["AMBIGUOUS", "AMBIGUOUS"]

@@ -56,7 +56,8 @@ ISSUE_LABELS = {
     "OTHER_LEDGER": "선택한 장부와 열 구성이 다름",
     "INCOMPLETE_HEADER": "대조할 열 없음",
     "AMBIGUOUS": "DB 후보가 여러 개이거나 이미 대조·보류된 건 · 원본 확인 필요",
-    "DUPLICATE_IN_FILE": "파일 안 중복 행(첫 행만 사용)",
+    "MIXED_IDENTITY": "번호 또는 검사종류가 비어 별도 회차인지 불명확함",
+    "PENDING_CORRECTION": "정정·취소 미결 · 원접수와 대조 필요",
 }
 
 
@@ -173,7 +174,8 @@ class RowDraft:
 
     @property
     def key(self) -> tuple:
-        return (self.report_ref,) if self.report_ref else (self.chart_no, self.exam_date, self.procedure_type)
+        return (self.kind, self.report_ref) if self.report_ref else (
+            self.kind, self.chart_no, self.exam_date, self.procedure_type)
 
     def normalized(self) -> tuple:
         """가져오기 digest용. 행 위치·시트 이름은 넣지 않는다."""
@@ -248,7 +250,7 @@ class LedgerReader:
         """kind를 주면 시트 이름과 관계없이 모든 시트를 그 종류로 읽는다(장부별 파일, A27).
         기간 대조는 다른 장부로 명시된 시트를 빼고, 필수 열이 없는 시트도 오류로 보고한다."""
         try:
-            workbook = load_workbook(BytesIO(data), read_only=True, data_only=period is None)
+            workbook = load_workbook(BytesIO(data), read_only=True, data_only=False)
         except (zipfile.BadZipFile, KeyError, OSError, ValueError, TypeError, ParseError, EOFError):
             raise WorkbookError("엑셀(.xlsx) 파일을 읽을 수 없습니다. 암호가 걸려 있으면 해제한 사본을 올려 주세요.") from None
         sheet_kinds = {name.casefold(): kind for kind, meta in self.config.kinds.items() for name in meta["sheet_names"]}
@@ -279,15 +281,14 @@ class LedgerReader:
             if kind:
                 raise WorkbookError("필수 열(검사일·차트번호·수진자명)이 있는 시트를 찾지 못했습니다. 첫 줄의 열 이름을 확인해 주세요.")
             raise WorkbookError("Biopsy·CLO·Stool 시트를 찾지 못했습니다. 시트 이름을 확인하거나 장부 종류를 골라 주세요.")
-        self._check_names_in_file(result, keep_conflicts=period is not None)
+        self._check_names_in_file(result)
         return result
 
     def _read_sheet(self, worksheet, label: str, kind: str, today: date, issues: list[Issue],
                     optional: bool = False, period: tuple[date, date] | None = None) -> SheetResult | None:
         sheet = SheetResult(kind=kind, sheet=label)
-        if period:
-            # 작성 도구가 누락·축소한 시트 범위 때문에 실제 행을 놓치지 않는다.
-            worksheet.reset_dimensions()
+        # 작성 도구가 누락·축소한 시트 범위 때문에 실제 행을 놓치지 않는다.
+        worksheet.reset_dimensions()
         rows = worksheet.iter_rows()
         header = [_text(cell.value) for cell in next(rows, ())]
         mapping = self.config.header_to_field()
@@ -298,7 +299,7 @@ class LedgerReader:
             if name in self.config.ignored_headers:
                 sheet.ignored_headers.append(name)
             elif name in mapping:
-                if period and mapping[name] in columns.values():
+                if mapping[name] in columns.values():
                     issues.append(Issue(sheet.sheet, 0, "DUPLICATE_HEADER", FIELD_LABELS[mapping[name]]))
                     sheet.skipped = True
                 columns[index] = mapping[name]
@@ -330,7 +331,6 @@ class LedgerReader:
                 "handed_by", "received_by", "reported_on", "result", "sydney")
             issues.extend(Issue(sheet.sheet, 0, "INCOMPLETE_HEADER", FIELD_LABELS[f])
                           for f in expected if f not in present)
-        seen: set[tuple] = set()
         for row_no, values in enumerate(rows, start=2):
             if row_no - 1 > self.config.max_rows_per_sheet:
                 issues.append(Issue(sheet.sheet, 0, "TOO_MANY_ROWS"))
@@ -341,7 +341,7 @@ class LedgerReader:
             for index, cell in enumerate(values):
                 if (index >= len(header) or not header[index]) and _text(cell.value):
                     issues.append(Issue(sheet.sheet, row_no, "UNNAMED_COLUMN", f"{get_column_letter(index + 1)}열"))
-            if period and any(values[i].data_type in ("f", "e") for i in columns if i < len(values)):
+            if any(values[i].data_type in ("f", "e") for i in columns if i < len(values)):
                 issues.append(Issue(sheet.sheet, row_no, "UNREADABLE_CELL"))
                 continue
             cells = {name: values[index].value for index, name in columns.items() if index < len(values)}
@@ -352,12 +352,7 @@ class LedgerReader:
                 continue
             if period and (draft.review_codes or any(not f.registered for f in draft.findings)):
                 issues.append(Issue(sheet.sheet, row_no, "REVIEW_RESULT"))
-            # 기간 대조는 시트를 모두 읽은 뒤 원본·정정본을 함께 보류한다.
-            if not period:
-                if draft.key in seen:
-                    issues.append(Issue(sheet.sheet, row_no, "DUPLICATE_IN_FILE"))
-                    continue
-                seen.add(draft.key)
+            # 첫 행도 채택하지 않고 모든 시트를 모은 뒤 회차를 대조한다.
             sheet.rows.append(draft)
         return sheet
 
@@ -463,7 +458,7 @@ class LedgerReader:
             draft.entrusted_on = draft.exam_date
         return draft
 
-    def _check_names_in_file(self, parsed: ParsedWorkbook, *, keep_conflicts: bool) -> None:
+    def _check_names_in_file(self, parsed: ParsedWorkbook) -> None:
         names: dict[str, set[str]] = {}
         for sheet in parsed.sheets:
             for draft in sheet.rows:
@@ -472,8 +467,6 @@ class LedgerReader:
         for sheet in parsed.sheets:
             for draft in [d for d in sheet.rows if d.chart_no in conflicted]:
                 parsed.issues.append(Issue(sheet.sheet, draft.row, "NAME_MISMATCH", "수진자명"))
-            if not keep_conflicts:
-                sheet.rows = [d for d in sheet.rows if d.chart_no not in conflicted]
 
 
 # ---------- 출력
