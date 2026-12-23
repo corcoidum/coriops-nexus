@@ -1,6 +1,6 @@
 # Ontology 데이터 사전
 
-> 원천: `ontology/coriops.yaml` · SHA-256 `c9e777d3c4ce2f807b6f3105cdf4357a187743c6f901d339fc32a7829f6fd0c8`
+> 원천: `ontology/coriops.yaml` · SHA-256 `5864dd3ca2af1144d69c67b3981ff5a575b52ff4bb08e7907dcd21b97d594e58`
 > `python scripts/gen_docs.py`가 만든 문서다. 직접 고치지 말고 YAML을 고친 뒤 다시 만든다.
 
 실제 운영 흐름(A04~A13)에 맞춘 정식 모델이다. `implemented`는 실제 테이블이 있고 시험(`tests/prototype/test_ontology.py`)이 열·타입·NULL·FK·UNIQUE 일치를 검사한다. `planned`는 표시된 단계에서 구현한다.
@@ -9,6 +9,7 @@
 
 | 클래스 | 위치 | 상태 | 저장 | 설명 |
 |---|---|---|---|---|
+| [CorrectionEvent](#correctionevent) | corrections | 구현됨 | 테이블 `correction_events` | 원접수별 정정·취소 요청과 인수·재확인 사실. 요청 UUID와 순번을 보존하며 승인·해제하지 않는다 |
 | [FormEvent](#formevent) | kernel | 구현됨 | 테이블 `form_events` | 수기 요청 발급·중복 후보 확인·완료 근거. 원문 없이 요청별 입력 지문과 대상 집합을 보존한다 |
 | [Staff](#staff) | kernel | 구현됨 | 테이블 `staff` | 직원 개인 계정. 공용 계정을 만들지 않는다 |
 | [StaffRole](#staffrole) | kernel | 구현됨 | 테이블 `staff_roles` | 직원 1명의 역할 1개. 원장이 DOCTOR와 PRIVACY_OFFICER를 겸할 수 있다 |
@@ -46,6 +47,31 @@
 테이블이 있는 모든 클래스에 적용한다.
 
 ## 클래스
+
+### CorrectionEvent
+
+원접수별 정정·취소 요청과 인수·재확인 사실. 요청 UUID와 순번을 보존하며 승인·해제하지 않는다
+
+위치 `corrections` · 구현됨 · 테이블 `correction_events` · FHIR `직접 대응 없음` · 추가만 허용
+
+| 필드 | 타입 | NULL | 제약 |
+|---|---|---|---|
+| lab_id | uuid | 허용 | FK → LabReceipt |
+| exam_id | uuid | 허용 | FK → Exam |
+| source_version | integer | 금지 | — |
+| step | integer | 금지 | — |
+| action | enum | 금지 | enum CorrectionAction |
+| reason | string | 금지 | — |
+| evidence | string | 금지 | — |
+| basis | jsonb | 금지 | — |
+| actor_id | uuid | 금지 | FK → Staff |
+| actor_label | string | 금지 | — |
+
+복합 UNIQUE: `lab_id, step`
+
+복합 UNIQUE: `exam_id, step`
+
+제약: 혈액 또는 검사 중 하나만 연결 / 추가 전용 / 원접수 버전과 폼 완료 및 성공 감사를 함께 확정
 
 ### FormEvent
 
@@ -505,6 +531,7 @@ Sydney 표기 HP-/Neu++/Mon++/Atr+/IM-의 구조화
 | SydneyGrade | NEG, POS1, POS2, POS3 |
 | RuleRunStatus | SUCCEEDED, FAILED |
 | RuleRunScope | ALL, SUBJECTS |
+| CorrectionAction | CORRECT, CANCEL, TAKEOVER, RECHECK |
 | TaskPriority | NORMAL, HIGH, URGENT |
 | TaskStatus | OPEN, DONE, DISMISSED, AUTO_RESOLVED |
 

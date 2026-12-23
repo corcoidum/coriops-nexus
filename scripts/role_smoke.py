@@ -49,12 +49,12 @@ def main() -> None:
     before = AccessLogger(admin).verify()
     if before["count"] != 1:
         raise RuntimeError("UNEXPECTED_SEED_LOG_COUNT")
-    # 전용 tmpfs에서만 각 버전의 직접 이관을 시험하고 0008에서 실제로 커밋한다.
+    # 전용 tmpfs에서만 각 버전의 직접 이관을 시험하고 0009에서 실제로 커밋한다.
     for revision in ("0005_lab_cases", "0006_export_actor", "0007_lab_safety"):
         command.upgrade(Config("alembic.ini"), revision)
         with admin.connect() as db:
             prepare_db.prepare(db)
-            if db.scalar(text("SELECT version_num FROM alembic_version")) != "0009_form_events":
+            if db.scalar(text("SELECT version_num FROM alembic_version")) != "0010_corrections":
                 raise RuntimeError("LEGACY_UPGRADE_FAILED")
             db.rollback()
     command.upgrade(Config("alembic.ini"), "0008_lab_holds")
@@ -70,6 +70,10 @@ def main() -> None:
             else:
                 raise RuntimeError("WRONG_SCHEMA_ACCEPTED")
             db.rollback()
+    with admin.connect() as db:
+        prepare_db.prepare(db)
+        db.rollback()
+    command.upgrade(Config("alembic.ini"), "0009_form_events")
     prepare_db.main()
     prepare_db.main()
     with admin.begin() as db:
@@ -213,7 +217,7 @@ def restore_roles() -> None:
                 or db.exec_driver_sql("SELECT count(*) FROM pg_database WHERE datname NOT IN "
                                       "(current_database(),'postgres','template0','template1')").scalar_one()
                 or tables != set(prepare_db.TABLES.split(", ")) | {"future_table"}
-                or db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() != "0009_form_events"):
+                or db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() != "0010_corrections"):
             raise SystemExit("UNEXPECTED_RESTORE_SCHEMA")
         # 스키마 이관을 실행하지 않고 소유자와 권한만 적용한다.
         prepare_db._configure_owners(db, "coriops_restore_test", tables)

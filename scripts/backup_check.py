@@ -17,7 +17,7 @@ from scripts.backup_seed import FixedClock
 from scripts.prepare_db import TABLES
 
 
-PROTECTED_TABLES = ("access_logs", "access_log_reviews", "permission_history", "ledger_exports", "lab_orders", "lab_holds", "form_events")
+PROTECTED_TABLES = ("access_logs", "access_log_reviews", "permission_history", "ledger_exports", "lab_orders", "lab_holds", "form_events", "correction_events")
 
 
 # 접수 순서와 이월·회신을 먼저 정한 대조용 원본. seed·DB·출력 파일로부터 만들지 않는다.

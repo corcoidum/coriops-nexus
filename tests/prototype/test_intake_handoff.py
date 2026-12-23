@@ -566,7 +566,7 @@ def test_upgrade_0008_keeps_original_review_hold_and_audit(logged):
     assert lab.alert_counts() == dict(critical=1, holds=1, unreported_reviews=0, other_reviews=0)
     with service.engine.connect() as db:
         assert db.exec_driver_sql("SELECT count(*) FROM form_events").scalar_one() == 0
-        assert db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0009_form_events"
+        assert db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0010_corrections"
 
 
 def test_repeat_without_number_keeps_13_columns_and_blank_signatures(logged):
