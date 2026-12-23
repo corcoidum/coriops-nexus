@@ -61,8 +61,12 @@ class MemoryLabStore:
         self._cases: dict[UUID, LabCase] = {}
         self._lock = RLock()
 
-    def order(self, case_id: UUID, ref: str) -> LabOrder | None:
+    def order(self, case_id: UUID, ref: str | None = None) -> LabOrder | None:
         matches = [o for o in self._orders if o.id == case_id or o.report_ref == ref]
+        if ref is None:
+            if len(matches) > 1:
+                raise UserError("원의뢰 회차를 확인해 주세요.", 422)
+            return matches[0] if matches else None
         return matches[0] if len(matches) == 1 and matches[0].report_ref == ref else None
 
     @contextmanager
@@ -112,9 +116,11 @@ class PostgresLabStore:
     def __init__(self, engine: Engine):
         self.engine = engine
 
-    def order(self, case_id: UUID, ref: str) -> LabOrder | None:
-        # 두 유일 키가 같은 원의뢰를 가리킬 때만 꺼낸다. 앱에는 SELECT만 허용한다.
-        query = select(lab_orders).where(lab_orders.c.id == case_id, lab_orders.c.report_ref == ref)
+    def order(self, case_id: UUID, ref: str | None = None) -> LabOrder | None:
+        # 번호 없는 접수도 이미 발급된 원의뢰 회차와 대조한다. 앱은 조회만 한다.
+        query = select(lab_orders).where(lab_orders.c.id == case_id)
+        if ref is not None:
+            query = query.where(lab_orders.c.report_ref == ref)
         with connection(self.engine) as connected:
             row = connected.execute(query).one_or_none()
             if row:

@@ -108,8 +108,7 @@ class LabDashboardService:
                         record.sex, record.age, record.report_ref):
                     raise UserError("이미 사용한 접수 요청입니다. 기존 기록을 확인해 주세요.", 409)
                 return case_id
-            if record.report_ref:
-                self._match_order(case_id, record, record.report_ref)
+            self._match_order(case_id, record, record.report_ref or None)
             self._store.write(LabCase(case_id, record, registered_by=self._name(registered_by, "접수 직원")), now)
         return case_id
 
@@ -180,10 +179,13 @@ class LabDashboardService:
         if expected != case.version:
             raise UserError("접수 버전이 바뀌었거나 누락됐습니다. 다시 조회해 주세요.", 409)
 
-    def _match_order(self, case_id: UUID, record: LabRecord, ref: str) -> None:
-        if not ref or len(ref) > REF_MAX:
+    def _match_order(self, case_id: UUID, record: LabRecord, ref: str | None) -> None:
+        # None은 번호를 비운 신규 접수에서만 사용한다. 기존 원의뢰 번호를 자동 고정하지 않는다.
+        if ref is not None and (not ref or len(ref) > REF_MAX):
             raise UserError(f"씨젠 접수번호를 1~{REF_MAX}자로 입력해 주세요.", 422)
         order = self._store.order(case_id, ref)
+        if ref is None and order is None:
+            return
         if not order or not order.matches(case_id, record):
             raise UserError("원의뢰와 일치하지 않습니다. 장부에서 접수일·분류·회차·번호를 다시 선택해 주세요.", 422)
 

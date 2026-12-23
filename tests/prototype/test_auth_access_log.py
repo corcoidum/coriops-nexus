@@ -1866,20 +1866,57 @@ def test_lab_0006_preserves_unverified_checked_and_critical_rows(parts, clock):
 
 
 @pytest.mark.parametrize("mismatch", [
-    {"day": date(2026, 11, 4)}, {"kinds": ("일반검진9종",)}, {"chart": "T-OTHER"}, {"name": "테스트다름"},
+    {"received_date": "2026-11-04"}, {"exam_kinds": ["일반검진9종"]},
+    {"chart_no": "T-OTHER"}, {"patient_name": "테스트다름"},
 ])
-def test_lab_wrong_source_cannot_bind_at_registration_or_later(parts, mismatch):
-    app, auth, _, service = parts
+def test_lab_wrong_source_cannot_occupy_intake(parts, mismatch):
+    app, auth, logger, service = parts
     make_staff(auth, "sourcelab", ["ADMIN"])
     receipt = uuid4()
-    source_order(service.engine, receipt, **mismatch)
+    source_order(service.engine, receipt)
+
+    def rows():
+        with service.engine.connect() as db:
+            return [db.exec_driver_sql(f"SELECT * FROM {table} ORDER BY id").all()
+                    for table in ("patients", "lab_cases", "lab_orders")]
+
     with client_for(app) as client:
         login(client, "sourcelab")
         token = csrf(client)
-        assert lab_intake(client, token, intake_id=str(receipt), report_ref="TEST-LAB-0101").status_code == 422
-        assert not app.state.lab_service.snapshot()["cases"]
+        before = rows()
+        for ref in ("TEST-LAB-0101", ""):
+            response = lab_intake(client, token, intake_id=str(receipt), report_ref=ref, **mismatch)
+            assert response.status_code == 422 and "원의뢰" in response.text
+            assert all(value not in response.text for value in ("T-L0101", "테스트혈액", "TEST-LAB-0101", str(receipt)))
+            assert rows() == before
+            assert not any(row.target_type == "lab_entry" and row.action == "CREATE" for row in logs(service.engine))
         assert lab_intake(client, token, intake_id=str(receipt)).status_code == 303
         original = app.state.lab_service.case(receipt)
+        assert original.stage == "RESULT_PENDING" and original.record.report_ref == ""
+        assert lab_result(client, token, receipt).status_code == 422
+        assert app.state.lab_service.case(receipt) == original
+        assert client.post(f"/lab/cases/{receipt}/bind-order", data={
+            "csrf_token": token, "version": 1, "report_ref": "TEST-LAB-0101"}, follow_redirects=False).status_code == 303
+        assert lab_result(client, token, receipt, version=2).status_code == 303
+        assert app.state.lab_service.case(receipt).stage == "REVIEW_PENDING"
+        assert logger.verify()["ok"]
+
+
+@pytest.mark.parametrize("mismatch", [
+    {"day": date(2026, 11, 4)}, {"kinds": ("일반검진9종",)}, {"chart": "T-OTHER"}, {"name": "테스트다름"},
+])
+def test_lab_wrong_source_cannot_bind_later(parts, mismatch):
+    app, auth, _, service = parts
+    make_staff(auth, "sourcelab", ["ADMIN"])
+    receipt = uuid4()
+    with client_for(app) as client:
+        login(client, "sourcelab")
+        token = csrf(client)
+        assert lab_intake(client, token, intake_id=str(receipt)).status_code == 303
+        original = app.state.lab_service.case(receipt)
+        assert original.stage == "RESULT_PENDING" and original.record.report_ref == ""
+        assert lab_result(client, token, receipt).status_code == 422
+        source_order(service.engine, receipt, **mismatch)
         assert client.post(f"/lab/cases/{receipt}/bind-order", data={
             "csrf_token": token, "version": 1, "report_ref": "TEST-LAB-0101"}).status_code == 422
         assert app.state.lab_service.case(receipt) == original
