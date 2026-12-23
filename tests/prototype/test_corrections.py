@@ -1,0 +1,241 @@
+"""2A 합성 PostgreSQL. 원자료·미결·폼 완료·감사를 별도 연결에서 대조한다."""
+
+from datetime import date
+import re
+from uuid import UUID, uuid4
+
+from alembic import command
+import pytest
+from sqlalchemy.exc import DBAPIError
+
+import test_auth_access_log as auth
+import test_intake_handoff as intake
+
+
+engine, clean, clock, parts, logged = auth.engine, auth.clean, auth.clock, auth.parts, intake.logged
+send = intake.send
+
+
+def form(client, path, **changes):
+    page = client.get(path)
+    assert page.status_code == 200
+    data = dict(re.findall(r'name="(request_id|version|reason)" value="([^"]+)"', page.text))
+    assert "request_id" in data
+    return {"action": "CORRECT", "reason": "INTAKE", "evidence": "REGISTER", "confirmed": "1", **data, **changes}
+
+
+def events(service):
+    with service.engine.connect() as db:
+        rows = db.exec_driver_sql("""
+            SELECT e.id, e.action, e.actor_label, e.source_version, e.reason, e.evidence, e.basis, e.step
+            FROM correction_events e JOIN form_events f ON f.request_id=e.id AND f.phase='DONE'
+                 AND f.actor_id=e.actor_id AND f.result_id=coalesce(e.lab_id,e.exam_id)
+            ORDER BY e.step
+        """).all()
+        assert len(rows) == db.exec_driver_sql("SELECT count(*) FROM correction_events").scalar_one()
+        assert len(rows) == db.exec_driver_sql("""
+            SELECT count(*) FROM access_logs WHERE action='CREATE' AND target_type LIKE 'correction_%%'
+        """).scalar_one()
+        return rows
+
+
+def lab(client):
+    assert auth.ordered_intake(client, auth.csrf(client)).status_code == 303
+    [case] = client.app.state.lab_service.snapshot()["cases"]
+    return case.id, f"/corrections/lab/{case.id}"
+
+
+def test_late_mismatch_detected_without_submit_and_rollback_recovery(logged):
+    a, service = logged
+    key = uuid4()
+    assert auth.lab_intake(a, auth.csrf(a), intake_id=str(key)).status_code == 303
+    path = f"/corrections/lab/{key}"
+    stale = form(a, path)
+    assert str(key) not in a.get("/corrections").text
+    auth.source_order(service.engine, key, day=date(2026, 11, 4))
+    assert send(a, path, stale).status_code == 409
+    assert "미결 및 원자료 대조 1건" in a.get("/").text
+    assert "원의뢰 불일치" in a.get("/corrections").text
+    assert "번호 고정" not in a.get(f"/lab?selected_id={key}").text
+    data = form(a, path, reason="ORDER", evidence="ORDER")
+    before = intake.state(service)
+    with service.engine.begin() as db:
+        db.exec_driver_sql("""
+            CREATE FUNCTION stop_fail() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'SYNTHETIC_STOP_FAIL'; END; $$;
+            CREATE CONSTRAINT TRIGGER stop_fail AFTER INSERT ON correction_events
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION stop_fail()
+        """)
+    try:
+        failed = send(a, path, data)
+        assert failed.status_code == 500 and "SYNTHETIC_STOP_FAIL" not in failed.text
+        assert "수기 중지대장" in failed.text and f'href="{path}"' in failed.text
+        assert "요청 미등록" in a.get(path).text and str(key) in a.get("/corrections").text
+        assert not events(service) and intake.state(service) == before
+    finally:
+        with service.engine.begin() as db:
+            db.exec_driver_sql("DROP TRIGGER stop_fail ON correction_events; DROP FUNCTION stop_fail()")
+    assert send(a, path, form(a, path, reason="ORDER", evidence="ORDER")).status_code == 303
+    assert events(service)[0].basis["flags"] == ["ORDER"]
+
+
+def test_pre_result_stop_replay_restart_and_handover(logged, clock):
+    a, service = logged
+    key, path = lab(a)
+    data = form(a, path, action="CANCEL", reason="DUPLICATE")
+    with intake.another(clock, "firstshift") as other:
+        assert [r.status_code for r in intake.race(path, (a, data), (other, data))] == [303, 303]
+    with intake.another(clock, "firstshift") as restarted, intake.another(clock, "secondshift") as b:
+        assert send(restarted, path, data).headers["location"] == path
+        assert send(restarted, path, {**data, "reason": "UNKNOWN"}).status_code == 409
+        assert send(b, path, data).status_code == 409
+        assert send(a, f"/corrections/lab/{uuid4()}", data).status_code == 409
+        assert 'name="request_id"' not in a.get(path).text
+        takeover = form(b, path, action="TAKEOVER", evidence="STOP")
+        assert send(b, path, {**takeover, "action": "CANCEL"}).status_code == 409
+        assert send(b, path, takeover).status_code == 303
+        check = form(b, path, action="RECHECK", evidence="ORDER")
+        assert send(b, path, check).status_code == send(b, path, check).status_code == 303
+        assert send(a, path, data).status_code == 303
+        assert "재확인 기록 · 미결" in a.get("/corrections").text
+    saved = events(service)
+    assert [(r.action, r.actor_label, r.source_version, r.step) for r in saved] == [
+        ("CANCEL", "firstshift", 1, 1), ("TAKEOVER", "secondshift", 2, 2), ("RECHECK", "secondshift", 3, 3)]
+    assert saved[0].id == UUID(data["request_id"])
+    assert auth.lab_result(a, auth.csrf(a), key, version=4).status_code == 409
+    case = a.app.state.lab_service.case(key)
+    assert case.stage == "HOLD" and not case.record.received and case.version == 4
+    assert not case.review_history and case.record.report_ref == "TEST-LAB-0101"
+    with pytest.raises(DBAPIError, match="CORRECTION_EVENTS_EXIST"):
+        command.downgrade(auth.alembic_config(), "0009_form_events")
+    assert events(service) == saved
+
+
+def test_missing_response_after_real_commit_returns_to_saved_event(logged, monkeypatch):
+    a, service = logged
+    key, path = lab(a)
+    data = form(a, path)
+    corrections = a.app.state.corrections
+    submit = corrections.submit
+
+    def lose_response(*args):
+        submit(*args)
+        raise ConnectionError("SYNTHETIC_RESPONSE_LOSS")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(corrections, "submit", lose_response)
+        failed = send(a, path, data)
+    assert failed.status_code == 500 and f'href="{path}"' in failed.text
+    assert data["request_id"] in a.get(path).text
+    saved = intake.state(service)
+    assert send(a, path, data).status_code == 303
+    assert len(events(service)) == 1 and intake.state(service) == saved
+    assert a.app.state.lab_service.case(key).correction_pending
+
+
+def test_two_staff_only_one_request_and_denied_controls(logged, parts, clock):
+    a, service = logged
+    key, path = lab(a)
+    auth.make_staff(parts[1], "viewonly", ["NURSE"])
+    data = form(a, path)
+    with intake.another(clock, "secondshift") as b, intake.another(clock, "viewonly") as nurse:
+        assert 'name="request_id"' not in nurse.get(path).text
+        assert send(nurse, path, data).status_code == 403
+        assert a.post(path, data={**data, "csrf_token": "wrong"}).status_code == 403
+        for change in ({"confirmed": ""}, {"evidence": "HANDOFF"}, {"reason": "ORDER"}, {"by": "forged"}):
+            assert send(a, path, {**data, **change}).status_code == 422
+        assert send(a, path, {**data, "action": "RELEASE"}).status_code == 409
+        assert not events(service)
+        responses = intake.race(path, (a, data), (b, form(b, path, action="CANCEL")))
+        assert sorted(r.status_code for r in responses) == [303, 409]
+    assert len(events(service)) == 1 and a.app.state.lab_service.case(key).version == 2
+
+
+def test_held_previous_note_and_audit_failure(logged, parts, clock, monkeypatch):
+    a, service = logged
+    key, path = lab(a)
+    base = f"/lab/cases/{key}/"
+    assert auth.lab_result(a, auth.csrf(a), key).status_code == 303
+    assert send(a, base + "mark-critical", dict(version=2, no_critical="1")).status_code == 303
+    assert send(a, base + "check", dict(version=3, followup_note="합성확인비고")).status_code == 303
+    stale = form(a, path)
+    assert send(a, base + "hold", dict(version=4, reason="LATE_REPLY", confirmed="1")).status_code == 303
+    assert send(a, path, stale).status_code == 409
+    before = intake.state(service)
+    data = form(a, path, reason="HOLD")
+    original = parts[2].record
+
+    def fail(**kwargs):
+        original(**kwargs)
+        if kwargs["target_type"] == "correction_correct":
+            raise RuntimeError("SYNTHETIC_AUDIT")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(parts[2], "record", fail)
+        assert send(a, path, data).status_code == 500
+    assert not events(service) and intake.state(service) == before
+    assert send(a, path, data).status_code == 303
+    case = a.app.state.lab_service.case(key)
+    assert case.hold.version == 5 and case.stage == "HOLD" and case.checked_by == "firstshift"
+    assert "보류 이전 비고 합성확인비고" in a.get(case_link := f"/lab?selected_id={key}").text
+    auth.make_staff(parts[1], "nurse2a", ["NURSE"])
+    with intake.another(clock, "nurse2a") as nurse:
+        for page in (case_link, "/lab/paper", path):
+            assert "합성확인비고" not in nurse.get(page).text
+
+
+def test_pending_does_not_hide_critical_or_allow_closure(logged):
+    a, service = logged
+    key, path = lab(a)
+    base = f"/lab/cases/{key}/"
+    assert auth.lab_result(a, auth.csrf(a), key, item_name=["AST", "Hb"], item_flag=["H", "L"],
+                           item_value=["52", "8"]).status_code == 303
+    assert send(a, base + "mark-critical", dict(version=2, critical_items=["AST"])).status_code == 303
+    assert send(a, path, form(a, path, reason="REPLY", evidence="REPORT")).status_code == 303
+    assert str(key) in a.get("/critical").text
+    assert send(a, base + "report-critical", dict(version=4, reported_items=["AST"])).status_code == 303
+    assert send(a, base + "mark-critical", dict(version=5, critical_items=["AST", "Hb"])).status_code == 303
+    assert send(a, base + "report-critical", dict(version=7, reported_items=["AST", "Hb"])).status_code == 303
+    assert send(a, base + "check", dict(version=8)).status_code == 409
+    case = a.app.state.lab_service.case(key)
+    assert case.stage == "HOLD" and not case.checked_at and len(case.review_history) == 5
+    assert len(events(service)) == 1
+
+
+@pytest.mark.parametrize("kind", ["BIOPSY", "CLO", "STOOL"])
+def test_exam_stop_keeps_original_and_blocks_outdated_work(logged, kind):
+    a, service = logged
+    assert send(a, intake.REGISTER, intake.intake(a, kind)).status_code == 303
+    key = intake.state(service)[0][0][0]["id"]
+    path = f"/corrections/exam/{key}"
+    if kind == "BIOPSY":
+        handoff = intake.handoff(a)
+    before = intake.state(service)
+    assert send(a, path, form(a, path, action="CANCEL")).status_code == 303
+    if kind == "BIOPSY":
+        assert send(a, intake.HANDOFF, handoff).status_code == 409
+        assert 'action="/ledger/handoff"' not in a.get("/dashboard?q=other").text
+    else:
+        assert send(a, f"/ledger/cases/{key}/receive", dict(result_notation="+")).status_code == 409
+    assert intake.state(service)[1:5] == before[1:5]
+    assert events(service)[0].source_version == 0
+
+
+def test_past_handoff_distinguishes_unknown_source_and_owner(logged, clock):
+    a, service = logged
+    for chart in ("T-2A01", "T-2A02"):
+        assert send(a, intake.REGISTER, intake.intake(a, "BIOPSY", chart)).status_code == 303
+    data = intake.handoff(a, "4")
+    path = send(a, intake.HANDOFF, data).headers["location"]
+    with service.engine.begin() as db:
+        key = db.exec_driver_sql("""
+            UPDATE specimens SET specimen_count=NULL WHERE exam_id=(SELECT id FROM exams LIMIT 1) RETURNING exam_id
+        """).scalar_one()
+    before = intake.state(service)
+    page = a.get(path).text
+    assert "당시 인계 합계" in page and "2건 4병" in page and "병 수 미상 1건" in page
+    assert str(key) in a.get("/corrections").text
+    assert send(a, intake.HANDOFF, data).headers["location"] == path
+    with intake.another(clock, "secondshift") as b:
+        assert b.get(path).status_code == 409
+    assert before == intake.state(service)

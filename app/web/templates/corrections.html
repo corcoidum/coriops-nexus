@@ -1,0 +1,72 @@
+{% extends "ledger_base.html" %}
+{% block title %}정정·취소 미결{% endblock %}
+{% block crumb %}정정·취소 미결{% endblock %}
+{% block footer %}<span>CoriOps Nexus · 정정·취소 미결</span><span>중지 유지 · 승인 및 해제 미제공</span>{% endblock %}
+{% block content %}
+<div class="page-heading">
+  <div><h1>정정·취소 미결</h1>
+    <p>원본은 그대로 보존합니다. 교대 인수와 재확인 후에도 중지는 유지됩니다. 위급치 검토·보고는 계속하세요.</p>
+  </div>
+</div>
+{% if target %}
+<section class="panel detail-body">
+  <h2>{{ kinds[target.kind] }} · {{ target.day }} · {{ target.chart }}</h2>
+  <p class="lab-receipt">원접수 {{ target.id }} · v{{ target.version }}</p>
+  <p><a class="text-link" href="{{ target.original }}">원접수 대조</a> · <a class="text-link" href="/corrections">미결 목록</a></p>
+  {% if target.basis.flags or history %}
+  <div class="notice" role="alert">
+    {% for flag in target.basis.flags %}{{ reasons[flag] }} · {% endfor %}
+    {% if history %}{{ actions[history[0].action] }} 미결 · {{ actions[history[-1].action] }} 기록됨{% else %}요청 미등록 · 원자료 대조 필요{% endif %}
+  </div>
+  {% endif %}
+  {% if target.kind == "lab" %}
+  <p>원의뢰 {{ {"MATCH":"일치", "MISMATCH":"불일치", "ABSENT":"대조표 없음"}[target.basis.order] }} · 결과 {{ "수신" if target.basis.received else "미수신" }} · {{ "기존 확인 있음" if target.basis.checked else "확인 전" }}</p>
+  {% elif target.kind == "BIOPSY" %}
+  <p>{% if target.basis.bottles is none %}병 수 미상{% else %}{{ target.basis.bottles }}병{% endif %} · {{ target.basis.handoff or "인계 전" }}</p>
+  {% endif %}
+  {% if permitted and history %}
+  <h3>처리 이력</h3>
+  <ol>{% for event in history %}
+    <li>{{ event.created_at.astimezone(kst).strftime('%Y.%m.%d %H:%M:%S') }} · {{ event.actor_label }} · {{ actions[event.action] }} · {{ reasons[event.reason] }} · {{ evidence[event.evidence] }}
+      <span class="cell-sub lab-receipt">원접수 v{{ event.source_version }} · 요청 {{ event.id }}</span>
+      {% for flag in event.basis.flags %}{{ reasons[flag] }} {% endfor %}
+    </li>
+  {% endfor %}</ol>
+  {% endif %}
+  {% if form %}
+  <form action="{{ target.path }}" method="post">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="request_id" value="{{ form }}">
+    <input type="hidden" name="version" value="{{ target.version }}">
+    <label for="action">기록할 작업</label>
+    <select id="action" name="action" required><option value="">선택</option>{% for code in choices %}<option value="{{ code }}">{{ actions[code] }}</option>{% endfor %}</select>
+    {% if history %}<input type="hidden" name="reason" value="{{ history[0].reason }}">
+    {% else %}
+    <label for="reason">요청 사유</label>
+    <select id="reason" name="reason" required><option value="">선택</option>{% for code in target.reasons %}<option value="{{ code }}">{{ reasons[code] }}</option>{% endfor %}</select>
+    {% endif %}
+    <label for="evidence">직접 대조한 근거</label>
+    <select id="evidence" name="evidence" required><option value="">선택</option>{% for code in target.sources %}<option value="{{ code }}">{{ evidence[code] }}</option>{% endfor %}</select>
+    <label class="check-line"><input type="checkbox" name="confirmed" value="1" required>이 원접수와 근거를 대조했습니다. 승인·해제 없이 중지 상태로 남깁니다.</label>
+    <p class="field-help lab-receipt">기록 계정 {{ actor.label }} · 요청 {{ form }}</p>
+    <button class="button primary" type="submit">미결 이력에 기록</button>
+  </form>
+  {% elif permitted %}<p>다음 직원의 교대 인수 대기 중입니다.</p>{% else %}<p>담당 권한자에게 인계하세요.</p>{% endif %}
+  <p>저장 불명 시 자동으로 재전송하지 마세요. 수기 중지대장에서 인수를 확인하고 원접수·버전·요청 번호와 권한자의 감사 기록을 대조하세요. 미저장이 확인된 경우에만 다시 요청하세요.</p>
+  <a class="button secondary" href="{{ target.path }}">같은 원접수의 미결·이력 재조회</a>
+</section>
+{% else %}
+<section class="panel">
+  <div class="panel-header"><div><h2>대조 대상 {{ rows|length }}건</h2>
+    <p>등록된 요청과 원자료에서 찾은 대상을 회차별로 한 번씩 표시합니다. 위급치·보류 건수와 겹칠 수 있습니다.</p></div></div>
+  <div class="table-scroll"><table><thead><tr><th>원접수</th><th>대조 사유</th><th>처리 상태</th></tr></thead>
+    <tbody>{% for item, latest in rows %}
+      <tr><td><a class="patient-link" href="{{ item.path }}">{{ kinds[item.kind] }} · {{ item.day }} · {{ item.chart }}</a>
+        <span class="cell-sub lab-receipt">{{ item.id }} · v{{ item.version }}</span></td>
+        <td>{% for flag in item.basis.flags %}{{ reasons[flag] }} {% endfor %}{% if latest and latest.reason not in item.basis.flags %}{{ reasons[latest.reason] }}{% endif %}</td>
+        <td><a class="row-action" href="{{ item.path }}">{{ actions[latest.action] ~ ' · 미결' if latest else '요청 미등록 · 대조 필요' }}</a></td></tr>
+    {% else %}<tr><td colspan="3">등록된 요청과 자동 대조 대상이 없습니다. 수기 중지대장도 확인하세요.</td></tr>{% endfor %}</tbody>
+  </table></div>
+</section>
+{% endif %}
+{% endblock %}

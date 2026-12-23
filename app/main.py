@@ -18,6 +18,8 @@ from starlette.concurrency import run_in_threadpool
 from starlette.formparsers import MultiPartParser
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from app.modules.corrections.routes import router as correction_router
+from app.modules.corrections.service import CorrectionService
 from app.home import router as home_router
 from app.routes_tasks import router as task_router
 from app.task_dashboard import TaskDashboardService
@@ -64,6 +66,8 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
     if service.persistent:
         # DB에 저장하는 한 로그인·접속기록을 끌 수 없다.
         engine = service.engine
+        app.state.corrections = CorrectionService(app.state.forms)
+        app.include_router(correction_router)
         app.state.auth = auth or AuthService(engine)
         app.state.access_log = access_log or AccessLogger(engine)
         # DB 모드에서는 허용 대역 밖의 접속을 끌 수 없다(고시 제6조①1호).
