@@ -46,7 +46,7 @@ ISSUE_LABELS = {
     "NAME_MISMATCH": "같은 차트번호에 다른 이름(가져오지 않음)",
     "IDENTITY_MISMATCH": "접수번호는 같지만 환자·검사 정보가 다름(가져오지 않음)",
     "MISSING_HEADER": "첫 행에 필수 열 없음(시트 전체 건너뜀)",
-    "UNASSIGNED_SHEET": "장부 또는 머리글 위치 불명 · 원본의 시트 종류와 첫 행 머리글을 수정하세요",
+    "UNASSIGNED_SHEET": "장부 또는 머리글 위치 불명 · 원본은 그대로 보존하세요. 별도 사본에서만 시트 종류와 첫 행 머리글을 바로잡고 다시 대조하세요.",
     "HEADER_VARIANT": "등록되지 않은 열 표기 · 원본 첫 행의 공백과 대소문자를 확인하세요",
     "TOO_MANY_ROWS": "행 수 초과(시트 전체 건너뜀)",
     "UNNAMED_COLUMN": "머리글 없는 열에 값이 있음 · 원본 확인 필요",
@@ -55,7 +55,7 @@ ISSUE_LABELS = {
     "DUPLICATE_REVIEW": "같은 키의 모든 행 대조 보류 · 원본과 정정본 확인 필요",
     "REVIEW_RESULT": "결과·특이소견 표기 확인 필요",
     "OUTSIDE": "검사일이 선택 기간 밖임",
-    "UNREADABLE_CELL": "수식 또는 오류 셀 확인 필요 · 접수번호는 문자나 숫자만 사용하세요",
+    "UNREADABLE_CELL": "수식 또는 읽을 수 없는 값 · 원본은 그대로 보존하세요. 별도 사본에서만 해당 오류 셀을 확인하고 바로잡은 뒤 다시 대조하세요.",
     "DUPLICATE_HEADER": "같은 항목의 열이 여러 개임",
     "OTHER_LEDGER": "선택한 장부와 열 구성이 다름 · 원본의 첫 행을 확인하세요",
     "INCOMPLETE_HEADER": "대조할 열 없음",
@@ -416,7 +416,9 @@ class LedgerReader:
                 issues.append(Issue(sheet.sheet, row_no, "OUTSIDE", FIELD_LABELS["exam_date"]))
                 continue
             if unreadable:
-                issues.append(Issue(sheet.sheet, row_no, "UNREADABLE_CELL"))
+                # 한 행의 오류는 한 번만 센다. 원문 머리글·수식 대신 등록된 항목명만 표시한다.
+                fields = ", ".join(FIELD_LABELS[name] for name in mapped if name not in cells and name in FIELD_LABELS)
+                issues.append(Issue(sheet.sheet, row_no, "UNREADABLE_CELL", fields))
                 draft = None
             elif not exam_date and _text(cells.get("exam_date")):
                 draft = None

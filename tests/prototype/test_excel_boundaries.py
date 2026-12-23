@@ -539,3 +539,44 @@ def test_summary_scan_respects_row_limit_and_normal_monthly_tissue(logged):
     summary = ("합성요약", ["검사일", "시행날짜"], [[DAY, DAY]])
     page = upload(client, excel(good, summary), "tissue")
     assert "읽지 않은 시트: 시트 2" in page.text and import_token(page)
+
+
+@pytest.mark.parametrize("errors,columns", [
+    ([(0, "=DATE(2026,11,5)")], "검사일"),
+    ([(0, "#VALUE!")], "검사일"),
+    ([(1, '="X98765"')], "접수번호"),
+    ([(1, "#REF!")], "접수번호"),
+    ([(0, "#N/A"), (6, "=TODAY()"), (13, "#VALUE!")], "검사일, 위탁일, 결과보고일"),
+    ([], None),
+])
+def test_recheck_only_a_copy_with_safe_error_locations(logged, errors, columns):
+    client, service = logged
+    before = state(service)
+    record = row("X98765", "T-9876")
+    for index, value in errors:
+        record[index] = value
+    normal = ("Biopsy", BIOPSY_HEADERS, [row("X12345", "T-1234")])
+    problem = (("합성월별", BIOPSY_HEADERS, [record]) if errors else
+               ("합성월별", ["합성제목"], [[], CLO, SHORT]))
+    content = excel(normal, problem)
+    for path in (INSPECT, PREVIEW, "/ledger/reconcile"):
+        period = dict(start=str(DAY), end=str(DAY)) if path == "/ledger/reconcile" else {}
+        page = upload(client, content, "tissue", path, **period)
+        assert page.status_code == 200 and "no-store" in page.headers["cache-control"]
+        summary = page.context["preview"]
+        assert summary["blocked"] and ("대조 미완료" if period else "파일 전체 저장 보류") in page.text
+        assert "원본은 그대로 보존" in page.text and "별도 사본에서만" in page.text and "다시 대조" in page.text
+        assert "원본의 시트 종류와 첫 행 머리글을 수정" not in page.text
+        assert "접수번호는 문자나 숫자만" not in page.text
+        if columns:
+            assert f"시트 2 2행</td><td>{columns}</td>" in page.text
+            assert "해당 오류 셀" in page.text
+            assert summary["issue_total"] == 1 and summary["sheets"][1]["counts"]["invalid"] == 1
+        else:
+            assert "시트 종류와 첫 행 머리글" in page.text
+            assert ("시트 2 전체" if period else "시트 2 3행") in page.text
+        assert all(word not in page.text for word in (
+            "합성.xlsx", "합성월별", "합성제목", "합성대조", "T-9876", "T-1234", "X98765", "X12345",
+            "DATE(", "TODAY(", "#VALUE!", "#REF!", "#N/A", 'name="token"', COMMIT))
+        assert not page.context.get("token") and "reference" not in summary
+        assert not service._previews and state(service) == before
