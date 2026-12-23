@@ -16,10 +16,11 @@ from sqlalchemy.exc import DBAPIError
 
 from app.kernel.access_log import AccessLogger
 from app.kernel.auth import AuthService
+from app.kernel.form_requests import digest
 from app.main import create_app
 from app.modules.endoscopy_pathology.ledger_db import PostgresStore, database_url
 from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
-from ledger_helpers import request_fields
+from ledger_helpers import biopsy_row, request_fields, workbook_bytes
 from pdf_helpers import pdf_bytes
 import test_auth_access_log as fixtures
 
@@ -299,6 +300,69 @@ def test_handoff_invisible_names_and_disguised_defaults_keep_entire_batch_pendin
     assert saved[-2][-1].target_type == "ledger_handoff"
     assert send(client, HANDOFF, valid).headers["location"] == response.headers["location"]
     assert state(service) == saved
+
+
+@pytest.mark.parametrize("counts", [(None,), (None, 2)])
+def test_import_unknown_count_blocks_whole_handoff_even_after_filtering(logged, counts):
+    client, service = logged
+    rows = []
+    for i, count in enumerate(counts, 1):
+        row = biopsy_row(date(2026, 11, 5), "", f"T-970{i}", "합성병수", result="",
+                         entrusted=False, count=count, note="")
+        row[7] = row[11] = row[12] = ""
+        rows.append(row)
+    preview = client.post("/ledger/import/preview", data={"csrf_token": fixtures.csrf(client)},
+                          files={"ledger_file": ("test.xlsx", workbook_bytes(biopsy=rows, extra_sheet=False))},
+                          follow_redirects=False)
+    assert preview.status_code == 303
+    token = preview.headers["location"].split("token=")[1]
+    assert send(client, "/ledger/import/commit", {"token": token}).status_code == 303
+    before = state(service)
+    view = service.snapshot()
+    assert view["pickup"]["pending_cases"] == len(counts)
+    assert view["pickup"]["pending_specimens"] is None
+    page = client.get("/dashboard?q=T-9702").text
+    assert "병 수 미상" in page and "원자료" in page and "T-9701" in page
+    assert 'action="/ledger/handoff"' not in page
+    with service.engine.connect() as db:
+        assert not db.exec_driver_sql("SELECT count(*) FROM form_events WHERE operation='HANDOFF'").scalar_one()
+        actor = db.exec_driver_sql("SELECT id FROM staff WHERE username='firstshift'").scalar_one()
+    # 구버전에서 그대로 발급한 전체 집합과 일치해도 수량을 임의로 추정하지 않는다.
+    targets = service.handoff_targets(view["pending_entries"])
+    key = client.app.state.forms.issue(actor, "HANDOFF", targets)
+    for total in (sum(n or 0 for n in counts), sum(n or 1 for n in counts)):
+        data = dict(registered_by="합성접수", handed_by="합성인계", receiver_name="합성수령",
+                    confirmed_count=str(total), request_id=str(key), ledger="tissue", target_digest=digest(targets))
+        response = send(client, HANDOFF, data)
+        assert response.status_code == 409 and "원자료" in response.text
+        assert state(service) == before
+
+
+def test_unknown_after_issue_blocks_new_handoff_but_not_completed_replays(logged):
+    client, service = logged
+    receipts = []
+    for i, counts in enumerate(((1,), (2, 3), (2, 3))):
+        for j, count in enumerate(counts):
+            data = intake(client, "BIOPSY", chart=f"T-98{i}{j}")
+            assert send(client, REGISTER, {**data, "specimen_count": str(count)}).status_code == 303
+        form = handoff(client, str(sum(counts)))
+        if i < 2:
+            response = send(client, HANDOFF, form)
+            assert response.status_code == 303
+            receipts.append((form, response.headers["location"]))
+    with service.engine.begin() as db:
+        assert db.exec_driver_sql("UPDATE specimens SET specimen_count=NULL "
+                                  "WHERE entrusted_on IS NULL AND specimen_count=3").rowcount == 1
+        assert db.exec_driver_sql("SELECT case_count, specimen_count FROM ledger_handoffs ORDER BY 1").all() == [
+            (1, 1), (2, 5)]
+    before = state(service)
+    response = send(client, HANDOFF, form)
+    assert response.status_code == 409 and "원자료" in response.text
+    for data, location in receipts:
+        assert send(client, HANDOFF, data).headers["location"] == location
+    assert state(service) == before
+    pickup = service.snapshot()["pickup"]
+    assert pickup["pending_cases"] == 2 and pickup["pending_specimens"] is None
 
 
 def test_handoff_forgeries_defaults_and_changed_pending_set(logged):

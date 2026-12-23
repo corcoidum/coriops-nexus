@@ -338,6 +338,16 @@ class ManualDashboardService:
             return Alert(label, "warn") if positive else Alert("원장 확인", "normal")
         return Alert("재검 완료" if entry.followup_done_on else "재검 불필요", "normal")
 
+    @staticmethod
+    def _specimen_total(entries: list[LedgerEntry]) -> int | None:
+        # 엑셀에서 수량을 비워 가져온 검체가 있으면 전체 병 수도 미상이다.
+        total = 0
+        for entry in entries:
+            if entry.specimen_count is None:
+                return None
+            total += entry.specimen_count
+        return total
+
     def _pickup(self, today: date, now: datetime, pending: list[LedgerEntry], entries: list[LedgerEntry]) -> dict:
         """오늘 수탁기관 수령 시각과 인계 상태. 시각은 config/clinic.yaml이 원천이다."""
         pickup = self._calendar.pickup_time(today)
@@ -349,9 +359,9 @@ class ManualDashboardService:
             if participants:
                 # 과거 합동 인계 기록은 보존하고, 화면의 건수·병 수만 현재 장부 기준으로 보여준다(A31).
                 handed_today.append(replace(handoff, case_count=len(participants),
-                                            specimen_count=sum(e.specimen_count or 1 for e in participants)))
+                                            specimen_count=self._specimen_total(participants)))
         info = {"time": pickup, "pending_cases": len(pending),
-                "pending_specimens": sum(e.specimen_count or 1 for e in pending), "handed_today": handed_today}
+                "pending_specimens": self._specimen_total(pending), "handed_today": handed_today}
         if not pending:
             info.update(status="DONE" if handed_today else "NONE", level="normal",
                         text="오늘 인계 완료" if handed_today else "인계할 검체 없음")
@@ -363,6 +373,8 @@ class ManualDashboardService:
                 info.update(status="OVERDUE", level="danger", text=f"수령 {pickup:%H:%M} 지남 · 인계 확인")
             else:
                 info.update(status="DUE", level="warn", text=f"수령 {pickup:%H:%M}까지 {minutes // 60}시간 {minutes % 60}분")
+        if info["pending_specimens"] is None:
+            info.update(level="danger", text=f"병 수 미상 · 원자료 대조 필요 · {info['text']}")
         return info
 
     @staticmethod
@@ -460,6 +472,8 @@ class ManualDashboardService:
             in_ledger = [e for e in ordered if e.kind in kinds]
             pending = [e for e in in_ledger if stages[e.id] == "HANDOFF_PENDING"]
             pickup = self._pickup(today, now, pending, in_ledger)
+            if pickup["pending_specimens"] is None:
+                stage_actions["HANDOFF_PENDING"] = "병 수 대조"
             alerts = {e.id: self._alert(e, stages[e.id], today, pickup) for e in ordered}
             scoped = [e for e in in_ledger if kind == "ALL" or e.kind == kind]
             counts = {key: sum(stages[e.id] == key for e in scoped) for key in STAGE_LABELS}
@@ -644,13 +658,15 @@ class ManualDashboardService:
         """인계 대기 검체 전체를 한 번에 넘긴다. 확인 병 수가 장부와 다르면 기록하지 않는다."""
         with self._lock:
             pending = [e for e in self._store.entries() if e.kind == "BIOPSY" and self._stage(e) == "HANDOFF_PENDING"]
+            expected = self._specimen_total(pending)
+            if expected is None:
+                raise DashboardError("병 수 미상 검체가 있어 전체 인계를 중지했습니다. 원자료를 대조해 주세요.", 409)
             if targets is not None and self.handoff_targets(pending) != targets:
                 raise conflict()
             if not pending:
                 raise DashboardError("인계할 검체가 없습니다.")
             names = (self._handoff_name(registered_by, "접수인"), self._handoff_name(handed_by, "인계인"),
                      self._handoff_name(receiver_name, "수령인"))
-            expected = sum(e.specimen_count or 1 for e in pending)
             if confirmed_count != expected:
                 raise DashboardError(
                     f"병 수가 맞지 않습니다. 장부 {expected}병 / 확인 {confirmed_count}병. 다시 세어 주세요.", 422)

@@ -89,9 +89,12 @@ def ledger_page(request: Request, service: ManualDashboardService, ledger: str, 
     if new and actor.can("ledger.register"):
         context["intake_request"] = forms.issue(actor.staff_id, new_kind or "BIOPSY")
     if ledger == "tissue" and actor.can("ledger.handoff") and context["pending_entries"]:
-        targets = service.handoff_targets(context["pending_entries"])
-        context["handoff_request"] = forms.issue(actor.staff_id, "HANDOFF", targets)
-        context["target_digest"] = digest(targets)
+        if context["pickup"]["pending_specimens"] is None:
+            context["handoff_blocked"] = True
+        else:
+            targets = service.handoff_targets(context["pending_entries"])
+            context["handoff_request"] = forms.issue(actor.staff_id, "HANDOFF", targets)
+            context["target_digest"] = digest(targets)
         subjects.extend(e.chart_no for e in context["pending_entries"])
     audit(request, "LIST", "ledger_list", subjects=subjects)
     if context["selected"] is not None and not new:
