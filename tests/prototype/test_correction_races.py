@@ -34,7 +34,7 @@ def prepare(a, b, service, kind):
                         item_name="AST", item_value="52", item_flag="H")
     else:
         biopsy = kind == "ledger_handoff"
-        data = intake.intake(a, "BIOPSY" if biopsy else "CLO")
+        data = intake.intake(a, "BIOPSY" if biopsy else "STOOL" if kind == "stool_result" else "CLO")
         assert intake.send(a, intake.REGISTER, data).status_code == 303
         key = intake.state(service)[0][0][0]["id"]
         path = f"/corrections/exam/{key}"
@@ -43,7 +43,7 @@ def prepare(a, b, service, kind):
     return (a, path, dict(stop.form(a, path), csrf_token=auth.csrf(a))), (b, work, dict(body, csrf_token=auth.csrf(b)))
 
 
-@pytest.mark.parametrize("kind", ["ledger_handoff", "ledger_result", "lab_order", "lab_result"])
+@pytest.mark.parametrize("kind", ["ledger_handoff", "ledger_result", "stool_result", "lab_order", "lab_result"])
 @pytest.mark.parametrize("rollback", [False, True])
 @pytest.mark.parametrize("mode", ["two_apps", "uvicorn", "reverse"])
 def test_stop_race(logged, clock, loopback_listener, kind, rollback, mode):
@@ -63,7 +63,7 @@ def test_stop_race(logged, clock, loopback_listener, kind, rollback, mode):
             b = stack.enter_context(intake.another(clock, "secondshift"))
         request, work = prepare(a, b, service, kind)
         leader, follower = (work, request) if mode == "reverse" else (request, work)
-        target = kind if mode == "reverse" else "correction_correct"
+        target = ("ledger_result" if kind == "stool_result" else kind) if mode == "reverse" else "correction_correct"
         before = intake.state(service)
         with auth.delayed_review_rollback(service.engine, target, rollback), ThreadPoolExecutor(2) as pool:
             with service.engine.begin() as gate:
@@ -89,6 +89,8 @@ def test_stop_race(logged, clock, loopback_listener, kind, rollback, mode):
             index = 3 if kind.startswith("lab") else 0
             original, changed = before[index][0][0], after[index][0][0]
             assert changed == {**original, "version": original["version"] + 1}
+            with service.engine.connect() as db:
+                assert not db.exec_driver_sql("SELECT count(*) FROM exam_results").scalar_one()
             assert intake.send(b, work[1], work[2]).status_code == 409
 
 
