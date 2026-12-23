@@ -1084,17 +1084,19 @@ class ManualDashboardService:
     def issuing_import(self, data: bytes, ledger: str, owner: str):
         parsed = self._read_excel(data, ledger)
         summary, rows, targets = self._import_state(parsed)
+        if owner and (summary["blocked"] or not rows):
+            # HTTP 보류 화면에는 저장 키와 이관 묶음 번호 자체를 발급하지 않는다.
+            yield "", summary
+            return
         token = secrets.token_urlsafe(32)
         batch_id = uuid4()
-        if owner and rows and not summary["blocked"]:
+        if owner:
             days = [row.exam_date for row in rows]
             summary.update(reference=batch_id.hex[:12], earliest=min(days), latest=max(days),
                            destinations=[(self._config.kind_ledger(r.kind)["label"], r.sheet, r.row,
                                           r.exam_date, self._target_marker(r.chart_no)) for r in rows])
         # 감사 COMMIT과 화면 생성까지 성공한 뒤에만 공개한다. 기존 폼은 교체하지 않는다.
         yield token, summary
-        if owner and (summary["blocked"] or not rows):
-            return
         with self._preview_lock:
             now = self._clock.now()
             self._previews = {k: v for k, v in self._previews.items() if v.expires_at > now}
@@ -1180,9 +1182,11 @@ class ManualDashboardService:
                 raise DashboardError("잠금 대기 시간을 넘겼습니다. 원기록을 확인하고 다시 대조하세요.", 409) from None
             # COMMIT 직전까지는 업무 예외로 롤백된다. 이후에는 PostgreSQL이 거부를
             # 명시한 지연 제약 오류만 재시도한다. 연결 단절·반환 뒤 예외는 결과 불명이다.
-            rejected = (isinstance(error, DBAPIError) and not error.connection_invalidated
+            disconnected = isinstance(error, DBAPIError) and error.connection_invalidated
+            rejected = (isinstance(error, DBAPIError)
                         and getattr(error.orig, "sqlstate", None) in {"P0001", "23503", "23505", "23514"})
-            retryable = self.persistent and not isinstance(error, DashboardError) and (not committing or rejected)
+            retryable = (self.persistent and not isinstance(error, DashboardError) and not disconnected
+                         and (not committing or rejected))
             raise
         finally:
             with self._preview_lock:

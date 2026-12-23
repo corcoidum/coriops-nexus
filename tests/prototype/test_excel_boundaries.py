@@ -44,6 +44,7 @@ def blocked(logged, content, ledger):
         page = upload(client, content, ledger, path)
         assert page.status_code == 200 and "파일 전체 저장 보류" in page.text
         assert 'name="token"' not in page.text and COMMIT not in page.text
+        assert not page.context.get("token") and "reference" not in page.context["preview"]
     assert not service._previews and state(service) == before
 
 

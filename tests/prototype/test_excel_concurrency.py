@@ -83,6 +83,7 @@ def test_first_rule_sync_disconnect_does_not_poison_concurrent_result(logged, cl
             assert gate.exec_driver_sql("SELECT pg_terminate_backend(%s)", (pid,)).scalar_one()
             assert first.result(timeout=5).status_code == 500
         assert second.result(timeout=5).status_code == 303
+    safety.reject(client, form, 410)
     saved = state(service)
     assert len(saved[0]) == len(saved[3]) == 1 and not saved[2] and not saved[-1]
     with observer() as db:
