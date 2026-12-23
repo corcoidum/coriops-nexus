@@ -132,7 +132,7 @@ def _from_row(row) -> LabCase:
     hold = LabHold(row.reason, row.held_by, row.held_at, row.case_version) if row.reason else None
     order = LabOrder(row.order_id, row.order_chart, row.order_name, row.order_date,
                      tuple(row.order_kinds), row.order_ref) if row.order_id else None
-    state = "ABSENT"
+    state = "MISMATCH" if row.number_conflict else "ABSENT"
     if order:
         matches = order.matches(row.id, record) and (not record.report_ref or record.report_ref == order.report_ref)
         state = "MATCH" if matches else "MISMATCH"
@@ -167,8 +167,14 @@ class PostgresLabStore:
         from app.modules.corrections.log import events
 
         o = lab_orders.c
+        # 0006의 고정 번호가 다른 회차에 있으면 미도착으로 분류하지 않는다. 상대 정보는 읽지 않는다.
+        other = lab_orders.alias()
+        conflict = select(other.c.id).where(lab_cases.c.report_ref != "",
+                                             other.c.report_ref == lab_cases.c.report_ref,
+                                             other.c.id != lab_cases.c.id).exists()
         pending = select(events.c.id).where(events.c.lab_id == lab_cases.c.id).exists()
         return (select(lab_cases, pending.label("correction_pending"), o.id.label("order_id"),
+                       conflict.label("number_conflict"),
                        o.chart_no.label("order_chart"), o.patient_name.label("order_name"),
                        o.received_date.label("order_date"), o.exam_kinds.label("order_kinds"),
                        o.report_ref.label("order_ref"), patients.c.chart_no, patients.c.name.label("patient_name"),

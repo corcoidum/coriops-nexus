@@ -298,3 +298,65 @@ def test_past_handoff_distinguishes_unknown_source_and_owner(logged, clock):
     with intake.another(clock, "secondshift") as b:
         assert b.get(path).status_code == 409
     assert before == intake.state(service)
+
+
+@pytest.mark.parametrize("same_patient", [True, False])
+@pytest.mark.parametrize("received", [True, False])
+def test_0006_number_belongs_to_another_order(logged, same_patient, received):
+    a, service = logged
+    lab_service = a.app.state.lab_service
+    key, other = uuid4(), uuid4()
+    ref = "TEST-LAB-0101"
+    auth.source_order(service.engine, key)
+    lab_service.register(chart_no="T-L0101", patient_name="테스트혈액", received_date=date(2026, 11, 5),
+                         exam_kinds=["일반검진6종"], registered_by="firstshift", intake_id=key, report_ref=ref)
+    if received:
+        assert auth.lab_result(a, auth.csrf(a), key).status_code == 303
+    config = auth.alembic_config()
+    command.downgrade(config, "0006_export_actor")
+    try:
+        with service.engine.connect() as db:
+            assert db.exec_driver_sql("SELECT report_ref FROM lab_cases").scalar_one() == ref
+    finally:
+        command.upgrade(config, "head")
+    before = lab_service.case(key)
+    assert before.order_state == "ABSENT"
+    if received:
+        assert before.missing_review_basis
+    details = {} if same_patient else dict(chart="T-9998", name="합성대조금지")
+    auth.source_order(service.engine, other, **details)
+    path = f"/lab/cases/{key}/"
+    if received:
+        assert send(a, path + "mark-critical", dict(version=2, critical_items="AST")).status_code == 303
+        assert str(key) in a.get("/critical").text
+        assert send(a, path + "report-critical", dict(version=3, reported_items="AST")).status_code == 303
+        saved = lab_service.case(key)
+        assert saved.reported
+        result = send(a, path + "check", dict(version=4))
+        print("LEGACY_CONFLICT", saved.order_state, saved.stage, result.status_code)
+        assert result.status_code == 409 and lab_service.case(key) == saved
+    else:
+        assert auth.lab_result(a, auth.csrf(a), key).status_code == 422
+        assert send(a, path + "bind-order", dict(report_ref=ref, version=1)).status_code == 422
+    case = lab_service.case(key)
+    assert case.order_state == "MISMATCH" and case.stage == "HOLD" and case.record.report_ref == ref
+    assert case.record.received == received and not case.checked_at
+    for url in ("/corrections", f"/corrections/lab/{key}", f"/lab?selected_id={key}"):
+        html = a.get(url).text
+        assert str(key) in html and "원의뢰 불일치" in html
+        assert all(v not in html for v in ("T-9998", "합성대조금지", str(other)))
+    assert not any(row.target_type == "lab_check" for row in auth.logs(service.engine))
+
+
+def test_unbound_and_absent_order_are_not_number_conflicts(logged):
+    a, service = logged
+    key = uuid4()
+    assert auth.lab_intake(a, auth.csrf(a), intake_id=str(key)).status_code == 303
+    lab_service = a.app.state.lab_service
+    auth.source_order(service.engine, uuid4())
+    assert lab_service.case(key).order_state == "ABSENT"
+    auth.source_order(service.engine, key, "TEST-OWN")
+    assert lab_service.case(key).order_state == "MATCH" and lab_service.case(key).record.report_ref == ""
+    assert str(key) not in a.get("/corrections").text
+    assert send(a, f"/lab/cases/{key}/bind-order", dict(report_ref="TEST-OWN", version=1)).status_code == 303
+    assert lab_service.case(key).order_state == "MATCH"
