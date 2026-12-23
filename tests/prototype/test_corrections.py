@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 from alembic import command
 import pytest
+from ledger_helpers import import_token
 from sqlalchemy.exc import DBAPIError
 
 import test_auth_access_log as auth
@@ -419,7 +420,7 @@ def test_imported_entrustment_is_not_a_pending_or_verified_app_handoff(logged):
     preview = a.post("/ledger/import/preview", data={"csrf_token": auth.csrf(a)},
                      files={"ledger_file": ("test.xlsx", intake.workbook_bytes(biopsy=rows, extra_sheet=False))},
                      follow_redirects=False)
-    token = preview.headers["location"].split("token=")[1]
+    token = import_token(preview)
     assert send(a, "/ledger/import/commit", {"token": token}).status_code == 303
     entries = sorted(service._store.entries(), key=lambda item: item.chart_no)
     assert len(entries) == 3

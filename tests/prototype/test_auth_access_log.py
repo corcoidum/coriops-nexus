@@ -37,7 +37,7 @@ from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardServ
 from app.modules.screening_lab.dashboard import LabDashboardService
 from app.modules.screening_lab.model import LabOrder
 from app.modules.screening_lab.store import MemoryLabStore, PostgresLabStore, lab_orders
-from ledger_helpers import request_fields, FixedClock, biopsy_row, period_book, workbook_bytes
+from ledger_helpers import import_token, request_fields, FixedClock, biopsy_row, period_book, workbook_bytes
 
 ROOT = Path(__file__).resolve().parents[2]
 PASSWORD = "합성-비밀번호-0001"
@@ -83,7 +83,7 @@ def parts(clean, clock, tmp_path):
     auth = AuthService(clean, clock)
     logger = AccessLogger(clean, clock)
     service = ManualDashboardService(clock=clock, store=PostgresStore(clean), export_dir=tmp_path)
-    app = create_app(service, auth=auth, access_log=logger)
+    app = create_app(service, auth=auth, access_log=logger, synthetic_imports=True)
     return app, auth, logger, service
 
 
@@ -174,7 +174,6 @@ def test_audit_failure_rolls_back_business_tasks_and_outputs(parts, clean, tmp_p
     token = None
     if operation == "import":
         content = workbook_bytes(biopsy=[biopsy_row(day, "T9499999", "T-9499", "테스트가져오기")])
-        token = service.preview_import(content)
     paths = {
         "register": ("/ledger/register", {"kind": "BIOPSY", "chart_no": "T-9498", "patient_name": "테스트신규",
                                          "exam_date": day.isoformat(), "procedure_type": "stomach", "specimen_count": "1"}),
@@ -207,6 +206,10 @@ def test_audit_failure_rolls_back_business_tasks_and_outputs(parts, clean, tmp_p
         assert login(client, "atomicdoctor").status_code == 303
         csrf_token = csrf(client)
         path, data = paths[operation]
+        if operation == "import":
+            token = import_token(client.post("/ledger/import/preview", data={"csrf_token": csrf_token},
+                                             files={"ledger_file": ("합성.xlsx", content)}))
+            data["token"] = token
         data.update(request_fields(client, path, data.get("kind")))
         before_logs = len(logs(clean))
         before_runs = service.tasks.store.runs()
@@ -221,7 +224,8 @@ def test_audit_failure_rolls_back_business_tasks_and_outputs(parts, clean, tmp_p
         assert service._store.exports() == [] and list(tmp_path.glob("*.xlsx")) == []
         assert len(logs(clean)) == before_logs and logger.verify()["ok"]
         if token is not None:
-            assert service.preview(token)["new_total"] == 1
+            assert import_token(client.post("/ledger/import/review",
+                                            data={"csrf_token": csrf_token, "token": token})) == token
             assert service._store.imports() == []
         # rollback 뒤 같은 입력으로 다시 시도할 수 있어야 한다(미리보기·파일명·규칙 ID 포함).
         failing = False
@@ -1340,7 +1344,7 @@ def test_reconcile_inclusive_range_across_months_and_audit(parts, ledger):
         link = f"{path}?selected_id={entry.id}"
         assert link in page.text and "합성대조" in client.get(link).text
         assert [(log.action, log.subject_ref) for log in logs(service.engine)
-                if log.target_type == "excel_reconcile"] == [("LIST", "T-8000")]
+                if log.target_type == "excel_reconcile"] == [("LIST", str(entry.patient_id))]
         duplicate = period_book(ledger, [rows[0], corrected])
         held = client.post("/ledger/reconcile", data=data, files={"ledger_file": ("합성.xlsx", duplicate)})
         assert "DB 대조 보류 1건" in held.text and "시트 1 2행" in held.text and "시트 1 3행" in held.text
@@ -1386,7 +1390,7 @@ def test_reconcile_duplicate_ref_holds_db_before_numberless_row_in_any_order(par
         assert "동일 0건 · 차이 0건" in page.text and "시트 1 2행" in page.text and "보류된 건" in page.text
         for marker in ("합성보류", "T870001", "T-8700", "합성1", "합성2", "/ledger/import/commit", 'name="token"'):
             assert marker not in page.text
-    assert service._store.entries() == before and service._preview is None
+    assert service._store.entries() == before and not service._previews
 
 
 def test_blood_recovery_previous_month_duplicate_and_recheck(parts, clock):
@@ -1437,7 +1441,12 @@ def test_excel_sheet_names_never_reach_responses_or_audit_and_commit_remains_one
         data = {"csrf_token": token, "ledger": "clo"}
         preview = client.post("/ledger/import/preview", data=data, files=files)
         assert preview.status_code == 200 and "읽지 않은 시트: 시트 1" in preview.text and "시트 2 3행" in preview.text
-        commit = {"csrf_token": token, "token": preview.text.split('name="token" value="')[1].split('"')[0]}
+        assert "전체 저장 보류" in preview.text and 'name="token"' not in preview.text
+        sheet.delete_rows(3)
+        valid = BytesIO()
+        book.save(valid)
+        good = client.post("/ledger/import/preview", data=data, files={"ledger_file": ("합성.xlsx", valid.getvalue())})
+        commit = {"csrf_token": token, "token": import_token(good)}
         check = client.post("/ledger/reconcile", data={**data, "start": "2026-10-31", "end": "2026-10-31"}, files=files)
         assert "시트 2 2행" in check.text and "시트 2 3행" in check.text
         assert "대조 미완료" in check.text and 'name="token"' not in check.text and not service._store.entries()
@@ -2361,7 +2370,8 @@ def test_lab_unreported_alert_survives_interrupted_review_and_shift(parts, clock
 @contextmanager
 def delayed_review_rollback(other, target="lab_review_start", rollback=True):
     assert target in {"lab_review_start", "lab_hold", "lab_critical_mark", "correction_correct",
-                      "ledger_handoff", "ledger_result", "lab_result", "lab_order"}
+                      "ledger_handoff", "ledger_result", "lab_result", "lab_order", "lab_pdf_commit",
+                      "excel_commit", "excel_preview", "ledger_entry"}
     fault = "RAISE EXCEPTION 'SYNTHETIC_START_FAILURE';" if rollback else ""
     with other.begin() as db:
         db.exec_driver_sql(f"""
@@ -2477,6 +2487,9 @@ def competing_upload(client, mode, receipt, token):
                            files={"file": ("synthetic.pdf", pdf_bytes())})
     url = "/ledger/reconcile" if mode == "reconcile" else "/ledger/import/preview"
     data = {"ledger": "tissue", "start": "2026-11-01", "end": "2026-11-05", "csrf_token": token}
+    if mode != "reconcile":
+        data.pop("start")
+        data.pop("end")
     row = biopsy_row(date(2026, 11, 3), "TEST-U01", "T-U001", "합성미리보기")
     return client.post(url, data=data, files={"ledger_file": ("synthetic.xlsx", period_book("tissue", [row]))})
 
@@ -2492,9 +2505,9 @@ def test_preview_audit_commit_failure_preserves_prior_tokens(parts, mode):
         assert ordered_intake(client, token).status_code == 303
         [before] = PostgresLabStore(service.engine).cases()
         first = competing_upload(client, mode, before.id, token)
-        assert first.status_code == 303
+        assert first.status_code == (303 if mode == "pdf" else 200)
         previews = app.state.pdf_assist._previews.copy()
-        excel = service._preview
+        excel = service._previews.copy()
         history = logs(service.engine)
         with service.engine.begin() as db:
             db.exec_driver_sql("""
@@ -2516,9 +2529,13 @@ def test_preview_audit_commit_failure_preserves_prior_tokens(parts, mode):
                 db.exec_driver_sql("DROP FUNCTION synthetic_preview_failure()")
         assert logs(service.engine) == history and logger.verify()["ok"]
         assert PostgresLabStore(service.engine).cases() == [before]
-        assert app.state.pdf_assist._previews == previews and service._preview is excel
-        assert client.get(first.headers["location"]).status_code == 200
-        assert competing_upload(client, mode, before.id, token).status_code == 303
+        assert app.state.pdf_assist._previews == previews and service._previews == excel
+        if mode == "pdf":
+            assert client.get(first.headers["location"]).status_code == 200
+        else:
+            prior = import_token(first)
+            assert import_token(client.post("/ledger/import/review", data={"token": prior, "csrf_token": token})) == prior
+        assert competing_upload(client, mode, before.id, token).status_code == first.status_code
 
 
 @pytest.mark.parametrize("reported", [False, True])
@@ -2579,7 +2596,7 @@ def test_lab_single_uvicorn_during_review_rollback(parts, monkeypatch, reported,
             status, body = second.result(timeout=10)
             assert probe.result(timeout=10) == 200
             if mode != "control":
-                expected = 403 if mode.startswith("denied") else 200 if mode == "reconcile" else 303
+                expected = 403 if mode.startswith("denied") else 200 if mode in ("reconcile", "import") else 303
                 assert upload.result(timeout=10).status_code == expected
             stage = PostgresLabStore(engine).cases()[0].stage
             count = sum(r.target_type == "lab_check" for r in logs(engine))

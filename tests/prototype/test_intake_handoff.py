@@ -20,7 +20,7 @@ from app.kernel.form_requests import digest
 from app.main import create_app
 from app.modules.endoscopy_pathology.ledger_db import PostgresStore, database_url
 from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
-from ledger_helpers import biopsy_row, request_fields, workbook_bytes
+from ledger_helpers import import_token, biopsy_row, request_fields, workbook_bytes
 from pdf_helpers import pdf_bytes
 import test_auth_access_log as fixtures
 
@@ -36,7 +36,7 @@ def another(clock, username):
     other = create_engine(database_url())
     try:
         app = create_app(ManualDashboardService(clock=clock, store=PostgresStore(other)),
-                         auth=AuthService(other, clock), access_log=AccessLogger(other, clock))
+                         auth=AuthService(other, clock), access_log=AccessLogger(other, clock), synthetic_imports=True)
         with fixtures.client_for(app) as client:
             assert fixtures.login(client, username).status_code == 303
             yield client
@@ -392,8 +392,7 @@ def test_import_unknown_count_blocks_whole_handoff_even_after_filtering(logged, 
     preview = client.post("/ledger/import/preview", data={"csrf_token": fixtures.csrf(client)},
                           files={"ledger_file": ("test.xlsx", workbook_bytes(biopsy=rows, extra_sheet=False))},
                           follow_redirects=False)
-    assert preview.status_code == 303
-    token = preview.headers["location"].split("token=")[1]
+    token = import_token(preview)
     assert send(client, "/ledger/import/commit", {"token": token}).status_code == 303
     before = state(service)
     view = service.snapshot()

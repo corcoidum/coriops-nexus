@@ -74,7 +74,9 @@ def test_ignored_note_column_never_reaches_storage_or_screen(service):
     app = create_app(service)
     token = service.preview_import(standard_workbook())
     with TestClient(app) as client:
-        preview_page = client.get(f"/ledger/excel?token={token}").text
+        preview_page = client.post("/ledger/preview", data={"csrf_token": app.state.csrf_token},
+                                   files={"ledger_file": ("합성.xlsx", standard_workbook())}).text
+        assert "파일 미리보기" in preview_page and 'name="token"' not in preview_page
         service.commit_import(token)
         dashboard = client.get("/dashboard").text
 
@@ -232,23 +234,18 @@ def test_bulk_not_required_closes_selected_imported_rows_together(service):
 
 # ---------- HTTP 경계
 
-def test_upload_route_previews_and_commit_route_saves(service):
-    app = create_app(service)
+def test_demo_cannot_enable_import_without_personal_login(service):
+    app = create_app(service, synthetic_imports=True)
     with TestClient(app) as client:
+        assert "/ledger/import/preview" not in client.get("/ledger/excel").text
         response = client.post("/ledger/import/preview", data={"csrf_token": app.state.csrf_token},
                                files={"ledger_file": ("합성.xlsx", standard_workbook())}, follow_redirects=False)
-        assert response.status_code == 303
-        token = response.headers["location"].split("token=")[1]
-        page = client.get(f"/ledger/excel?token={token}")
-        assert "신규 7건 DB에 저장" in page.text
-        committed = client.post("/ledger/import/commit", data={"csrf_token": app.state.csrf_token, "token": token},
-                                follow_redirects=False)
-        assert committed.status_code == 303
-    assert len(service._store.entries()) == 7
+        assert response.status_code == 403
+    assert not service._store.entries() and not service._previews
 
 
 def test_upload_requires_csrf_and_size_limit(service):
-    app = create_app(service)
+    app = create_app(service, synthetic_imports=True)
     with TestClient(app) as client:
         denied = client.post("/ledger/import/preview", data={"csrf_token": "INVALID"},
                              files={"ledger_file": ("합성.xlsx", standard_workbook())})
@@ -311,7 +308,7 @@ def test_reconcile_requires_valid_explicit_period_and_permission(service, change
     app = create_app(service)
     with TestClient(app) as client:
         assert compare(client, app, period_book("clo", [CLO_ROW]), **changes).status_code == status
-    assert not service._store.entries() and service._preview is None
+    assert not service._store.entries() and not service._previews
 
 
 @pytest.mark.parametrize("ledger", ["tissue", "clo"])
@@ -347,7 +344,7 @@ def test_reconcile_across_sheets_excludes_outside_before_matching_and_marks_erro
         ("시트 1", 3), ("시트 1", 4), ("시트 2", 3)]
     counts = [sheet["counts"] for sheet in result["sheets"]]
     assert [(c["duplicates"], c["invalid"], c["errors"], c["outside"]) for c in counts] == [(2, 2, 1, 1), (1, 0, 0, 1)]
-    assert service._preview is None and not service._store.entries()
+    assert not service._previews and not service._store.entries()
 
 
 def test_reconcile_correction_cancellation_reentry_and_review_are_read_only(service):
@@ -369,8 +366,8 @@ def test_reconcile_correction_cancellation_reentry_and_review_are_read_only(serv
         # 취소로 원본에서 사라진 것인지 누락인지 사람이 확인한다. 자동 삭제하지 않는다.
         assert "DB에만 1건" in compare(client, app, period_book("clo", [])).text
         assert "대조 미완료" in compare(client, app, period_book("clo", [[*CLO_ROW[:4], "!" * 30]])).text
-        assert client.post("/ledger/import/commit", data={"csrf_token": app.state.csrf_token}).status_code == 410
-    assert service._store.entries() == before and service._preview is None
+        assert client.post("/ledger/import/commit", data={"csrf_token": app.state.csrf_token}).status_code == 403
+    assert service._store.entries() == before and not service._previews
 
 
 def test_duplicate_db_candidates_are_not_arbitrarily_paired(service):
@@ -458,7 +455,7 @@ def test_other_ledgers_result_column_cannot_confirm_a_match(service, ledger):
         assert "선택한 장부의 결과 열이 아님" in page and "대조 미완료" in page
         assert "동일 0건" in page and "비교 항목 일치" not in page and "건너뜀" in page
         assert row[3 if ledger == "tissue" else 2] not in page and "/ledger/import/commit" not in page
-    assert service._store.entries() == before and service._preview is None
+    assert service._store.entries() == before and not service._previews
 
 
 @pytest.mark.parametrize("kind, original, corrected", [
