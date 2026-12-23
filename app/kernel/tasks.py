@@ -418,7 +418,7 @@ class TaskEngine:
         """바깥 업무가 rollback되면 다음 실행에서 규칙 설정을 다시 확인한다."""
         self._synced = False
 
-    def run(self, subjects: set[UUID] | None = None) -> RuleRun:
+    def run(self, subjects: set[UUID] | None = None, *, atomic: bool = False) -> RuleRun:
         """규칙을 돌려 할 일을 맞춘다. subjects를 주면 그 대상만 열고 닫는다(업무 기록 직후)."""
         now = self._clock.now()
         self._sync(now)
@@ -444,7 +444,12 @@ class TaskEngine:
                 tx.auto_resolve(stale, now)
                 tx.insert(new)
             return run
-        except Exception as error:  # 업무 기록은 이미 끝났다. 실패를 실행 기록에 남기고 화면은 계속 쓴다.
+        except Exception as error:
+            # 업무와 함께 롤백할 때는 연결 단절·잠금 시간 초과를 호출자가 구분해야 한다.
+            # 같은 트랜잭션의 실패 기록도 취소되므로 여기서 잠금을 다시 기다리지 않는다.
+            if atomic:
+                raise
+            # 일반 업무는 종전대로 실패를 실행 기록에 남기고 화면은 계속 쓴다.
             # DB 오류 문구에는 입력값이 섞일 수 있어 예외 종류만 남긴다.
             logger.error("규칙 실행 실패: %s", type(error).__name__)
             run = RuleRun(uuid4(), now, self._clock.now(), scope, "FAILED", self.book.config_hash,

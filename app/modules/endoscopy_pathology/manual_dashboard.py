@@ -309,10 +309,7 @@ class ManualDashboardService:
         # 바뀐 검사의 할 일만 바로 열고 닫는다. 출력 기록처럼 검사가 바뀌지 않으면 돌리지 않는다.
         subjects = {e.id for e in (*changes.get("inserted", ()), *changes.get("updated", ()))}
         if subjects:
-            run = self._tasks.run(subjects)
-            if self.persistent and changes.get("import_batch") and run.status != "SUCCEEDED":
-                # 일괄 가져오기만큼은 할 일 실행기가 흡수한 실패도 최상위 업무와 함께 되돌린다.
-                raise UserError("가져오기 후속 기록을 확인할 수 없습니다. 원접수를 다시 대조하세요.", 500)
+            self._tasks.run(subjects, atomic=self.persistent and changes.get("import_batch") is not None)
 
     @staticmethod
     def _text(value: str, label: str, maximum: int, required: bool = True) -> str:

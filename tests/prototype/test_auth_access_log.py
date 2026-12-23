@@ -2368,11 +2368,13 @@ def test_lab_unreported_alert_survives_interrupted_review_and_shift(parts, clock
 
 
 @contextmanager
-def delayed_review_rollback(other, target="lab_review_start", rollback=True):
+def delayed_review_rollback(other, target="lab_review_start", rollback=True, *, check_violation=False):
     assert target in {"lab_review_start", "lab_hold", "lab_critical_mark", "correction_correct",
                       "ledger_handoff", "ledger_result", "lab_result", "lab_order", "lab_pdf_commit",
                       "excel_commit", "excel_preview", "ledger_entry"}
     fault = "RAISE EXCEPTION 'SYNTHETIC_START_FAILURE';" if rollback else ""
+    if check_violation:
+        fault = "RAISE check_violation;"
     with other.begin() as db:
         db.exec_driver_sql(f"""
             CREATE FUNCTION synthetic_start_rollback() RETURNS trigger LANGUAGE plpgsql AS $$

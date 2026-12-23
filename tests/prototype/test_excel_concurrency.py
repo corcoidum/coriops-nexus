@@ -6,7 +6,7 @@ from datetime import date, timedelta
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 
 from app.kernel.access_log import LOCK_KEY
 from app.modules.endoscopy_pathology.ledger_db import database_url
@@ -175,3 +175,89 @@ def test_full_run_preserves_manual_resolution_and_original_task_ids(logged, cloc
     clock.moment += timedelta(minutes=6)
     assert client.get("/tasks?scope=all").status_code == 200
     assert overdue_tasks() == [(entry, status, key, "합성확인") for entry, _, key, _ in before]
+
+
+@pytest.mark.parametrize("stage", ["rule_insert", "commit"])
+@pytest.mark.parametrize("next_path", [safety.REVIEW, COMMIT])
+def test_database_disconnect_retires_form_before_any_retry(logged, stage, next_path):
+    client, service = logged
+    form = issue(client)
+    before = state(service)
+    target = None
+    terminated = []
+
+    def terminate(connection):
+        # 다른 작업과 공유하지 않는 합성 PG에서 이 폼의 규칙 실행 연결만 끊는다.
+        pid = connection.connection.driver_connection.info.backend_pid
+        with observer() as db:
+            assert db.exec_driver_sql("SELECT pg_terminate_backend(%s, 2000)", (pid,)).scalar_one()
+        terminated.append(pid)
+
+    def on_statement(connection, cursor, sql, params, context, many):
+        nonlocal target
+        if sql.startswith("INSERT INTO rule_runs") and target is None:
+            target = connection
+            if stage == "rule_insert":
+                terminate(connection)
+
+    def on_commit(connection):
+        if connection is target and stage == "commit":
+            terminate(connection)
+
+    event.listen(service.engine, "before_cursor_execute", on_statement)
+    event.listen(service.engine, "commit", on_commit)
+    try:
+        response = client.post(COMMIT, data=form)
+    finally:
+        event.remove(service.engine, "before_cursor_execute", on_statement)
+        event.remove(service.engine, "commit", on_commit)
+    assert len(terminated) == 1 and response.status_code == 500
+    assert all(word not in response.text for word in ("57P01", "rule_runs", "INSERT", form["token"]))
+    refused = client.post(next_path, data=form)
+    assert refused.status_code == 410 and "저장 여부를 판단할 수 없습니다" in refused.text
+    assert COMMIT not in refused.text and state(service) == before
+    assert client.get("/dashboard").status_code == 200
+    fresh = issue(client)
+    assert client.post(COMMIT, data=fresh).status_code == 200
+    safety.reject(client, fresh, 410)
+    saved = state(service)
+    assert len(saved[0]) == len(saved[1]) == len(saved[2]) == len(saved[-1]) == 1
+
+
+def test_rule_timeout_is_not_retried_to_record_a_failed_import(logged):
+    client, service = logged
+    assert service.tasks.run().status == "SUCCEEDED"
+    form = issue(client)
+    before = state(service)
+    attempts = []
+
+    def count_lock(connection, cursor, sql, params, context, many):
+        if "pg_advisory_xact_lock" in sql and isinstance(params, dict) and params.get("key") == 7340012:
+            attempts.append(1)
+
+    event.listen(service.engine, "before_cursor_execute", count_lock)
+    try:
+        with observer() as gate:
+            gate.exec_driver_sql("SELECT pg_advisory_xact_lock(7340012)")
+            result = client.post(COMMIT, data=form)
+            assert attempts == [1]
+            assert result.status_code == 409 and "대기 시간" in result.text
+            assert state(service) == before
+    finally:
+        event.remove(service.engine, "before_cursor_execute", count_lock)
+    safety.reject(client, form, 410)
+    assert state(service) == before
+
+
+def test_confirmed_check_violation_allows_one_explicit_retry(logged):
+    client, service = logged
+    form = issue(client)
+    before = state(service)
+    with auth.delayed_review_rollback(service.engine, "excel_commit", check_violation=True):
+        failed = client.post(COMMIT, data=form)
+    assert failed.status_code == 500 and "23514" not in failed.text and state(service) == before
+    assert import_token(client.post(safety.REVIEW, data=form)) == form["token"]
+    assert client.post(COMMIT, data=form).status_code == 200
+    safety.reject(client, form, 410)
+    saved = state(service)
+    assert len(saved[0]) == len(saved[2]) == len(saved[-1]) == 1
