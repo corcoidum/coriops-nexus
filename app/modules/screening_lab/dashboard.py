@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import date
 from threading import RLock
@@ -82,11 +82,12 @@ class LabDashboardService:
     @contextmanager
     def result_transaction(self, case_id: UUID):
         """번호 연결·수기·PDF 결과도 1A 종결처럼 원행을 먼저 선점한다."""
-        with self._store.transaction() if self.persistent else self.transaction():
+        with ExitStack() as locks, self._store.transaction() if self.persistent else self.transaction():
             if self.persistent:
                 case = self._store.lock_for_check(case_id)
                 if case.record.received:
                     raise UserError("이미 결과가 입력됐습니다. 다시 조회해 주세요.", 409)
+                locks.enter_context(self._lock)  # 원회차 선점 후 기존 감사·커밋까지의 직렬화도 유지한다.
             yield
 
     def now(self):
