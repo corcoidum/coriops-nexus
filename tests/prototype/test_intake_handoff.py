@@ -271,6 +271,36 @@ def test_handoff_names_reject_controls_and_decomposed_defaults_before_writing(lo
     assert state(service) == saved
 
 
+def test_handoff_invisible_names_and_disguised_defaults_keep_entire_batch_pending(logged):
+    client, service = logged
+    assert send(client, REGISTER, intake(client, "BIOPSY")).status_code == 303
+    form = handoff(client)
+    before = state(service)
+    for field, default in (("registered_by", "테스트 접수자"), ("handed_by", "테스트 인계자"),
+                           ("receiver_name", "테스트 수령인")):
+        for char in "\u3164\uffa0\u115f\u1160\u034f\ufe00\ufe0f\U000e0100\U000e01ef\u2800\u0301":
+            for bad in (char, char + default, default[:1] + char + default[1:], default + char):
+                assert send(client, HANDOFF, {**form, field: bad}).status_code == 422
+                assert state(service) == before
+                pickup = service.snapshot()["pickup"]
+                assert (pickup["pending_cases"], pickup["pending_specimens"]) == (1, 2)
+    all_fillers = dict.fromkeys(("registered_by", "handed_by", "receiver_name"), "\u3164")
+    assert send(client, HANDOFF, {**form, **all_fillers}).status_code == 422
+    assert state(service) == before
+    valid = {**form, "registered_by": unicodedata.normalize("NFD", "합성Café"),
+             "handed_by": "합성नमस्ते", "receiver_name": "합성森\U000e0100\u2801"}
+    response = send(client, HANDOFF, valid)
+    assert response.status_code == 303
+    saved = state(service)
+    [record] = saved[2]
+    for field in ("registered_by", "handed_by", "receiver_name"):
+        assert record[0][field] == unicodedata.normalize("NFC", valid[field])
+    assert len(saved[-1]) == len(saved[-2]) == 2
+    assert saved[-2][-1].target_type == "ledger_handoff"
+    assert send(client, HANDOFF, valid).headers["location"] == response.headers["location"]
+    assert state(service) == saved
+
+
 def test_handoff_forgeries_defaults_and_changed_pending_set(logged):
     client, service = logged
     assert send(client, REGISTER, intake(client, "BIOPSY")).status_code == 303
@@ -302,7 +332,7 @@ def test_new_lab_http_requires_receipt_uuid_and_retries_same_request(logged):
     data = intake(client, "LAB")
     key = data["intake_id"]
     before = state(service)
-    for value in (None, "", "  ", "not-a-uuid"):
+    for value in (None, "", "  ", "not-a-uuid", "00000000-0000-0000-0000-000000000000", "0" * 32):
         bad = {**data, "intake_id": value}
         if value is None:
             del bad["intake_id"]

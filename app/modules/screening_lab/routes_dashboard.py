@@ -151,7 +151,7 @@ def register(request: Request, service: Service, fields: Annotated[dict, Depends
         if submission.result_id:
             return case_redirect(submission.result_id)
         # 구버전 완료 요청은 위에서 그대로 조회한다. 신규 HTTP 접수는 원의뢰 회차가 필요하다.
-        if intake_id is None:
+        if intake_id is None or intake_id.int == 0:
             raise UserError("원의뢰 회차 UUID를 확인해 주세요.", 422)
         case_id = service.register(chart_no=chart_no, patient_name=patient_name, received_date=form_date(received_date),
                                    exam_kinds=list(exam_kinds), sex=sex, age=age, intake_id=intake_id,

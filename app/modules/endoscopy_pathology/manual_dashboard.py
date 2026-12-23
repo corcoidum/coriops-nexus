@@ -623,14 +623,19 @@ class ManualDashboardService:
 
     def _handoff_name(self, value: str, label: str) -> str:
         # strip으로 사라지는 탭·개행도 원문에서 거부한다. 요청 지문은 제출 원문 그대로다.
-        if any(unicodedata.category(char) in {"Cc", "Cf"} for char in value):
-            raise DashboardError(f"{label}에 제어 문자나 서식 문자를 사용할 수 없습니다.", 422)
+        if any(unicodedata.category(char) in {"Cc", "Cf"} or char in "\u115f\u1160\u3164\uffa0" for char in value):
+            raise DashboardError(f"{label}에 제어·서식 문자나 한글 채움 문자를 사용할 수 없습니다.", 422)
         name = self._text(unicodedata.normalize("NFC", value), label, self._policy.staff_name_max_length)
 
         def comparable(text: str) -> str:
-            return unicodedata.normalize("NFC", "".join(text.split()))
+            # 비교할 때만 결합 부호·이체자 선택자·공백류를 제외한다. 저장할 이름의 악센트는 보존한다.
+            return "".join(c for c in unicodedata.normalize("NFD", text)
+                           if unicodedata.category(c)[0] not in "CMZ" and c != "\u2800")
 
-        if comparable(name) in {comparable(v) for v in self._policy.handoff_defaults.values()}:
+        key = comparable(name)
+        if not key:
+            raise DashboardError(f"{label}에 표시되는 이름을 입력해 주세요.", 422)
+        if key in {comparable(v) for v in self._policy.handoff_defaults.values()}:
             raise DashboardError("시연 기본값을 사용할 수 없습니다. 세 담당자를 직접 확인해 주세요.", 422)
         return name
 
