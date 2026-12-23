@@ -1,12 +1,13 @@
 # FHIR 개념 대응
 
-> 원천: `ontology/coriops.yaml` · SHA-256 `094b0544362f985ac1426cac814a7bb34fa5f25737a381c410c62fd80ad90574`
+> 원천: `ontology/coriops.yaml` · SHA-256 `5655f52f91ad5e09205c61e2811b1be7c449c47d2bcaa56d8deba59be5b0e2a9`
 > `python scripts/gen_docs.py`가 만든 문서다. 직접 고치지 말고 YAML을 고친 뒤 다시 만든다.
 
 참조판: FHIR R4 4.0.1. 아래는 개념 대응이며 FHIR 적합성·profile·변환·서버 구현을 의미하지 않는다(Stage G). [HL7 공식 Resource Index](https://hl7.org/fhir/R4/resourcelist.html)
 
 | 내부 클래스 | 상태 | 개념 대응 |
 |---|---|---|
+| FormEvent | 구현됨 | 직접 대응 없음 — 내부 운영 엔티티 |
 | Staff | 구현됨 | Practitioner |
 | StaffRole | 구현됨 | PractitionerRole |
 | PermissionHistory | 구현됨 | 직접 대응 없음 — 내부 운영 엔티티 |

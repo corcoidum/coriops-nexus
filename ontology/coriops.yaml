@@ -40,6 +40,22 @@ registries:
   permissions: {source: config/security.yaml, key: authentication.permissions, owner: kernel}
 classes:
   # ---------- kernel: 계정·권한·접속기록 (구현됨, app/kernel/security_db.py)
+  FormEvent:
+    status: implemented
+    table: form_events
+    layer: kernel
+    fhir: null
+    description: 수기 요청 발급·중복 후보 확인·완료 근거. 원문 없이 요청별 입력 지문과 대상 집합을 보존한다
+    fields:
+      request_id: {type: uuid}
+      actor_id: {type: uuid, references: Staff}
+      operation: {type: string}
+      phase: {type: string}
+      fingerprint: {type: string}
+      targets: {type: jsonb}
+      result_id: {type: uuid, nullable: true}
+    unique: [[request_id, phase]]
+    constraints: [추가 전용, 완료 행과 업무 및 성공 감사를 함께 확정]
   Staff:
     status: implemented
     table: staff

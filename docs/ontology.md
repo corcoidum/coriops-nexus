@@ -1,6 +1,6 @@
 # Ontology 데이터 사전
 
-> 원천: `ontology/coriops.yaml` · SHA-256 `094b0544362f985ac1426cac814a7bb34fa5f25737a381c410c62fd80ad90574`
+> 원천: `ontology/coriops.yaml` · SHA-256 `5655f52f91ad5e09205c61e2811b1be7c449c47d2bcaa56d8deba59be5b0e2a9`
 > `python scripts/gen_docs.py`가 만든 문서다. 직접 고치지 말고 YAML을 고친 뒤 다시 만든다.
 
 실제 운영 흐름(A04~A13)에 맞춘 정식 모델이다. `implemented`는 실제 테이블이 있고 시험(`tests/prototype/test_ontology.py`)이 열·타입·NULL·FK·UNIQUE 일치를 검사한다. `planned`는 표시된 단계에서 구현한다.
@@ -9,6 +9,7 @@
 
 | 클래스 | 위치 | 상태 | 저장 | 설명 |
 |---|---|---|---|---|
+| [FormEvent](#formevent) | kernel | 구현됨 | 테이블 `form_events` | 수기 요청 발급·중복 후보 확인·완료 근거. 원문 없이 요청별 입력 지문과 대상 집합을 보존한다 |
 | [Staff](#staff) | kernel | 구현됨 | 테이블 `staff` | 직원 개인 계정. 공용 계정을 만들지 않는다 |
 | [StaffRole](#staffrole) | kernel | 구현됨 | 테이블 `staff_roles` | 직원 1명의 역할 1개. 원장이 DOCTOR와 PRIVACY_OFFICER를 겸할 수 있다 |
 | [PermissionHistory](#permissionhistory) | kernel | 구현됨 | 테이블 `permission_history` | 역할·사용 여부 변경 전후 |
@@ -44,6 +45,26 @@
 테이블이 있는 모든 클래스에 적용한다.
 
 ## 클래스
+
+### FormEvent
+
+수기 요청 발급·중복 후보 확인·완료 근거. 원문 없이 요청별 입력 지문과 대상 집합을 보존한다
+
+위치 `kernel` · 구현됨 · 테이블 `form_events` · FHIR `직접 대응 없음`
+
+| 필드 | 타입 | NULL | 제약 |
+|---|---|---|---|
+| request_id | uuid | 금지 | — |
+| actor_id | uuid | 금지 | FK → Staff |
+| operation | string | 금지 | — |
+| phase | string | 금지 | — |
+| fingerprint | string | 금지 | — |
+| targets | jsonb | 금지 | — |
+| result_id | uuid | 허용 | — |
+
+복합 UNIQUE: `request_id, phase`
+
+제약: 추가 전용 / 완료 행과 업무 및 성공 감사를 함께 확정
 
 ### Staff
 
