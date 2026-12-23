@@ -356,3 +356,46 @@ def test_revoked_session_while_waiting_for_intake_lock_rolls_back(logged):
             client.app.state.auth.logout(client.cookies["coriops_session"])
         assert job.result(timeout=10).status_code == 403
     assert state(service) == before and not service._confirming
+
+
+def test_task_failure_cannot_leave_an_import_batch_or_success_log(logged, monkeypatch):
+    client, service = logged
+    form = issue(client)
+    before = state(service)
+
+    def fail(now):
+        raise RuntimeError("SYNTHETIC_RULE_ERROR")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service.tasks, "_evaluate", fail)
+        failed = client.post(COMMIT, data=form)
+    assert failed.status_code == 500 and "SYNTHETIC_RULE_ERROR" not in failed.text
+    assert state(service) == before
+    assert import_token(client.post(REVIEW, data=form)) == form["token"]
+    assert client.post(COMMIT, data=form, follow_redirects=False).status_code == 303
+    assert len(state(service)[-1]) == 1
+
+
+def test_expired_while_waiting_for_audit_never_commits(logged, clock):
+    client, service = logged
+    form = issue(client)
+    before = state(service)
+    with ThreadPoolExecutor(1) as pool:
+        with service.engine.begin() as gate:
+            gate.exec_driver_sql("SELECT pg_advisory_xact_lock(%s)", (LOCK_KEY,))
+            job = pool.submit(client.post, COMMIT, data=form)
+            wait_for_lock(gate, LOCK_KEY, job)
+            clock.moment += timedelta(minutes=15)
+        assert job.result(timeout=10).status_code == 410
+    assert state(service) == before and not service._confirming
+
+
+def test_missing_specimen_is_not_new_or_a_match(logged):
+    client, service = logged
+    assert intake.send(client, intake.REGISTER, intake.intake(client, "CLO")).status_code == 303
+    with service.engine.begin() as db:
+        assert db.exec_driver_sql("DELETE FROM specimens").rowcount == 1
+    before = state(service)
+    page = upload(client, ledger="clo")
+    assert page.status_code == 409 and "검체 근거" in page.text and COMMIT not in page.text
+    assert state(service) == before and not service._previews
