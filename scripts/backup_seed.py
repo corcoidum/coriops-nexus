@@ -58,6 +58,9 @@ def lab_client(engine, clock, username):
                     for _ in REVIEW_NUMBERS] if username == "lab-review" else []
 
         def post(path, expected=303, **fields):
+            if path.startswith("/corrections/"):
+                page = client.get(path).text
+                fields["request_id"] = page.split('name="request_id" value="')[1].split('"')[0]
             if path == "/lab/cases":
                 fields["request_id"] = requests.pop()
             if client.post(path, data={"csrf_token": token, **fields}).status_code != expected:
@@ -102,6 +105,15 @@ def seed_reviews(engine, clock):
         with patch.object(LabDashboardService, "mark_critical", side_effect=RuntimeError("SYNTHETIC_STOP")) as stop:
             review(paths[4] + "/mark-critical", 500, version=4, critical_items=["AST", "Hb"])
             stop.assert_called_once()
+        with engine.connect() as db:
+            key = db.exec_driver_sql("""
+                SELECT l.id FROM lab_cases l JOIN patients p ON p.id=l.patient_id WHERE chart_no='T-3001'
+            """).scalar_one()
+        path = f"/corrections/lab/{key}"
+        clock.minute = 5
+        review(path, version=1, action="CANCEL", reason="DUPLICATE", evidence="REGISTER", confirmed="1")
+        report(path, version=2, action="TAKEOVER", reason="DUPLICATE", evidence="STOP", confirmed="1")
+        report(path, version=3, action="RECHECK", reason="DUPLICATE", evidence="ORDER", confirmed="1")
 
 
 def seed_legacy():

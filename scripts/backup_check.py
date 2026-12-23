@@ -27,7 +27,7 @@ ORIGINAL = (
     ("BIOPSY", "T-1002", "2026-11-05", "HANDOFF_PENDING", None, None, 1, None),
     ("CLO", "T-2001", "2026-10-31", "RESULT_PENDING", None, None, None, None),
     ("CLO", "T-2002", "2026-11-05", "CLOSED", None, "2026-11-05", None, None),
-    ("LAB", "T-3001", "2026-10-31", "RESULT_PENDING", None, None, None, ""),
+    ("LAB", "T-3001", "2026-10-31", "HOLD", None, None, None, ""),
     ("LAB", "T-BACKUP0001", "2026-11-05", "REVIEW_PENDING", None, "2026-11-05", None, "TEST-BACKUP-0001"),
     ("LAB", "T-3101", "2026-11-05", "CRITICAL_PENDING", None, "2026-11-05", None, "TEST-LAB-01"),
     ("LAB", "T-3102", "2026-11-05", "CHECK_PENDING", None, "2026-11-05", None, "TEST-LAB-02"),
@@ -49,8 +49,29 @@ def check_handoffs(rows):
         raise ValueError("HANDOFF_TOTAL_MISMATCH")
 
 
+def check_corrections(rows):
+    if list(rows) != [(1, 1, "CANCEL", "REGISTER", "lab-review"),
+                      (2, 2, "TAKEOVER", "STOP", "lab-report"),
+                      (3, 3, "RECHECK", "ORDER", "lab-report")]:
+        raise ValueError("CORRECTION_HISTORY_MISMATCH")
+
+
 def database_rows(db):
     check_lab_sql(db)
+    check_corrections(db.exec_driver_sql("""
+        SELECT e.step, e.source_version, e.action, e.evidence, s.username
+        FROM correction_events e JOIN staff s ON s.id=e.actor_id AND e.actor_label=s.username
+        JOIN lab_cases l ON l.id=e.lab_id AND l.version=4 AND NOT l.result_received AND l.items='[]'
+        JOIN patients p ON p.id=l.patient_id AND p.chart_no='T-3001'
+        JOIN form_events d ON d.request_id=e.id AND d.actor_id=e.actor_id AND d.result_id=l.id
+             AND d.phase='DONE' AND d.operation='STOP_lab' AND length(d.fingerprint)=64
+        JOIN form_events i ON i.request_id=e.id AND i.phase='ISSUED' AND i.actor_id=e.actor_id
+             AND i.operation=d.operation AND i.targets->>0=l.id::text AND i.targets->3=e.basis
+        JOIN access_logs a ON a.actor_id=e.actor_id AND a.subject_ref=p.chart_no AND a.outcome='OK'
+             AND a.action='CREATE' AND a.target_type='correction_'||lower(e.action)
+        WHERE e.reason='DUPLICATE' AND e.basis->>'order'='ABSENT' AND e.basis->>'received'='false'
+          AND e.created_at='2026-11-05T01:05:00Z' AND a.at=e.created_at ORDER BY e.step
+    """))
     check_handoffs(db.exec_driver_sql("""
         SELECT h.case_count, h.specimen_count, count(s.exam_id), sum(s.specimen_count)
         FROM ledger_handoffs h LEFT JOIN specimens s ON s.handoff_id=h.id GROUP BY h.id
@@ -66,7 +87,8 @@ def database_rows(db):
         LEFT JOIN exam_results r ON r.exam_id=e.id
         UNION ALL
         SELECT 'LAB', p.chart_no, l.received_date::text,
-          CASE WHEN EXISTS(SELECT FROM lab_holds WHERE case_id=l.id) THEN 'HOLD'
+          CASE WHEN EXISTS(SELECT FROM correction_events WHERE lab_id=l.id) THEN 'HOLD'
+               WHEN EXISTS(SELECT FROM lab_holds WHERE case_id=l.id) THEN 'HOLD'
                WHEN NOT l.result_received AND l.items='[]' THEN 'RESULT_PENDING'
                WHEN l.checked_at IS NULL AND l.review_history->-1->>'action'='REVIEW_STARTED'
                  THEN 'REVIEW_PENDING'

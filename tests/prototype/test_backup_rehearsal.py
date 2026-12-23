@@ -7,13 +7,25 @@ import pytest
 
 from app.modules.endoscopy_pathology.ledger_db import MemoryStore
 from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
-from scripts.backup_check import ORIGINAL, check_handoffs, check_owners, check_rows, check_triggers
+from scripts.backup_check import ORIGINAL, check_corrections, check_handoffs, check_owners, check_rows, check_triggers
 from scripts.prepare_db import TABLES
 from scripts.backup_recovery import (
     RecoveryClock, can_resume, check_supplement_audit, confirm_supplement, coverage_holds, rehearse_cutover, review_clo,
 )
 from scripts import backup_recovery, backup_recovery_trials, role_smoke
 from ledger_helpers import period_book
+
+
+@pytest.mark.parametrize("index", range(3))
+def test_correction_history_missing_or_wrong_actor(index):
+    rows = [(1, 1, "CANCEL", "REGISTER", "lab-review"), (2, 2, "TAKEOVER", "STOP", "lab-report"),
+            (3, 3, "RECHECK", "ORDER", "lab-report")]
+    check_corrections(rows)
+    with pytest.raises(ValueError, match="CORRECTION_HISTORY_MISMATCH"):
+        check_corrections(rows[:index] + rows[index + 1:])
+    rows[index] = (*rows[index][:-1], "other")
+    with pytest.raises(ValueError, match="CORRECTION_HISTORY_MISMATCH"):
+        check_corrections(rows)
 
 
 @pytest.mark.parametrize("index", [0, 2, 4, 6, 7, 8, 9, 10, 11])
