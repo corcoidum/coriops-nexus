@@ -1144,6 +1144,9 @@ class ManualDashboardService:
         key = sha256(token.encode()).digest()
         with self._preview_lock:
             preview = self._owned_preview(key, owner)
+            # DB 연결을 대기열로 쓰지 않는다. 로그인·다른 업무의 풀 여유를 남긴다.
+            if len(self._confirming) >= self._config.maximum_confirmations:
+                raise DashboardError("다른 가져오기 처리 중입니다. 원기록을 확인하고 다시 대조하세요.", 409)
             self._confirming.add(key)
         committing = retryable = False
         try:
@@ -1152,8 +1155,10 @@ class ManualDashboardService:
             if not preview.new_rows:
                 raise DashboardError("새로 저장할 행이 없습니다.", 422)
             # 1B 수기 접수와 같은 집합 잠금. DB·규칙·감사 대기 중 서비스 잠금을 잡지 않는다.
-            with database_transaction(self.engine) if self.persistent else self._lock:
+            with (database_transaction(self.engine) if self.persistent else self._lock) as db:
                 if self.persistent:
+                    db.exec_driver_sql("SELECT set_config('lock_timeout', %s, true)",
+                                       (f"{self._config.confirmation_lock_ms}ms",))
                     on_rollback(self._tasks.invalidate_sync)
                     FormJournal(self.engine, self._clock).lock()
                     try:
@@ -1171,6 +1176,8 @@ class ManualDashboardService:
                     self._check_expiry(preview)
                 committing = True
         except Exception as error:
+            if isinstance(error, DBAPIError) and getattr(error.orig, "sqlstate", None) == "55P03":
+                raise DashboardError("잠금 대기 시간을 넘겼습니다. 원기록을 확인하고 다시 대조하세요.", 409) from None
             # COMMIT 직전까지는 업무 예외로 롤백된다. 이후에는 PostgreSQL이 거부를
             # 명시한 지연 제약 오류만 재시도한다. 연결 단절·반환 뒤 예외는 결과 불명이다.
             rejected = (isinstance(error, DBAPIError) and not error.connection_invalidated

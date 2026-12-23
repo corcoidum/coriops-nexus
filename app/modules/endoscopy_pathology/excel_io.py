@@ -75,6 +75,8 @@ class LedgerAppConfig:
     sexes: dict[str, str]
     short_result_pattern: re.Pattern
     max_rows_per_sheet: int
+    maximum_confirmations: int
+    confirmation_lock_ms: int
     export: dict
     ledgers: dict[str, dict]
 
@@ -87,7 +89,12 @@ class LedgerAppConfig:
         for name, meta in raw["ledgers"].items():
             if set(meta.get("export_headers") or ()) - set(EXPORT_COLUMNS):
                 raise ValueError(f"INVALID_EXPORT_HEADERS:{name}")
+        confirmations = raw["import_confirmations"]
+        capacity, timeout = int(confirmations["maximum_in_flight"]), int(confirmations["lock_timeout_ms"])
+        if min(capacity, timeout) <= 0:
+            raise ValueError("INVALID_IMPORT_CONFIRMATIONS")
         return cls(
+            maximum_confirmations=capacity, confirmation_lock_ms=timeout,
             kinds=raw["kinds"], fields={k: tuple(v) for k, v in raw["fields"].items()},
             required_fields=tuple(raw["required_fields"]), ignored_headers=frozenset(raw["ignored_headers"]),
             procedure_types=raw["procedure_types"], sexes=raw["sexes"],
