@@ -164,3 +164,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    # 일반 pytest의 소유자 계정과 분리하여 실제 비소유 앱의 마감·출력 경합도 검사한다.
+    subprocess.run([sys.executable, "scripts/close_rehearsal.py"], cwd=ROOT, check=True)
