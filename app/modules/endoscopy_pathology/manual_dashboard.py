@@ -9,6 +9,7 @@ CLO는 원내 판정이라 인계가 없고, 결과를 기록하면 종결한다
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
@@ -36,6 +37,7 @@ from app.kernel.tasks import MemoryTaskStore, PostgresTaskStore, RuleBook, TaskE
 from app.kernel.recall import RecallItem
 from app.kernel.web import UserError
 
+from . import output_control as output
 from .excel_io import (
     EXPORT_COLUMNS, PAPER_FORMS, Issue, LedgerAppConfig, LedgerReader, ParsedWorkbook, RowDraft, WorkbookError,
     build_followup_workbook, build_paper_workbook, build_workbook, format_sex_age,
@@ -141,6 +143,8 @@ class ExportAudit:
     client_ip: str
     request_id: UUID | None = None
     reviewed_id: UUID | None = None
+    reason: str = ""
+    authorized: Callable | None = None
 
 
 class ManualDashboardService:
@@ -550,6 +554,7 @@ class ManualDashboardService:
                 selected = cases[0]
             history = self._store.exports()
             return {
+                "output_entries": in_ledger, "output_history": history,
                 "cases": cases, "matched": len(matched), "page": page, "pages": pages,
                 "counts": counts, "flags": flags, "alerts": alerts, "stages": stages,
                 "selected": selected, "today": today, "stage": stage, "query": query, "kind": kind,
@@ -678,7 +683,7 @@ class ManualDashboardService:
                            if unicodedata.category(c)[0] not in "CMZ" and c != "\u2800")
 
         key = comparable(name)
-        if not key:
+        if not any(char.isalpha() for char in key):
             raise DashboardError(f"{label}에 표시되는 이름을 입력해 주세요.", 422)
         if key in {comparable(v) for v in self._policy.handoff_defaults.values()}:
             raise DashboardError("시연 기본값을 사용할 수 없습니다. 세 담당자를 직접 확인해 주세요.", 422)
@@ -757,6 +762,8 @@ class ManualDashboardService:
                   actor: str | None):
         if self._stage(entry) != "DOCTOR_PENDING":
             raise DashboardError("결과 입력 후 원장 지시를 기록해 주세요.")
+        if entry.kind == "BIOPSY" and entry.specimen_count is None:
+            raise DashboardError("병 수 미상 · 종결을 보류하고 원자료와 실물을 대조하세요.", 409)
         if not self._config.has_followup(entry.kind):
             # 분변잠혈은 재검 날짜 없이 원장 확인만 남긴다. 메모는 선택(A23).
             if mode != "confirmed":
@@ -805,6 +812,8 @@ class ManualDashboardService:
     def complete_followup(self, entry_id: UUID, done_on: date | None, actor: str | None = None) -> None:
         with self._lock:
             entry = self._get(entry_id)
+            if entry.kind == "BIOPSY" and entry.specimen_count is None:
+                raise DashboardError("병 수 미상 · 종결을 보류하고 원자료와 실물을 대조하세요.", 409)
             if self._stage(entry) != "FOLLOWUP":
                 raise DashboardError("재검 예정 항목에서 기록해 주세요.")
             if done_on is None or done_on > self._today():
@@ -1070,6 +1079,7 @@ class ManualDashboardService:
         """엑셀 진입은 할 일 재계산과 원접수 상세 선정을 하지 않는다."""
         entries, history, today = self._store.entries(), self._store.exports(), self._today()
         return {
+            "output_entries": entries, "output_history": history,
             "today": today, "persistent": self.persistent,
             "total": sum(e.kind in self._ledger_kinds("tissue") for e in entries),
             "retention": self._retention(entries, today), "export_ready": bool(self._export_dir),
@@ -1270,27 +1280,33 @@ class ManualDashboardService:
             raise DashboardError("출력 대상자를 확인할 수 없습니다.", 409)
         return str(entry.patient_id)
 
+    def issue_output(self, actor, scope, context):
+        entries = context["output_entries"]
+        filters = None
+        if scope == "재검대상":
+            filters = [context["ledger"], context["kind"], context["query"], context["due"],
+                       str(context["due_from"]), str(context["due_to"]), str(context["today"])]
+        elif "paper_scope" not in context:
+            ledger = next(k for k, prefix in self.export_scopes().items() if prefix == scope)
+            entries = [e for e in entries if e.kind in self._ledger_kinds(ledger)]
+        return output.issue(self, actor, scope, entries, context["output_history"], filters)
+
     def _prepare_export(self, workbook: Workbook, folder: Path, name: str, now: datetime, subjects: list[str],
-                        target: str, actor_id: UUID | None, source: ExportAudit | None) -> ExportRecord:
+                        target: str, actor_id: UUID | None, source: ExportAudit | None,
+                        entries, select_entries, *, printed=None, filters=None) -> ExportRecord:
         """환자별 준비 기록과 출력 이력을 먼저 확정한다. 게시 결과는 별도 추가 기록이다."""
         if Path(name).name != name:
             raise DashboardError("출력 파일 이름이 잘못되었습니다.", 409)
         directory = folder.stat()
         request_id = source.request_id if source and source.request_id else uuid4()
         record = ExportRecord(request_id, now, name, len(subjects), actor_id)
-        if self.persistent:
-            self._store.lock_exports(actor_id)
-            pending = next((row for row in self.unconfirmed_exports() if row.actor_id == actor_id
-                            and row.scope == record.scope), None)
-            if pending and (source is None or source.reviewed_id != pending.id):
-                raise DashboardError("같은 양식의 게시 미확인 건이 있습니다. 엑셀 화면에서 대조한 뒤 별도 출력을 선택하세요.", 409)
         content = workbook_bytes(workbook)
 
         def publish() -> None:
             # 커밋 대기 중 폴더가 교체되거나 링크로 바뀌었으면 쓰지 않는다.
             checked = self._export_folder()
             if checked != folder or not os.path.samestat(directory, checked.stat()):
-                raise DashboardError("출력 폴더가 변경되었습니다.", 409)
+                raise OSError("OUTPUT_CHANGED")
             publish_workbook(content, folder / name, export_id=record.id, directory=directory)
 
         if not self.persistent:
@@ -1310,6 +1326,8 @@ class ManualDashboardService:
         audit = source or ExportAudit(AccessLogger(self.engine, self._clock), str(actor_id), "local")
         if audit.logger is None:
             raise DashboardError("출력 접속기록을 확인할 수 없습니다.", 503)
+        evidence = output.prepare(self, record, audit, folder, content, target, subjects, entries,
+                                  printed or entries, filters, select_entries)
         try:
             self._store.write(export=record)
         except ConcurrentUpdate:
@@ -1317,6 +1335,10 @@ class ManualDashboardService:
         audit.logger.record(actor_id=actor_id, actor_label=audit.actor_label, client_ip=audit.client_ip,
                             action="EXPORT", target_type=target, subjects=subjects, detail_count=record.row_count,
                             outcome=f"PREPARED:{record.id}")
+
+        with database_transaction(self.engine) as db:
+            if output.proof(db, record, folder, prepared=True) != evidence:
+                raise output.stop()
 
         def finish(outcome: str) -> None:
             try:
@@ -1331,14 +1353,31 @@ class ManualDashboardService:
                 raise DashboardError("게시 결과를 확인할 수 없습니다. 재출력 전에 관리자에게 확인해 주세요.", 503) from None
 
         def publish_committed() -> None:
+            linked = False
             try:
-                publish()
+                with database_transaction(self.engine) as db:
+                    output.lock_sources(db)
+                    output.check_actor(db, actor_id, audit)
+                    if (output.versions(select_entries()) != evidence["binding"]["versions"]
+                            or output.proof(db, record, folder, prepared=True) != evidence):
+                        raise output.stop()
+                    output.check_history(db, [r for r in self._store.exports() if r.id != record.id],
+                                         record, folder, audit)
+                    publish()
+                    linked = True
+                    if not output.file_matches(folder / name, evidence["file"]):
+                        raise PublicationUnknown()
+            except UserError as error:
+                finish("FAILED")
+                raise error
             except PublicationUnknown:
                 raise DashboardError("게시 결과를 확인할 수 없습니다. 재출력 전에 관리자에게 확인해 주세요.", 503) from None
             except FileExistsError:
                 finish("CONFLICT")
                 raise DashboardError("같은 이름의 파일이 있어 게시하지 않았습니다. 기존 파일을 확인해 주세요.", 409) from None
             except Exception:
+                if linked:
+                    raise DashboardError("게시 결과를 확인할 수 없습니다. 재출력을 중지하세요.", 503) from None
                 finish("FAILED")
                 raise DashboardError("파일 게시에 실패했습니다. 재출력 전에 관리자에게 확인해 주세요.", 503) from None
             finish("PUBLISHED")
@@ -1369,7 +1408,8 @@ class ManualDashboardService:
             workbook = build_workbook([(e, self._stage(e)) for e in stored], self._config, self._codebook, kinds)
             now = self._clock.now()
             name = f"{prefix}_{now.astimezone(KST):%Y%m%d_%H%M%S}.xlsx"
-            record = self._prepare_export(workbook, folder, name, now, subjects, "excel_export", actor_id, source)
+            record = self._prepare_export(workbook, folder, name, now, subjects, "excel_export", actor_id, source,
+                                          stored, lambda: [e for e in self._store.import_entries() if e.kind in kinds])
             return record, subjects
 
     def export_followups(self, kind: str = "ALL", query: str = "", due: str = "", due_from: date | None = None,
@@ -1387,7 +1427,8 @@ class ManualDashboardService:
             now = self._clock.now()
             today = now.astimezone(KST).date()
             window = self.due_window(due, today, due_from, due_to)
-            rows = self._followups(self._store.entries(), kind, query, window, kinds)
+            entries = [e for e in self._store.entries() if e.kind in kinds]
+            rows = self._followups(entries, kind, query, window, kinds)
             if not rows:
                 raise DashboardError("조건에 맞는 재검 대상자가 없습니다.", 422)
             pickup = {"text": "", "level": "normal"}
@@ -1401,7 +1442,10 @@ class ManualDashboardService:
                 [(e, self._alert(e, "FOLLOWUP", today, pickup).text) for e in rows], title, labels)
             name = f"재검대상_{now.astimezone(KST):%Y%m%d_%H%M%S}.xlsx"
             subjects = [self._export_subject(e) for e in rows]
-            record = self._prepare_export(workbook, folder, name, now, subjects, "followup_list", actor_id, source)
+            record = self._prepare_export(workbook, folder, name, now, subjects, "followup_list", actor_id, source,
+                                          entries, lambda: [e for e in self._store.import_entries() if e.kind in kinds],
+                                          printed=rows, filters=[ledger, kind, query, due, str(due_from),
+                                                                 str(due_to), str(today)])
             return record, subjects
 
     # ---------- 종이 대장 대조 (A15)
@@ -1415,6 +1459,11 @@ class ManualDashboardService:
             raise DashboardError("기간은 2년 이내로 지정해 주세요.", 422)
         return start, end
 
+    @staticmethod
+    def _paper_entries(entries, form, start, end):
+        kinds = {"specimen": {"BIOPSY", "CLO"}, "fobt": {"STOOL"}, "pathology": {"BIOPSY"}}[form]
+        return [e for e in entries if e.kind in kinds and start <= e.exam_date <= end]
+
     def paper_rows(self, form: str, start: date | None = None, end: date | None = None) -> dict:
         """종이 대장과 같은 열 순서의 행. ①은 내시경 1회(조직검사+RUT)를 한 줄로 묶는다. ③은 분변잠혈만.
         날짜는 시행(접수)날짜 기준."""
@@ -1422,7 +1471,7 @@ class ManualDashboardService:
             raise DashboardError("알 수 없는 대장입니다.", 422)
         start, end = self._paper_window(start, end)
         summary = ""
-        entries = sorted((e for e in self._store.entries() if start <= e.exam_date <= end),
+        entries = sorted(self._paper_entries(self._store.entries(), form, start, end),
                          key=lambda e: (e.exam_date, e.created_at, e.chart_no, e.id))
         if form == "specimen":
             # 여러 회차의 조직과 CLO를 임의로 짝짓지 않는다. 단일 쌍만 기존 양식대로 묶는다.
@@ -1474,7 +1523,8 @@ class ManualDashboardService:
                     "entrusted_on": e.entrusted_on, "handed_by": e.handed_by, "received_by": e.received_by,
                     "reported_on": e.reported_on,
                     "result": " ".join(part for part in (e.result_notation, sydney) if part)})
-        return {"form": form, "title": PAPER_FORMS[form]["title"], "headers": PAPER_FORMS[form]["headers"],
+        return {"output_entries": entries, "output_history": self._store.exports(),
+                "form": form, "title": PAPER_FORMS[form]["title"], "headers": PAPER_FORMS[form]["headers"],
                 "rows": rows, "start": start, "end": end, "summary": summary}
 
     def export_paper(self, form: str, start: date | None = None, end: date | None = None, *,
@@ -1493,7 +1543,9 @@ class ManualDashboardService:
             name = (f"{PAPER_FORMS[form]['file_prefix']}_{data['start']:%Y%m%d}-{data['end']:%Y%m%d}"
                     f"_{now.astimezone(KST):%H%M%S}.xlsx")
             subjects = [row["subject_ref"] for row in data["rows"]]
-            record = self._prepare_export(workbook, folder, name, now, subjects, "paper_ledger", actor_id, source)
+            record = self._prepare_export(workbook, folder, name, now, subjects, "paper_ledger", actor_id, source,
+                                          data["output_entries"], lambda: self._paper_entries(
+                                              self._store.import_entries(), form, data["start"], data["end"]))
             return record, subjects
 
     # ---------- 시연 초기화

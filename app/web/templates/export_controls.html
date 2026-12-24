@@ -1,8 +1,14 @@
 {% macro request_fields(scope) %}
-  <input type="hidden" name="request_id" value="{{ new_request() }}">
-  {% if scope in pending %}
-  <label class="field-help"><input type="checkbox" name="reviewed_id" value="{{ pending[scope] }}" required>
-    <a href="/ledger/excel#unconfirmed">게시 미확인 건</a>을 대조했고 별도 사본이 필요합니다.</label>
+  {% set key, previous, blocked = new_request(scope) %}
+  <input type="hidden" name="request_id" value="{{ key }}">
+  {% if auth_enabled %}
+  <span class="cell-sub lab-receipt">요청 {{ key }} · 실제 인쇄·수령 미확인</span>
+  {% if blocked %}<strong class="alert-text danger">출력 보류 · 마감 근거와 이전 게시 결과를 대조하세요.</strong>
+  {% elif previous %}
+  <label class="field-help"><input type="checkbox" name="reviewed_id" value="{{ previous.id }}" required>
+    재출력 · 원본 {{ previous.file_name }} · {{ previous.id }} 및 실제 파일 대조</label>
+  <label>사유<select name="reason" required><option value="">선택</option>{% for value, label in output_reasons.items() %}<option value="{{ value }}">{{ label }}</option>{% endfor %}</select></label>
+  {% else %}<span>최초 출력 요청</span>{% endif %}
   {% endif %}
 {% endmacro %}
 

@@ -133,7 +133,7 @@ def test_service_flow_persists_across_service_instances(store, tmp_path):
     with pytest.raises(DashboardError, match="출력자"):
         service.export()
     actor = AuthService(store._engine, clock).create_staff("export-test", "합성출력자", ["ADMIN"],
-        "합성-비밀번호-0012", changed_by=None, reason="합성 시험")
+        "합성-비밀번호-0012", changed_by=None, reason="합성 시험", must_change_password=False)
     service.export(actor_id=actor)
 
     reopened = ManualDashboardService(clock=clock, store=PostgresStore(store._engine), export_dir=tmp_path)

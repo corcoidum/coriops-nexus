@@ -357,11 +357,6 @@ class PostgresStore:
         with database_connection(self._engine) as connection:
             return [ExportRecord(*row) for row in connection.execute(query.order_by(x.exported_at, x.id))]
 
-    def lock_exports(self, actor_id: UUID) -> None:
-        """다른 프로세스의 같은 출력자도 준비 커밋을 본 뒤 미확인 건을 다시 검사한다."""
-        with database_connection(self._engine) as connection:
-            connection.execute(select(func.pg_advisory_xact_lock(func.hashtextextended("export:" + str(actor_id), 0))))
-
     def write(self, *, inserted=(), updated=(), handoff=None, import_batch=None, export=None) -> None:
         from sqlalchemy.exc import IntegrityError
 
