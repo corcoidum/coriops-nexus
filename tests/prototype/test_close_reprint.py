@@ -513,3 +513,89 @@ def test_overlapping_paper_reprint_race_and_independent_day(logged, tmp_path, cl
     assert len(records) == 3 and records[-1][1] == separate["request_id"]
     assert records[-1][0] in (one["request_id"], two["request_id"])
     assert all(r.published == 1 and r[2] == sha256((tmp_path / r.file_name).read_bytes()).hexdigest() for r in records)
+
+
+def test_incomplete_only_takes_priority_over_empty_export(logged, tmp_path):
+    from ledger_helpers import incomplete_exam
+
+    a, service = logged
+    lost = incomplete_exam(service, DAY)
+    assert send(a, "/ledger/export", output_form(a, "tissue")).status_code == 409
+    for form in ("specimen", "pathology"):
+        data = paper_form(a, form)
+        assert send(a, "/ledger/paper/export", data).status_code == 409
+        with service.engine.connect() as db:
+            issued = db.exec_driver_sql("SELECT targets FROM form_events WHERE request_id=%s",
+                                        (data["request_id"],)).scalar_one()
+        assert issued["versions"] == [[str(lost), 0, ["BOTTLES", "INCOMPLETE"]]]
+    with service.engine.connect() as db:
+        assert not db.exec_driver_sql("SELECT 1 FROM access_logs WHERE action IN ('EXPORT','EXPORT_FILE')").first()
+        assert not db.exec_driver_sql("SELECT 1 FROM specimens").first()
+    assert not service._store.exports() and not list(tmp_path.glob("*.xlsx"))
+
+
+def test_older_unordered_output_cannot_authorize_a_new_copy(logged, clock, tmp_path):
+    from dataclasses import replace
+
+    from app.kernel.form_requests import FormJournal, digest
+
+    a, service = logged
+    key = service.register("CLO", "T-9726", "합성과거", DAY)
+    first = output_form(a)
+    assert send(a, "/ledger/export", first).status_code == 303
+    file, = tmp_path.glob("*.xlsx")
+    original = file.read_bytes()
+    # 이전 형식의 근거를 별도 append-only 요청에 기록한다. 현재 이력은 변경하지 않는다.
+    with service.engine.connect() as db:
+        actor, current = db.exec_driver_sql("""
+            SELECT actor_id, targets FROM form_events WHERE request_id=%s AND phase='DONE'
+        """, (first["request_id"],)).one()
+    record, = service._store.exports()
+    past = tmp_path / f"{record.scope}_20261104_121212.xlsx"
+    past.write_bytes(original)
+    prior = replace(record, id=uuid4(), file_name=past.name, exported_at=record.exported_at - timedelta(days=1))
+    service._store.write(export=prior)
+    old = {k: v for k, v in current.items() if k != "locations"}
+    old["name"] = past.name
+    forms = FormJournal(service.engine, clock)
+    forms.append(prior.id, actor, "OUTPUT", "ISSUED", targets=old["binding"])
+    forms.append(prior.id, actor, "OUTPUT", "DONE", digest(old), old, prior.id)
+    a.app.state.access_log.record(actor_id=actor, actor_label="firstshift", client_ip="local",
+                                  action="EXPORT", target_type=old["target"], subjects=old["subjects"],
+                                  detail_count=1, outcome=f"PREPARED:{prior.id}")
+    a.app.state.access_log.record(actor_id=actor, actor_label="firstshift", client_ip="local",
+                                  action="EXPORT_FILE", target_type=str(prior.id), detail_count=1, outcome="PUBLISHED")
+    assert service._store.exports(prior.id)[0].publication == "PUBLISHED"
+    page = send(a, "/ledger/output-check", dict(output_id=str(prior.id)))
+    assert "근거 확인 불가" in page.text and str(key) not in page.text
+    clock.moment += timedelta(seconds=2)
+    assert send(a, "/ledger/export", dict(output_form(a), reason="CHECK")).status_code == 409
+    assert set(tmp_path.glob("*.xlsx")) == {file, past} and file.read_bytes() == past.read_bytes() == original
+
+
+def test_stale_first_form_racing_reviewed_copy_cannot_publish(logged, clock, tmp_path):
+    a, service = logged
+    service.register("CLO", "T-9729", "합성사본", DAY)
+    other = ManualDashboardService(clock=clock, store=PostgresStore(service.engine), export_dir=tmp_path)
+    with auth.client_for(create_app(other, auth=a.app.state.auth)) as b:
+        auth.login(b, "secondshift")
+        stale = output_form(a)
+        first = output_form(b)
+        assert send(b, "/ledger/export", first).status_code == 303
+        file, = tmp_path.glob("*.xlsx")
+        original = file.read_bytes()
+        clock.moment += timedelta(seconds=2)
+        copy = dict(output_form(b), reason="CHECK")
+        assert copy["reviewed_id"] == first["request_id"]
+        responses = intake.race("/ledger/export", (a, stale), (b, copy))
+        assert [r.status_code for r in responses] == [409, 303]
+    assert file.read_bytes() == original and len(list(tmp_path.glob("*.xlsx"))) == 2
+    with service.engine.connect() as db:
+        rows = db.exec_driver_sql("""
+            SELECT x.id::text, f.targets->>'prior', a.outcome FROM ledger_exports x
+            JOIN form_events f ON f.request_id=x.id AND f.phase='DONE'
+            JOIN access_logs a ON a.action='EXPORT_FILE' AND a.target_type=x.id::text
+            ORDER BY x.exported_at
+        """).all()
+    assert rows == [(first["request_id"], None, "PUBLISHED"),
+                    (copy["request_id"], first["request_id"], "PUBLISHED")]
