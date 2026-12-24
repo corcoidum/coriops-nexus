@@ -22,9 +22,18 @@ Draft #32의 원격 head와 전용 자식 브랜치 분기점은 모두 `53be067
 ## 구현과 한계
 
 - 기존 추가 전용 `form_events`에 CLOSE_CHECK 조회 근거, OUTPUT 발급·준비, IMPORT_ROWS 위치를 기록한다. OUTPUT의 DONE은 준비 트랜잭션의 완료다. 실제 게시 근거는 `EXPORT_FILE`이다. 새 이관은 성공 감사 `IMPORTED:<전체 묶음 UUID>`와 환자 UUID 집합·건수·직원을 대조한다. 번호가 중복되거나 과거 연결 근거가 없으면 추정하지 않는다. 구버전과 동시 실행하지 않는다. 이력 삭제·소급·스키마 변경은 없다. 복귀 시 전 앱 쓰기와 출력을 중지하고 DB·감사·폴더를 보존한다.
-- PostgreSQL 준비 잠금 7340014와 원장부 SHARE NOWAIT로 변경 중인 대상의 출력을 거부한다. 준비 COMMIT 후 권한·범위와 파일 이력을 다시 검사하고 공유 잠금 안에서만 게시한다. 이때 다른 장부 쓰기도 잠깐 대기하거나 출력이 거부될 수 있다. 장기간 대량 조회의 비용과 이력 보관 정책은 현장 미확인이다.
+- 준비는 PostgreSQL 7340014와 원장부 SHARE NOWAIT를 유지한다. 준비 COMMIT 뒤 게시 직전의 SHARE 한 문장만 `config/ledger_app.yaml`의 `publication_wait_ms`(합성 검증값 3,000ms)와 기존 statement_timeout 중 짧은 제한을 쓴다. 트랜잭션 지역 설정이며 잠금 획득 직후 원복한다. 권한·원회차 버전과 보류·준비 근거·이전 이력·폴더를 잠금 안에서 다시 읽는다. 시간 초과나 변경은 409로 중지하고 자동 게시를 예약하지 않는다.
+- 실패·충돌·게시 불명은 해당 장부 출력 범위의 후속 발행을 차단한다. 재검은 검색과 기간을 좁혀도 장부 전체 보류를 확인한다. 종이 양식은 겹치는 기간의 기존 이력을 모두 확인한다. 장부와 양식 간 자동 통합 해제는 없다. 공유 잠금이 다른 쓰기를 지연시킬 수 있고 대량 출력 비용은 현장 미확인이다.
+- CLOSE_CHECK는 네 장부의 일관된 스냅샷과 정보주체별 LIST 감사를 한 트랜잭션에 기록한다. 감사가 실패하면 둘 다 롤백한다. 커밋 뒤 별도 조회에서 세션·활성 계정·ledger.view를 다시 확인한다. 권한이 사라지면 화면을 내보내지 않는다. 이때 이미 남은 기록은 대조 실행 근거이며 화면 열람 완료를 보증하지 않는다. 마감의 내부 오류 로그는 작업명과 예외 종류만 남기며 no-store 오류 화면에서 다시 조회한다. 기존 경로 전체에 대한 변경은 포함하지 않는다.
 - 파일과 DB는 단일 트랜잭션이 아니다. 복원점 이후 DB와 폴더 양쪽에서 모두 사라진 기록은 앱으로 발견할 수 없다. 외부 감사 기준·장애 구간 수기 기록과 원본·실파일 전수 대조를 유지한다. 복원 리허설의 HOLD_EXCEL을 해제하지 않는다. Windows는 호스트 경로·PDF CI 대상이고 실제 파일 게시는 기존 Linux 컨테이너 경로다.
 - 인계 담당자는 단독 기호·숫자·보이지 않는 문자만으로는 제출할 수 없다. 다국어 글자·결합 부호를 보존한다. 실제 담당자 실명 확인, 재출력 사유와 승인자·범위별 마감 기준은 별도 판단 사항이다. Q25~27과 의료 판단·정정 승인·운영 전환은 미결이다.
+
+## 직원 검토 후 보완
+
+- 검체가 없는 원검사도 취소 미결·병 수 미상·누락과 버전을 유지한다. 정상 수량은 해당 회차에만 표시한다. 필터와 관계없이 대기 전체가 중지되며 새 인계 폼을 발급하지 않는다. 이전 폼도 잠금 뒤 대기 전체를 다시 읽는다. 정상 회차는 조회할 수 있다. 누락 회차의 원접수·정정 이력은 읽기 전용이다. 누락과 짝인 CLO를 N으로 출력하거나 빈 양식으로 처리하지 않는다.
+- 양식의 N은 **해당 행에 연결된 검사가 없음**을 뜻한다. 미시행을 단정하지 않는다. 같은 날 같은 차트·종류에서 조직 1건과 CLO 1건만 한 줄에 묶는다. 반복은 각각의 줄로 대조한다. 새 출력은 XLSX를 쓸 때 시트·실제 행·해당 시 좌우 칸과 구성 회차·당시 버전을 보호된 OUTPUT 근거에 연결한다. 파일에 내부 회차 UUID를 넣지 않는다. 과거의 정렬 집합으로 행 순서를 추측하지 않는다.
+- 엑셀에서 제외된 유효 번호와 손상 번호의 호환 후보도 검체 누락을 확인한다. 기간 대조는 장부의 기간 전체, 미리보기 두 종류는 파일 관련 후보가 대상이다. 동시 한도 409만 본인의 같은 세션과 유효한 미시작 폼에서 CSRF 보호된 **같은 폼 다시 보기**를 제공한다. POST로만 원행과 대조 번호를 다시 확인한다. 자동 저장은 없다. 다른 사람·처리 중·소진·만료·시간 초과·결과 불명에는 이 복귀를 제공하지 않는다.
+- CLO의 이미 변경된 결과는 409다. 입력 오류(400·422) 또는 상태 변경은 권한과 실제 원접수가 확인된 경우에만 같은 장부의 같은 회차로 GET 복귀한다. 저장 여부 불명은 재전송을 중지한다. 출력 번호 오타는 번호를 되보이지 않고 출력 대조 폼으로 돌아간다.
 
 ## 독립 재시험
 
@@ -46,3 +55,25 @@ python scripts/verify_backup.py
 - Chrome 임시 프로필 두 개와 탭 세 개, 전용 PG 16.14의 비소유 nexus_app으로 합성 CLO 첫 시트 2행 1건을 등록했다. 두 번째 직원이 묶음 조회 후 원회차에서 정정을 요청했고 첫 직원이 인수했다. 최초 출력 303, 옛 탭과 정정 후 재출력 각각 409였다. nexus_backup 별도 READ ONLY SQL에서 원행 1건, 성공 감사 1건, 게시 1건, 정정 v0·인수 v1·현재 v2와 실파일 SHA-256 일치를 확인했다. 성공 감사 접두어 분리 후 새 PG와 별도 폴더에서 같은 과정을 반복했다. Chrome에서 출력 요청 번호로 실파일 일치를 확인했고 기간 엑셀 대조의 보류 링크와 교대자 묶음 조회 모두 미결을 보였다.
 - 최초 전체 시험에서 새 출력 폼이 다음 빈 스키마 시험까지 남아 7개가 FORM_EVENTS_EXIST로 중단됐다. 전용 시험 fixture의 정리 대상에만 폼을 포함했다. 이관과 신규 회귀 30개 및 별도 2A·2B 대조 275개가 통과했다. 이후 전체 시험 1,399개가 통과했다.
 - 추가 점검에서 검체 행이 유실된 원접수를 기간 대조만 잘못 제외해 HTTP 200으로 응답했다. 검체 유실 합성 fixture에서 세 경로 모두 409와 마감 보류 근거를 확인했다. 해당 회귀 묶음 72개가 통과했다. 과거 묶음과 대조 번호 중복 및 같은 UUID의 다른 대상 감사가 섞이는 음성 대조 3개를 포함한 2C 전용 12개도 통과했다. 최종 전체 결과는 해당 Draft의 최신 SHA에서 두 CI 작업과 각 리허설 단계를 확인한다.
+
+### 직원·업무 검토 후 재현 기준
+
+위 전체 시험에서 아래 묶음을 실행한다. 별도 선택 실행도 매번 새 전용 Compose 프로젝트와 일회용 DB를 사용한다.
+
+```sh
+docker compose -p "nx2c-$(python -c 'import secrets; print(secrets.token_hex(6))')" -f docker-compose.prototype.yml --profile test run --build --rm test python -m pytest -q tests/prototype/test_close_reprint.py tests/prototype/test_excel_boundaries.py tests/prototype/test_excel_concurrency.py tests/prototype/test_intake_handoff.py tests/prototype/test_auth_access_log.py
+```
+
+| 시험 | 사전 원장과 판정 |
+|---|---|
+| `test_missing_child_preserves_cancel_and_blocks_partial_handoff_and_paper`, `test_incomplete_only_takes_priority_over_empty_export` | 기존 행을 지우지 않고 2병 근거의 취소 미결 v1을 검체 없이 구성한다. 정상 3병 v0과 함께 필터·구탭·직접 제출을 확인한다. 누락만 있어도 409, 일부 인계·추가 파일·성공 감사·검체 생성은 0건이다. |
+| `test_incomplete_candidates_checked_before_row_exclusion`, `test_blank_among_repeats_preserves_exact_numbers_and_pending_id` | X?, 셀 오류, 수식, 공란, 정상 번호와 수량 오류를 세 대조 경로에 넣는다. 누락에 겹치면 409와 토큰 0개다. 정상 반복 두 번호는 유지하고 순서를 바꿔도 남은 보류 UUID가 같아야 한다. |
+| `test_closing_audit_and_evidence_rollback_together`, `test_closing_rechecks_after_real_audit_wait` | 감사 INSERT·COMMIT 직전 합성 예외에 양쪽 기록 0건을 확인한다. 실제 PG 대기 중 로그아웃·시계 만료, 비활성·권한 상실 조회 모의에서 목록을 숨긴다. 계정·권한을 바꾸지 않는다. 유효한 조회는 v0, 다음 조회는 v1이다. |
+| `test_publication_wait_is_bounded_and_rechecks_sources` | ROW EXCLUSIVE와 SHARE UPDATE EXCLUSIVE를 각각 1초 유지하면 303·파일 1·PUBLISHED 1이다. 대기 중 다른 직원 로그인과 같은 앱의 장부 응답을 확인한다. 버전 변경 또는 제한 초과는 409·파일 0·FAILED 1, 후속 요청도 보류한다. 연결 설정 복귀를 검사한다. |
+| `test_same_request_in_two_services_and_new_request`, `test_staff_shift_source_file_sql_and_changed_tab`, `test_stale_first_form_racing_reviewed_copy_cannot_publish` | 두 앱의 같은 번호 또는 서로 다른 최초 폼 중 하나만 게시한다. 기존 번호 재전송과 옛 최초 폼은 409다. 원본 번호와 별도 사유를 가진 새 요청만 별개 사본을 게시한다. |
+| `test_overlapping_paper_reprint_race_and_independent_day`, `test_export_publication_after_commit_preserves_evidence` | 독립 날짜 최초 두 건과 겹치는 기간 사본 하나의 이전 번호·요청별 게시 1건·실파일 해시를 확인한다. 경쟁 사본은 409, 원본과 기존 동명 파일은 보존한다. |
+| `test_printed_positions_follow_actual_pairs_repeats_and_changed_copy`, `test_two_up_actual_cells_across_page_break`, `test_older_unordered_output_cannot_authorize_a_new_copy` | 실제 파일에서 단일 쌍 한 줄·조직 1과 CLO 2의 세 줄·동일 표시값·교대 변경본·분변 41건의 좌우와 다음 쪽을 대조한다. 이전 위치 근거 부재는 파일과 감사가 있어도 보류한다. |
+
+- 이번 보완의 임시 Chromium 두 계정과 전용 PG 16.14 비소유 앱에서 조직 3병·CLO 두 건·분변 한 건을 먼저 등록했다. 다른 직원이 검체 양식 4~6행의 링크를 대조했다. CLO 구탭 409, 분변 및 출력 번호 오류 422, 동일 원회차 또는 대조 폼 복귀를 확인했다. 세 탭 확정 중 미시작 한 건만 409 뒤 수동 다시 보기 200으로 같은 대조 번호와 가린 원행을 확인했다. 잠금 시간 초과 두 건에 다시 보기 버튼은 없었다.
+- 별도 nexus_backup READ ONLY에서 버전 0·1·0·0, 준비와 게시 각 1건, 이관 저장 0건을 확인했다. 합성 XLSX의 SHA-256, N·Y와 원행 위치, 내부 UUID 비노출을 대조했다. 이후 전용 검체 누락 원접수를 추가해 필터·정정·종이·마감 복귀, 5회차 중 누락 v1의 세 보류, 인계 0건과 기존 게시 수 불변을 확인했다.
+- `scripts/verify_backup.py`는 정상 암호화 복원본의 별도 합성 사본에서만 `scripts/backup_output.py`를 실행한다. 기존 원본과 최초·사본 발급만 남은 요청을 구분한다. 별도 폴더에서 파일 부재·내용 불일치·고아, 과거 근거 불명을 보류한다. 합성 원본 바이트를 따로 제공해 일치 확인 후에만 최초 및 사본을 명시적으로 제출한다. 복구 프로그램은 파일을 재생성하거나 요청을 자동 전송하지 않는다. 별도 읽기 계정으로 준비 대상·게시·원회차와 파일을 검증해 `restored_output_trial`이 true인지 확인한다. 기준 복원본은 변경하지 않는다. 실제 수령이나 복구 승인 근거로 쓰지 않는다.
