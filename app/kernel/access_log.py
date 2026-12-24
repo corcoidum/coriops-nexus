@@ -117,7 +117,12 @@ class AccessLogger:
                        "client_ip": client_ip[:45], "action": action, "subject_ref": ref, "target_type": target_type,
                        "detail_count": detail_count, "outcome": outcome, "prev_hash": prev}
                 row["hash"] = prev = row_hash(row)
-                connection.execute(insert(access_logs).values(id=event_id or uuid4(), created_at=now, updated_at=now, **row))
+                statement = insert(access_logs).values(id=event_id or uuid4(), created_at=now, updated_at=now, **row)
+                if action == "LOGIN":
+                    if connection.scalar(statement.returning(access_logs.c.id)) is None:
+                        raise RuntimeError("LOGIN_AUDIT_MISSING")
+                else:
+                    connection.execute(statement)
 
     def _rows(self, connection, query) -> list[LogRow]:
         columns = [access_logs.c[name] for name in LogRow.__dataclass_fields__]
