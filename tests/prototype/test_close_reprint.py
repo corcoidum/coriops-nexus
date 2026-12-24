@@ -247,3 +247,60 @@ def test_missing_child_preserves_cancel_and_blocks_partial_handoff_and_paper(log
         assert not db.exec_driver_sql("SELECT 1 FROM access_logs WHERE action IN ('EXPORT','EXPORT_FILE') "
                                       "OR target_type='ledger_handoff'").first()
     assert excel.state(service) == before and not service._store.exports() and not list(tmp_path.glob("*.xlsx"))
+
+
+@pytest.mark.parametrize("mode,change", [("ROW EXCLUSIVE", "normal"), ("SHARE UPDATE EXCLUSIVE", "normal"),
+                                         ("ROW EXCLUSIVE", "version"), ("ROW EXCLUSIVE", "timeout")])
+def test_publication_wait_is_bounded_and_rechecks_sources(logged, tmp_path, monkeypatch, mode, change):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from time import monotonic, sleep
+
+    import app.modules.endoscopy_pathology.manual_dashboard as dashboard
+
+    a, service = logged
+    key = service.register("CLO", "T-9520", "합성대기", DAY)
+    form = output_form(a)
+    ready, resume = Event(), Event()
+    original = dashboard.after_commit
+
+    def schedule(engine, action):
+        def before_publish():
+            ready.set()
+            assert resume.wait(5)
+            action()
+        original(engine, before_publish)
+
+    monkeypatch.setattr(dashboard, "after_commit", schedule)
+    with ThreadPoolExecutor(2) as pool, auth.client_for(a.app) as b:
+        job = pool.submit(send, a, "/ledger/export", form)
+        assert ready.wait(5)
+        with service.engine.begin() as gate:
+            gate.exec_driver_sql(f"LOCK TABLE exams IN {mode} MODE")
+            resume.set()
+            deadline = monotonic() + 2
+            while not gate.exec_driver_sql("SELECT 1 FROM pg_locks WHERE relation='exams'::regclass "
+                                           "AND mode='ShareLock' AND NOT granted").first():
+                assert not job.done() and monotonic() < deadline
+                sleep(.01)
+            assert pool.submit(auth.login, b, "secondshift").result(timeout=2).status_code == 303
+            assert pool.submit(b.get, "/clo").result(timeout=2).status_code == 200
+            assert not list(tmp_path.glob("*.xlsx"))
+            if change == "timeout":
+                assert "대기 시간" in job.result(timeout=6).text
+            else:
+                if change == "version":
+                    gate.exec_driver_sql("UPDATE exams SET version=version+1 WHERE id=%s", (key,))
+                sleep(1)
+        response = job.result(timeout=5)
+    ok = change == "normal"
+    assert response.status_code == (303 if ok else 409)
+    with service.engine.connect() as db:
+        assert db.exec_driver_sql("SHOW lock_timeout").scalar_one() == "0"
+        assert db.exec_driver_sql("SHOW statement_timeout").scalar_one() == "0"
+        assert db.exec_driver_sql("SELECT outcome FROM access_logs WHERE action='EXPORT_FILE' AND target_type=%s",
+                                  (form["request_id"],)).scalars().all() == ["PUBLISHED" if ok else "FAILED"]
+    assert len(list(tmp_path.glob("*.xlsx"))) == int(ok)
+    if not ok:
+        assert send(a, "/ledger/export", output_form(a)).status_code == 409
+        assert not list(tmp_path.glob("*.xlsx"))

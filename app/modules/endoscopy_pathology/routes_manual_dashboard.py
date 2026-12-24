@@ -499,7 +499,7 @@ def export(request: Request, service: Service, ledger: Annotated[str, Form()] = 
            back: Annotated[str, Form()] = "", request_id: Annotated[str, Form()] = "",
            reviewed_id: Annotated[str, Form()] = "", reason: Annotated[str, Form()] = ""):
     actor = require(request, "excel.export")
-    with service.transaction():
+    with service.output_transaction():
         service.export(ledger, actor_id=actor.staff_id, source=_export_source(request, request_id, reviewed_id, reason))
         if back == "ledger":
             return redirect(service.ledger_path(ledger), notice="exported")
@@ -513,7 +513,7 @@ def export_followups(request: Request, service: Service, kind: Annotated[str, Fo
                      ledger: Annotated[str, Form()] = "tissue", request_id: Annotated[str, Form()] = "",
                      reviewed_id: Annotated[str, Form()] = "", reason: Annotated[str, Form()] = ""):
     actor = require(request, "excel.export")
-    with service.transaction():
+    with service.output_transaction():
         service.export_followups(kind, q, due, form_date(due_from), form_date(due_to), ledger,
                                  actor_id=actor.staff_id, source=_export_source(request, request_id, reviewed_id, reason))
         return redirect(service.ledger_path(ledger), stage="FOLLOWUP", kind=kind, q=q, due=due, due_from=due_from, due_to=due_to,
@@ -538,7 +538,7 @@ def paper_export(request: Request, service: Service, form: Annotated[str, Form()
                  date_from: Annotated[str, Form()] = "", date_to: Annotated[str, Form()] = "",
                  request_id: Annotated[str, Form()] = "", reviewed_id: Annotated[str, Form()] = "", reason: Annotated[str, Form()] = ""):
     actor = require(request, "excel.export")
-    with service.transaction():
+    with service.output_transaction():
         service.export_paper(form, form_date(date_from), form_date(date_to),
                              actor_id=actor.staff_id, source=_export_source(request, request_id, reviewed_id, reason))
         return redirect("/ledger/paper", form=form, date_from=date_from, date_to=date_to, notice="paper_exported")

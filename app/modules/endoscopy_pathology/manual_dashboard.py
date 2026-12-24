@@ -222,6 +222,10 @@ class ManualDashboardService:
                 self._tasks.invalidate_sync()
                 raise
 
+    def output_transaction(self):
+        # 게시 대기 중 로그인·조회가 프로세스 잠금 뒤에서 기다리지 않도록 DB 잠금으로 직렬화한다.
+        return database_transaction(self.engine) if self.persistent else self.transaction()
+
     @contextmanager
     def edit_transaction(self, entry_ids=(), *, handoff_form=None):
         """중지와 겹친 쓰기는 공용 잠금을 기다리기 전에 원접수에서 거부한다."""
@@ -1397,7 +1401,7 @@ class ManualDashboardService:
             linked = False
             try:
                 with database_transaction(self.engine) as db:
-                    output.lock_sources(db)
+                    output.lock_sources(db, publication_wait_ms=self._config.export["publication_wait_ms"])
                     output.check_actor(db, actor_id, audit)
                     if (output.versions(select_entries()) != evidence["binding"]["versions"]
                             or output.proof(db, record, folder, prepared=True) != evidence):
@@ -1434,7 +1438,7 @@ class ManualDashboardService:
     def export_with_subjects(self, ledger: str = "tissue", *,
                              actor_id: UUID | None = None, source: ExportAudit | None = None) -> tuple[ExportRecord, list[str]]:
         """실제 사본에 쓰는 행에서 감사 대상도 얻는다. 쓰기 후 장부를 다시 조회하지 않는다."""
-        with self.transaction():
+        with self.output_transaction():
             kinds = self._ledger_kinds(ledger)
             prefix = self._export_prefix(ledger)
             if prefix is None:
@@ -1459,7 +1463,7 @@ class ManualDashboardService:
                          due_to: date | None = None, ledger: str = "tissue", *,
                          actor_id: UUID | None = None, source: ExportAudit | None = None) -> tuple[ExportRecord, list[str]]:
         """화면의 재검 대상 조건 그대로 대상자 목록만 지정 폴더에 저장한다. (기록, 감사 대상들)"""
-        with self.transaction():
+        with self.output_transaction():
             kinds = self._ledger_kinds(ledger)
             if kind != "ALL" and kind not in kinds:
                 raise DashboardError("알 수 없는 검사 종류입니다.", 422)
@@ -1580,7 +1584,7 @@ class ManualDashboardService:
     def export_paper(self, form: str, start: date | None = None, end: date | None = None, *,
                      actor_id: UUID | None = None, source: ExportAudit | None = None) -> tuple[ExportRecord, list[str]]:
         """종이 대장과 같은 양식으로 지정 폴더에 저장한다. (기록, 감사 대상들)"""
-        with self.transaction():
+        with self.output_transaction():
             if self.persistent and actor_id is None:
                 raise DashboardError("출력자를 확인할 수 없습니다.", 403)
             folder = self._export_folder()
