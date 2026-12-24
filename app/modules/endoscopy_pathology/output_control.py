@@ -84,7 +84,7 @@ def check_actor(db, actor, audit):
         raise UserError("출력 권한을 확인할 수 없습니다. 재전송하지 마세요.", 403)
 
 
-def proof(db, record, folder, *, prepared=False):
+def proof(db, record, folder, *, prepared=False, inspecting=False):
     c = form_events.c
     events = db.execute(select(form_events).where(c.request_id == record.id, c.operation == "OUTPUT",
                                                    c.actor_id == record.actor_id)).all()
@@ -107,9 +107,34 @@ def proof(db, record, folder, *, prepared=False):
     if prepared:
         if db.scalar(select(a.id).where(a.action == "EXPORT_FILE", a.target_type == str(record.id))):
             raise stop()
-    elif (record.publication != "PUBLISHED" or not file_matches(folder / record.file_name, data["file"])):
+    elif not inspecting and (record.publication != "PUBLISHED" or not file_matches(folder / record.file_name, data["file"])):
         raise stop()
     return data
+
+
+def inspect_request(service, request_id):
+    """교대자도 출력 권한 안에서 원회차와 실제 파일을 조회한다. 상태 변경은 없다."""
+    with connection(service.engine) as db:
+        records = service._store.exports(request_id)
+        if not records:
+            return None
+        record, = records
+        try:
+            folder = service._export_folder()
+            data = proof(db, record, folder, inspecting=True)
+            matches = file_matches(folder / record.file_name, data["file"])
+            entries = {str(e.id): e for e in service._store.import_entries()}
+            rows = []
+            for key, version, _ in data["printed"]:
+                entry = entries.get(key)
+                if entry is None:
+                    return None
+                rows.append(dict(key=key, version=version, current=entry.version, flags=exam_flags(entry),
+                                 path=service._config.ledger_path(entry.kind)))
+            return dict(record=record, matches=matches, prior=data["prior"], reason=REASONS.get(data["reason"]),
+                        rows=rows, subjects=data["subjects"])
+        except (UserError, OSError, ValueError, KeyError, TypeError):
+            return None
 
 
 def lock_sources(db):

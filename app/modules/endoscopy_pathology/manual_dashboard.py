@@ -1292,6 +1292,9 @@ class ManualDashboardService:
             raise DashboardError("출력 대상자를 확인할 수 없습니다.", 409)
         return str(entry.patient_id)
 
+    def output_lookup(self, request_id):
+        return output.inspect_request(self, request_id)
+
     def issue_output(self, actor, scope, context):
         entries = context["output_entries"]
         filters = None

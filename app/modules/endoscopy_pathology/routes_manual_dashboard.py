@@ -88,6 +88,8 @@ def edit_case(request: Request, service: ManualDashboardService, entry_id: UUID)
 def _export_forms(context: dict, actor, service: ManualDashboardService) -> None:
     context["can_export"] = actor.can("excel.export")
     if not context["can_export"]:
+        context.update(exports=[], notice="" if service.persistent and context.get("notice") in
+                       {NOTICES[k] for k in ("exported", "followups_exported", "paper_exported")} else context.get("notice"))
         return
     rows = context["unconfirmed"] if "unconfirmed" in context else service.unconfirmed_exports()
     own = [row for row in rows if row.actor_id == actor.staff_id]
@@ -412,7 +414,7 @@ def import_review(request: Request, service: Service, form: ImportForm):
 def import_commit(request: Request, service: Service, form: ImportForm):
     with excel_errors():
         with service.confirming_import(*form, actor=current_actor(request).staff_id) as (count, subjects, batch_id):
-            audit(request, "IMPORT", "excel_commit", subjects=subjects, count=count, outcome=f"OK:{batch_id}")
+            audit(request, "IMPORT", "excel_commit", subjects=subjects, count=count, outcome=f"IMPORTED:{batch_id}")
             reference = batch_id.hex[:12]
             _recheck(request)
         # COMMIT 반환 후 같은 POST에만 응답한다. URL·세션 공용 알림으로 다른 탭에 전달하지 않는다.
@@ -459,6 +461,28 @@ def _export_source(request: Request, request_id: str, reviewed_id: str, reason: 
     return ExportAudit(request.app.state.access_log, actor.label, client_ip(request), key, reviewed, reason,
                        lambda: auth.still_authorized(request.cookies.get(SESSION_COOKIE, ""), actor,
                                                      "excel.export", "ledger.view"))
+
+
+@router.post("/ledger/output-check", dependencies=[Csrf])
+def output_check(request: Request, service: Service, fields: Annotated[dict, Depends(submitted_fields)]):
+    actor = require(request, "excel.export")
+    require(request, "ledger.view")
+    if not service.persistent:
+        raise DashboardError("DB 저장 모드에서만 조회합니다.", 403)
+    if request.query_params or set(fields) != {"output_id"}:
+        raise DashboardError("요청 번호를 확인하세요.", 422)
+    try:
+        key = UUID(fields["output_id"][0])
+    except ValueError:
+        raise DashboardError("요청 번호를 확인하세요.", 422) from None
+    with excel_errors():
+        proof = service.output_lookup(key)
+        audit(request, "VIEW", "output_check", subjects=proof["subjects"] if proof else None,
+              outcome="FOUND" if proof else "UNKNOWN")
+        if not request.app.state.auth.still_authorized(request.cookies.get(SESSION_COOKIE, ""), actor,
+                                                       "excel.export", "ledger.view"):
+            raise DashboardError("로그인과 권한을 확인하세요.", 403)
+        return render(request, "output_check.html", dict(proof=proof))
 
 
 @router.post("/ledger/export", dependencies=[Csrf, Depends(submitted_fields)])

@@ -49,7 +49,7 @@ def lookup(service, reference):
                              label=service._config.kind_ledger(entry.kind)["label"]))
         subjects = sorted({str(e.patient_id) for e in entries.values()})
         a = access_logs.c
-        logs = db.execute(select(access_logs).where(a.outcome == f"OK:{batch.id}",
+        logs = db.execute(select(access_logs).where(a.outcome == f"IMPORTED:{batch.id}",
                                                    a.target_type == "excel_commit")).all()
         if (sorted(r.subject_ref or "" for r in logs) != subjects or any(
                 r.actor_id != event.actor_id or r.action != "IMPORT" or r.detail_count != batch.accepted for r in logs)):

@@ -24,7 +24,7 @@ from ledger_helpers import FixedClock, standard_workbook
 
 ROOT = Path(__file__).resolve().parents[2]
 TABLES = ("followups", "doctor_reviews", "exam_results", "specimens", "exams", "patients", "ledger_exports",
-          "ledger_import_batches", "ledger_handoffs")
+          "ledger_import_batches", "ledger_handoffs", "form_events")
 
 
 def alembic_config() -> Config:
