@@ -100,6 +100,38 @@ def test_staff_shift_source_file_sql_and_changed_tab(logged, tmp_path, clock):
             assert response.status_code == 403 and str(saved.id) not in response.text and ref not in response.text
 
 
+@pytest.mark.parametrize("case", ["legacy", "duplicate", "conflicting-audit"])
+def test_import_lookup_does_not_infer_missing_or_ambiguous_link(logged, case):
+    client, service = logged
+    form = excel.issue(client, ledger="clo")
+    assert client.post(excel.COMMIT, data=form).status_code == 200
+    entry, = service._store.entries()
+    batch = entry.import_batch_id
+    reference = batch.hex[:12]
+    path = "/ledger/import/lookup"
+    assert "성공 감사 일치" in send(client, path, dict(reference=reference)).text
+    if case == "conflicting-audit":
+        with service.engine.connect() as db:
+            actor = db.exec_driver_sql("SELECT id FROM staff WHERE username='firstshift'").scalar_one()
+        client.app.state.access_log.record(actor_id=actor, actor_label="firstshift", client_ip="local",
+                                           action="IMPORT", target_type="excel_preview",
+                                           subjects=[str(entry.patient_id)], detail_count=1,
+                                           outcome=f"IMPORTED:{batch}")
+    else:
+        if case == "legacy":
+            reference = ("f" if reference[0] != "f" else "e") + reference[1:]
+        with service.engine.begin() as db:
+            db.exec_driver_sql("""
+                INSERT INTO ledger_import_batches
+                    (id, committed_at, digest, accepted, skipped, sheet_counts, created_at, updated_at)
+                SELECT %s::uuid, committed_at, %s, accepted, skipped, sheet_counts, created_at, updated_at
+                  FROM ledger_import_batches WHERE id=%s
+            """, (reference + uuid4().hex[12:], sha256(b"synthetic historical batch").hexdigest(), batch))
+    page = send(client, path, dict(reference=reference))
+    assert "묶음 확인 불가" in page.text and "성공 감사 일치" not in page.text
+    assert str(entry.id) not in page.text and str(batch) not in page.text
+
+
 @pytest.mark.parametrize("damage", ["file", "missing", "orphan", "audit", "wrong-version"])
 def test_output_fails_closed_after_restart(logged, clock, tmp_path, damage):
     a, service = logged

@@ -49,10 +49,11 @@ def lookup(service, reference):
                              label=service._config.kind_ledger(entry.kind)["label"]))
         subjects = sorted({str(e.patient_id) for e in entries.values()})
         a = access_logs.c
-        logs = db.execute(select(access_logs).where(a.outcome == f"IMPORTED:{batch.id}",
-                                                   a.target_type == "excel_commit")).all()
+        # 묶음 UUID가 같은 모순 기록은 대상 종류가 다르더라도 숨기지 않는다.
+        logs = db.execute(select(access_logs).where(a.outcome == f"IMPORTED:{batch.id}")).all()
         if (sorted(r.subject_ref or "" for r in logs) != subjects or any(
-                r.actor_id != event.actor_id or r.action != "IMPORT" or r.detail_count != batch.accepted for r in logs)):
+                r.actor_id != event.actor_id or r.action != "IMPORT" or r.target_type != "excel_commit"
+                or r.detail_count != batch.accepted for r in logs)):
             return None
         return dict(rows=rows, subjects=subjects, count=batch.accepted, at=batch.committed_at,
                     actor_id=event.actor_id, batch_id=batch.id)
