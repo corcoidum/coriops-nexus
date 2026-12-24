@@ -2,7 +2,7 @@
 <html lang="ko">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>입력 확인 · CoriOps Nexus</title><link rel="stylesheet" href="/static/dashboard.css"></head>
 <body><main class="error-page"><span class="eyebrow">CORIOPS NEXUS · {{ "DB 저장" if request.app.state.auth else "합성 시연" }}</span>
-<h1>{% if request.url.path == '/ledger/closing' %}마감 대조 중지{% elif review_token %}동시 한도 초과 · 이번 확정은 시작 전입니다{% elif request.url.path.startswith('/ledger/import/') and status_code == 500 %}처리 결과 확인 불가 · 재전송 중지{% elif request.state.import_unverified %}확정 응답 확인 불가 · 재입력 중지{% elif request.url.path.startswith('/corrections/') %}처리 중지 · 미결 이력 확인{% elif request.state.lab_failure == 500 %}종결 중지 · 저장 여부 확인 필요{% else %}입력을 확인해 주세요{% endif %}</h1>
+<h1>{% if request.url.path.startswith('/ledger/cases/') and status_code == 500 %}저장 여부 확인 불가 · 재전송 중지{% elif request.url.path == '/ledger/output-check' %}출력 대조 중지{% elif request.url.path == '/ledger/closing' %}마감 대조 중지{% elif review_token %}동시 한도 초과 · 이번 확정은 시작 전입니다{% elif request.url.path.startswith('/ledger/import/') and status_code == 500 %}처리 결과 확인 불가 · 재전송 중지{% elif request.state.import_unverified %}확정 응답 확인 불가 · 재입력 중지{% elif request.url.path.startswith('/corrections/') %}처리 중지 · 미결 이력 확인{% elif request.state.lab_failure == 500 %}종결 중지 · 저장 여부 확인 필요{% else %}입력을 확인해 주세요{% endif %}</h1>
 {% if request.url.path.startswith("/corrections/") and status_code in (401, 403) %}
 <p>로그인과 처리 권한, 화면의 유효 여부를 담당자와 확인하세요.</p>
 {% else %}<p>{{ message }}</p>{% endif %}
@@ -28,13 +28,17 @@
 {% endif %}
 {% include "excel_recovery.html" %}
 <a class="button primary" href="/ledger/excel">본인 세션에서 다시 대조</a>
-{% if status_code in (413, 422) %}<p>입력 형식과 크기를 확인하세요. 원본은 그대로 보존하고 별도 사본만 수정하세요.</p>{% endif %}
+{% if status_code in (413, 422) and request.url.path in ("/ledger/preview", "/ledger/import/preview", "/ledger/reconcile") %}<p>입력 형식과 크기를 확인하세요. 원본은 그대로 보존하고 별도 사본만 수정하세요.</p>{% endif %}
+{% elif request.url.path == "/ledger/output-check" %}
+<p>재출력 중지 · 번호 오타나 조회 실패로 미발행을 판단하지 마세요. 원래 요청 번호와 기록을 대조하세요.</p>
+<a class="button secondary" href="/ledger/excel#output-check">출력 대조 화면으로</a>
 {% elif request.url.path in ("/ledger/export", "/ledger/export/followups", "/ledger/paper/export") %}
 <p>재전송·재출력 중지. 요청 번호, 원회차 버전, 담당자와 시도 시각을 인계하고 준비·게시 감사와 실제 파일을 각각 대조하세요.</p>
 <a class="button secondary" href="/ledger/excel">출력 이력 확인</a>
 <a class="button secondary" href="/ledger/closing">마감 보류 근거 조회</a>
 {% elif request.method == "POST" and request.url.path.startswith("/ledger/cases/") %}
-<p>업무를 중지하고 원접수와 수기 중지대장을 담당자와 대조하세요. 자동 재전송하지 마세요.</p>
+{% if status_code in (400, 422) %}<p>입력 검증에서 중지했습니다. 원회차의 현재 단계와 입력 형식을 다시 확인하세요.</p>
+{% else %}<p>업무를 중지하고 원접수와 수기 중지대장을 담당자와 대조하세요. 자동 재전송하지 마세요.</p>{% endif %}
 {% if request.state.entry_path %}<a class="button primary" href="{{ request.state.entry_path }}">같은 장부·원회차의 최신 상태 조회</a>{% endif %}
 {% elif receipt or request.state.lab_failure %}
 {% if request.state.lab_failure != 500 %}<p>종결을 중지하세요. 자동 재전송하지 말고 담당자와 최신 회차·버전·이력 및 원본을 대조하세요.</p>{% endif %}

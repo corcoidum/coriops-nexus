@@ -61,7 +61,7 @@
         {% if exports %}<ul class="plain-list">{% for item in exports %}<li>{{ item.exported_time }} · {{ item.file_name }} · {{ item.row_count }}건 · {{ item.publication_label }}{% if can_export and item.actor_id == actor.staff_id %} · {{ item.id }}{% endif %}</li>{% endfor %}</ul>{% endif %}
         {% if can_export and auth_enabled %}
         <p>게시 기록은 당시 결과입니다. 현재 파일·원회차와 대조하세요. 실제 인쇄·수령은 별도 확인하세요.</p>
-        <form action="/ledger/output-check" method="post" autocomplete="off">
+        <form action="/ledger/output-check" method="post" autocomplete="off" id="output-check">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <label>출력 요청 번호 <input name="output_id" required maxlength="36"></label>
           <button class="button secondary">원본·게시·실제 파일 대조</button>

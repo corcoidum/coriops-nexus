@@ -748,6 +748,8 @@ class ManualDashboardService:
         with self._lock:
             entry = self._get(entry_id)
             if self._stage(entry) != "RESULT_PENDING":
+                if entry.kind == "CLO" and entry.reported_on:
+                    raise DashboardError("이미 결과가 기록돼 상태가 달라졌습니다. 원회차를 다시 조회하세요.", 409)
                 raise DashboardError("결과 대기 항목에서 입력해 주세요.")
             ref = report_ref.strip()
             if (ref or entry.kind == "BIOPSY") and not REPORT_REF.match(ref):

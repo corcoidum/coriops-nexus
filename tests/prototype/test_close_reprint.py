@@ -370,3 +370,34 @@ def test_closing_rechecks_after_real_audit_wait(logged, clock, monkeypatch, sess
         assert a.get("/ledger/closing").context["rows"][0]["version"] == 1
     else:
         assert page.status_code == 403 and str(key) not in page.text and "현재 조회 근거" not in page.text
+
+
+def test_stale_result_invalid_input_and_output_typo_return_only_to_verified_source(logged, tmp_path):
+    a, service = logged
+    clo = service.register("CLO", "T-9261", "합성구탭", DAY)
+    stool = service.register("STOOL", "T-9262", "합성형식", DAY)
+    path = f"/ledger/cases/{clo}/receive"
+    assert send(a, path, dict(result_notation="+")).status_code == 303
+    before = excel.state(service)
+    for key, ledger, action, value, code in (
+            (clo, "clo", "receive", "-", 409), (stool, "fobt", "receive", "PRIVATE!", 422),
+            (stool, "fobt", "decide", "", 400)):
+        page = send(a, f"/ledger/cases/{key}/{action}", dict(result_notation=value, kind="BIOPSY"))
+        assert page.status_code == code and "no-store" in page.headers["cache-control"]
+        assert all(v not in page.text for v in ("T-9261", "T-9262", "PRIVATE!", "합성구탭", "합성형식"))
+        url = f"/{ledger}?selected_id={key}"
+        assert f'href="{url}"' in page.text and page.text.count("selected_id=") == 1
+        assert a.get(url).context["selected"].id == key
+    for invalid in ("PRIVATE!", str(uuid4())):
+        page = send(a, "/ledger/output-check", dict(output_id=invalid))
+        assert invalid not in page.text and "재출력" in page.text and 'href="/ledger/excel' in page.text
+        assert "별도 사본만 수정" not in page.text and "selected_id=" not in page.text
+        if invalid == "PRIVATE!":
+            assert page.status_code == 422 and 'href="/ledger/excel#output-check"' in page.text
+            assert 'href="/dashboard"' not in page.text
+    missing = uuid4()
+    page = send(a, f"/ledger/cases/{missing}/receive", dict(result_notation="-"))
+    assert page.status_code == 404 and str(missing) not in page.text and "selected_id=" not in page.text
+    # GET 복귀가 갱신하는 규칙 실행 이력과 별개로 원접수·검체·결과·인계는 그대로다.
+    assert excel.state(service)[:7] == before[:7] and not list(tmp_path.glob("*.xlsx"))
+    assert len([r for r in auth.logs(service.engine) if r.target_type == "ledger_result"]) == 1
