@@ -1,5 +1,6 @@
 """DB 장부 전용. 기존 업무 권한으로만 요청·교대 사실을 기록한다."""
 
+import logging
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -7,7 +8,7 @@ from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import RedirectResponse
 
 from app.kernel.form_requests import submitted_fields
-from app.kernel.web import UserError, audit, check_csrf, render, require
+from app.kernel.web import SESSION_COOKIE, UserError, audit, check_csrf, render, require
 from app.modules.screening_lab.dashboard import KST
 from .closing import snapshot
 from .service import ACTIONS, EVIDENCE, KINDS, REASONS, actions
@@ -37,9 +38,18 @@ def closing(request: Request, start: str = "", end: str = "", prior: UUID | None
     for day in (start, end):
         if not form_date(day) or form_date(day).isoformat() != day:
             raise UserError("시작일과 종료일을 확인하세요.", 422)
-    data = snapshot(service, actor, start, end,
-                    lambda subjects, key: audit(request, "LIST", "closing", subjects, outcome=key), prior)
-    return render(request, "closing.html", dict(data, kst=KST))
+    try:
+        data = snapshot(service, actor, start, end,
+                        lambda subjects, key: audit(request, "LIST", "closing", subjects, outcome=key), prior)
+        # REPEATABLE READ를 종료한 뒤 새 연결에서 대기 중 바뀐 세션과 권한을 본다.
+        if not request.app.state.auth.still_authorized(request.cookies.get(SESSION_COOKIE, ""), actor, "ledger.view"):
+            raise UserError("로그인 상태와 장부 조회 권한을 확인하세요.", 403)
+        return render(request, "closing.html", dict(data, kst=KST))
+    except UserError:
+        raise
+    except Exception as error:
+        logging.getLogger(__name__).error("CLOSE_CHECK %s", type(error).__name__)
+        raise UserError("마감 대조 기록을 확인할 수 없습니다. 마감 보류를 유지하세요.", 500) from None
 
 
 @router.get("/corrections")

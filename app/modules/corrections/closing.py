@@ -5,7 +5,7 @@ from uuid import uuid4
 from sqlalchemy import select
 
 from app.kernel.database import transaction
-from app.kernel.security_db import form_events
+from app.kernel.security_db import access_logs, form_events
 from app.kernel.web import UserError
 from .service import KINDS, PATHS, REASONS, exam_target, lab_target
 
@@ -64,6 +64,14 @@ def snapshot(service, actor, start, end, audit, prior=None):
         key = uuid4()
         item = service.forms.append(key, actor.staff_id, "CLOSE_CHECK", "SNAPSHOT",
                                     targets=dict(period=[start, end], rows=rows))
-    audit(subjects, str(key))
+        audit(subjects, str(key))
+        # 트리거 등으로 일부 INSERT가 생략돼도 대조 근거만 확정하지 않는다.
+        log = access_logs.c
+        recorded = db.scalars(select(log.subject_ref).where(
+            log.action == "LIST", log.target_type == "closing", log.outcome == str(key), log.actor_id == actor.staff_id
+        )).all()
+        expected = set(subjects) or {None}
+        if len(recorded) != len(expected) or set(recorded) != expected:
+            raise RuntimeError("CLOSING_AUDIT_MISMATCH")
     return dict(start=start, end=end, rows=rows, before=before, key=key, checked=item["created_at"],
                 held=sum(bool(row["flags"]) for row in rows), labels=LABELS, kinds=KINDS, paths=PATHS)

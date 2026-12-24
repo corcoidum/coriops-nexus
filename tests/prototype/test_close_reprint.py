@@ -304,3 +304,69 @@ def test_publication_wait_is_bounded_and_rechecks_sources(logged, tmp_path, monk
     if not ok:
         assert send(a, "/ledger/export", output_form(a)).status_code == 409
         assert not list(tmp_path.glob("*.xlsx"))
+
+
+@pytest.mark.parametrize("timing", ["insert", "commit"])
+def test_closing_audit_and_evidence_rollback_together(logged, caplog, timing):
+    from sqlalchemy import event
+
+    a, service = logged
+    key = service.register("CLO", "T-9721", "합성감사", DAY)
+    seen = set()
+
+    def observe(db, cursor, statement, *args):
+        if statement.startswith("INSERT INTO access_logs"):
+            seen.add(db)
+            if timing == "insert":
+                raise RuntimeError(f"PRIVATE_SQL T-9721 {key}")
+
+    def commit(db):
+        if db in seen:
+            raise RuntimeError(f"PRIVATE_SQL T-9721 {key}")
+
+    event.listen(service.engine, "before_cursor_execute", observe)
+    event.listen(service.engine, "commit", commit)
+    try:
+        page = a.get("/ledger/closing")
+    finally:
+        event.remove(service.engine, "before_cursor_execute", observe)
+        event.remove(service.engine, "commit", commit)
+    assert seen and page.status_code == 500 and "no-store" in page.headers["cache-control"]
+    assert "마감 대조 다시 조회" in page.text and "CLOSE_CHECK RuntimeError" in caplog.text
+    assert all(word not in page.text + caplog.text for word in ("T-9721", str(key), "PRIVATE_SQL"))
+    with service.engine.connect() as db:
+        assert not db.exec_driver_sql("SELECT 1 FROM form_events WHERE operation='CLOSE_CHECK'").first()
+        assert not db.exec_driver_sql("SELECT 1 FROM access_logs WHERE target_type='closing'").first()
+
+
+@pytest.mark.parametrize("session", ["logout", "expired", "denied", "valid"])
+def test_closing_rechecks_after_real_audit_wait(logged, clock, monkeypatch, session):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.kernel.access_log import LOCK_KEY
+    from app.kernel.web import SESSION_COOKIE
+
+    a, service = logged
+    auth_service = a.app.state.auth
+    key = service.register("CLO", "T-9722", "합성세션", DAY)
+    with ThreadPoolExecutor(1) as pool:
+        with service.engine.begin() as gate:
+            gate.exec_driver_sql("SELECT pg_advisory_xact_lock(%s)", (LOCK_KEY,))
+            job = pool.submit(a.get, "/ledger/closing")
+            excel.wait_for_lock(gate, LOCK_KEY, job)
+            if session == "logout":
+                auth_service.logout(a.cookies[SESSION_COOKIE])
+            elif session == "expired":
+                clock.moment += timedelta(days=1)
+            elif session == "denied":
+                # 실제 계정의 권한을 바꾸지 않고 재조회 결과만 대체한다.
+                monkeypatch.setattr(auth_service, "_roles", lambda *_: frozenset())
+            else:
+                gate.exec_driver_sql("UPDATE exams SET version=version+1 WHERE id=%s", (key,))
+        page = job.result(timeout=5)
+    assert "no-store" in page.headers["cache-control"]
+    if session == "valid":
+        assert page.status_code == 200 and page.context["rows"][0]["version"] == 0
+        assert a.get("/ledger/closing").context["rows"][0]["version"] == 1
+    else:
+        assert page.status_code == 403 and str(key) not in page.text and "현재 조회 근거" not in page.text
