@@ -933,11 +933,6 @@ class ManualDashboardService:
                     counts["duplicates"] += 1
                 location = (sheet.sheet, draft.row)
                 match = by_ref.get((draft.kind, draft.report_ref)) if draft.report_ref else None
-                if not reconcile and draft.key in mixed:
-                    issues.append(Issue(sheet.sheet, draft.row, "MIXED_IDENTITY"))
-                    if match:
-                        pending.add(match.id)
-                    continue
                 review = duplicate or location in invalid_rows or (reconcile and location in review_rows)
                 name_conflict = (sheet.sheet, draft.row) in name_conflicts
                 if not name_conflict and draft.chart_no in names and names[draft.chart_no] != draft.patient_name:
@@ -962,7 +957,7 @@ class ManualDashboardService:
                         issues.append(Issue(sheet.sheet, draft.row, "AMBIGUOUS"))
                         continue
                     match = candidates[0] if candidates else None
-                    if reconcile and draft.key in mixed and not review:
+                    if draft.key in mixed and (not review or not reconcile):
                         issues.append(Issue(sheet.sheet, draft.row, "AMBIGUOUS" if match else "MIXED_IDENTITY"))
                         review = True
                 if match and match.correction_pending:
@@ -992,7 +987,7 @@ class ManualDashboardService:
             for chart, day, procedure in sheet.uncertain_rows:
                 pending.update(e.id for e in by_natural[sheet.kind, chart, day]
                                if not procedure or not e.procedure_type or procedure == e.procedure_type)
-        if reconcile or any(sheet.uncertain_rows for sheet in parsed.sheets):
+        if reconcile or mixed or any(sheet.uncertain_rows for sheet in parsed.sheets):
             # 전체 시트의 후보를 먼저 보류한다. 검증된 독립 번호 일치만 남기고
             # 다회차의 나머지 후보는 소거법으로 배정하지 않는다.
             pending.difference_update(match.id for draft, match, _ in pairs
@@ -1029,7 +1024,7 @@ class ManualDashboardService:
             detail["counts"]["invalid"] = len(excluded[detail["sheet"]])
         sheet_order = {s.sheet: index for index, s in enumerate(parsed.sheets)}
         summary = {
-            "sheets": sheets, "uncertain": any(s.uncertain_rows for s in parsed.sheets), "other_sheets": parsed.other_sheets, "blocked": bool(issues), "pending_total": len(pending),
+            "pending_ids": pending, "sheets": sheets, "uncertain": any(s.uncertain_rows for s in parsed.sheets), "other_sheets": parsed.other_sheets, "blocked": bool(issues), "pending_total": len(pending),
             "issues": sorted(issues, key=lambda i: (sheet_order[i.sheet], i.row))[:PREVIEW_LIST_MAX], "issue_total": len(issues),
             "differences": differences[:PREVIEW_LIST_MAX], "difference_total": len(differences),
             "missing": missing[:PREVIEW_LIST_MAX], "missing_total": len(missing), "new_total": len(new_rows),
@@ -1093,7 +1088,22 @@ class ManualDashboardService:
         # 신규 목록만 같아도 비교했던 기존 회차·버전·근거가 바뀌면 전체를 다시 확인한다.
         targets = {e.id: (e, e.patient_id, e.correction_pending) for e in entries
                    if (e.kind, e.chart_no, e.exam_date) in days or (e.kind, e.report_ref) in refs}
-        if any(entry.site is None for entry, _, _ in targets.values()):
+        # 행이 형식 검사에서 빠져도 읽은 번호와 종류가 호환되는 후보는 원접수와 대조한다.
+        refs.update((s.kind, ref) for s in parsed.sheets for ref in s.excluded_refs)
+        candidates = defaultdict(set)
+        for d in drafts:
+            candidates[d.kind, d.chart_no, d.exam_date].add((d.procedure_type, d.report_ref))
+        for sheet in parsed.sheets:
+            for chart, day, procedure in sheet.uncertain_rows:
+                candidates[sheet.kind, chart, day].add((procedure, ""))
+
+        def affected(e):
+            return (e.kind, e.report_ref) in refs or any(
+                (not proc or not e.procedure_type or proc == e.procedure_type)
+                and (not ref or not e.report_ref)
+                for proc, ref in candidates[e.kind, e.chart_no, e.exam_date])
+
+        if any(e.site is None and affected(e) for e in entries):
             raise DashboardError("검체 근거가 없는 원접수입니다. 저장을 중지하고 담당자와 대조하세요.", 409)
         summary, rows = self._classify(parsed, entries)
         return summary, rows, targets
