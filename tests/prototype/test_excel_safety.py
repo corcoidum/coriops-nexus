@@ -146,7 +146,7 @@ def test_two_confirmations_overlapping_sources(logged, clock, mode, ledger):
         size = 1 if mode == "same" or results[0].status_code == 200 else 2
         assert len(saved[0]) == len(saved[1]) == len(saved[-1]) == size and len(saved[2]) == 1
         assert {str(row["patient_id"]) for row in saved[0]} == {row.subject_ref for row in saved[-1]}
-        assert all(row.detail_count == size and row.outcome == "OK" for row in saved[-1])
+        assert all(row.detail_count == size and row.outcome == f"OK:{saved[2][0]['id']}" for row in saved[-1])
         reject(a, first, 410)
         reject(b, second, 410)
         assert 'name="token"' not in upload(a, ledger=ledger).text

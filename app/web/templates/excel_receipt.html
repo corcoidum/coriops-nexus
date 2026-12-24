@@ -5,7 +5,7 @@
   <h1>신규 {{ count }}건을 저장했습니다.</h1>
   <p>대조 번호 {{ reference }} · 원장부와 기존 엑셀에서 해당 묶음을 확인하세요.</p>
   <a class="button primary" href="/ledger/excel">엑셀 다시 대조</a>
-  <a class="button secondary" href="/dashboard">장부 원기록 재조회</a>
+  {% include "import_reference.html" %}
   {% include "excel_recovery.html" %}
 </section>
 {% endblock %}

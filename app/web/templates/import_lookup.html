@@ -1,0 +1,19 @@
+{% extends "ledger_base.html" %}
+{% block crumb %}이관 묶음 대조{% endblock %}
+{% block content %}
+<section class="panel detail-body">
+{% if proof %}
+<h1>묶음·원행·성공 감사 일치</h1>
+<p>대조 번호 {{ reference }} · {{ proof.count }}행 · 정보주체별 감사 {{ proof.subjects|length }}건</p>
+<p class="lab-receipt">묶음 {{ proof.batch_id }} · 기록 계정 {{ proof.actor_id }} · {{ proof.at.astimezone(kst).strftime('%Y-%m-%d %H:%M:%S') }} KST</p>
+<p>저장 당시의 원본 위치입니다. 이후 변경·미결은 현재 원회차에서 다시 확인하세요.</p>
+<ul>{% for row in proof.rows %}<li>{{ row.sheet }} {{ row.row }}행 · <a href="{{ row.path }}?selected_id={{ row.key }}">{{ row.label }} · {{ row.key }}</a>
+ · 저장 v{{ row.version }} → 조회 v{{ row.current }} {% if row.pending %}정정·취소 미결{% endif %}</li>{% endfor %}</ul>
+{% else %}
+<h1>묶음 확인 불가 · 재입력 중지</h1>
+<p>이전 기록·후보 없음·중복·근거 불일치를 추정 연결하지 않습니다. 미저장으로 단정하지 마세요.</p>
+{% endif %}
+{% include "excel_recovery.html" %}
+<a class="button secondary" href="/ledger/excel">대조로 돌아가기</a>
+</section>
+{% endblock %}

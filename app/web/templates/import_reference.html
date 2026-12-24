@@ -1,0 +1,5 @@
+<form method="post" action="/ledger/import/lookup" class="paper-filters" autocomplete="off">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <label>대조 번호 12자리 <input name="reference" maxlength="12" value="{{ reference or '' }}" required></label>
+  <button class="button secondary">이관 묶음·원행·성공 감사 확인</button>
+</form>

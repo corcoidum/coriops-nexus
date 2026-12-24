@@ -8,6 +8,7 @@
     {% if not preview %}
     {% include "excel_recovery.html" %}
     {% if can_import %}
+    {% if auth_enabled %}{% include "import_reference.html" %}{% endif %}
     <section class="panel excel-card preview-panel">
       <h2>기간 대조 전용 · 저장 없음</h2>
       <p class="form-intro">원접수 기록에서 검사일 범위를 먼저 정하세요. 양 끝 날짜를 포함합니다. 한 장부의 월별 시트는 한 파일에 모아 올리세요.</p>
@@ -93,7 +94,7 @@
       {% elif not preview.new_total %}<p class="alert-chip">새로 저장할 행 없음</p>
       {% elif saving %}
       <h3 class="preview-sub">대조 번호 {{ preview.reference }}</h3>
-      <p>확정 전에 위 대조 번호를 수기 인수 기록에 적어 두세요. 번호로 묶음을 조회하려면 권한 있는 DB 담당자에게 요청하세요.</p>
+      <p>확정 전에 위 대조 번호를 수기 인수 기록에 적어 두세요. 오류·무응답이면 본인 계정에서 엑셀 화면의 이관 묶음 대조를 사용하세요.</p>
       <p>기간 대조와 무관하게 파일 전체에서 아래 신규 행을 저장합니다. 신규 검사일 {{ preview.earliest }} ~ {{ preview.latest }}</p>
       <p>다시 보기와 확정 때 최신 원행을 재검사합니다. 원본의 장부·시트·행·검사일·검사종류와 차트·접수번호 끝 두 자를 확인하세요. 짧은 값은 끝자리도 숨깁니다.</p>
       <p class="alert-text warn">번호가 없거나 끝자리가 겹쳐 회차를 구분하기 어려우면 확정하지 말고 원접수와 다시 대조하세요. 표식은 서버 재시작 전까지 탭끼리 구분하는 보조 정보입니다.</p>

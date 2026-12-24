@@ -411,8 +411,9 @@ def import_review(request: Request, service: Service, form: ImportForm):
 @router.post("/ledger/import/commit", dependencies=[Csrf])
 def import_commit(request: Request, service: Service, form: ImportForm):
     with excel_errors():
-        with service.confirming_import(*form) as (count, subjects, reference):
-            audit(request, "IMPORT", "excel_commit", subjects=subjects, count=count)
+        with service.confirming_import(*form, actor=current_actor(request).staff_id) as (count, subjects, batch_id):
+            audit(request, "IMPORT", "excel_commit", subjects=subjects, count=count, outcome=f"OK:{batch_id}")
+            reference = batch_id.hex[:12]
             _recheck(request)
         # COMMIT 반환 후 같은 POST에만 응답한다. URL·세션 공용 알림으로 다른 탭에 전달하지 않는다.
         try:
@@ -422,6 +423,23 @@ def import_commit(request: Request, service: Service, form: ImportForm):
             raise DashboardError("저장됐을 수 있으니 재전송·재입력하지 마세요. 권한 있는 담당자와 원장부·기존 엑셀·"
                                  "이관 묶음·성공 감사를 대조하고 미확인 사항을 인계하세요.", 403) from None
         return render(request, "excel_receipt.html", {"count": count, "reference": reference})
+
+
+@router.post("/ledger/import/lookup", dependencies=[Csrf])
+def lookup_import(request: Request, service: Service, fields: Annotated[dict, Depends(submitted_fields)]):
+    require(request, "ledger.view")
+    require(request, "excel.import")
+    if not service.persistent:
+        raise DashboardError("DB 저장 모드에서만 조회합니다.", 403)
+    if request.query_params or set(fields) != {"reference"}:
+        raise DashboardError("대조 번호를 다시 확인하세요.", 422)
+    with excel_errors():
+        reference = fields["reference"][0]
+        proof = service.import_lookup(reference)
+        audit(request, "VIEW", "import_lookup", subjects=proof["subjects"] if proof else None,
+              outcome="MATCH" if proof else "UNKNOWN")
+        _recheck(request)
+        return render(request, "import_lookup.html", dict(proof=proof, reference=reference, kst=KST))
 
 
 def _export_source(request: Request, request_id: str, reviewed_id: str, reason: str) -> ExportAudit | None:

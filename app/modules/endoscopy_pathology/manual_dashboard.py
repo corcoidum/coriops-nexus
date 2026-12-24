@@ -37,7 +37,7 @@ from app.kernel.tasks import MemoryTaskStore, PostgresTaskStore, RuleBook, TaskE
 from app.kernel.recall import RecallItem
 from app.kernel.web import UserError
 
-from . import output_control as output
+from . import import_proof, output_control as output
 from .excel_io import (
     EXPORT_COLUMNS, PAPER_FORMS, Issue, LedgerAppConfig, LedgerReader, ParsedWorkbook, RowDraft, WorkbookError,
     build_followup_workbook, build_paper_workbook, build_workbook, format_sex_age,
@@ -1165,13 +1165,13 @@ class ManualDashboardService:
         return self.preview(token, owner)
 
     @contextmanager
-    def confirming_import(self, token: str, owner: str):
+    def confirming_import(self, token: str, owner: str, *, actor=None):
         key = sha256(token.encode()).digest()
         with self._preview_lock:
             preview = self._owned_preview(key, owner)
             # DB 연결을 대기열로 쓰지 않는다. 로그인·다른 업무의 풀 여유를 남긴다.
             if len(self._confirming) >= self._config.maximum_confirmations:
-                raise DashboardError("다른 가져오기 처리 중입니다. 원기록을 확인하고 다시 대조하세요.", 409)
+                raise DashboardError("다른 가져오기 처리 중입니다. 동시 한도 초과로 이번 확정은 시작하지 않았습니다. 잠시 후 같은 폼을 다시 보기로 확인하세요.", 409)
             self._confirming.add(key)
         committing = retryable = False
         try:
@@ -1192,17 +1192,17 @@ class ManualDashboardService:
                         raise DashboardError("대조 대상이 처리 중입니다. 원접수를 다시 대조하세요.", 409) from None
                 self._check_import_state(preview)
                 self._check_expiry(preview)
-                ids = self._insert_import(preview)
+                ids = self._insert_import(preview, actor)
                 subjects = [str(e.patient_id) for e in self._store.entries() if e.id in ids and e.patient_id]
                 if self.persistent and len(subjects) != len(ids):
                     raise UserError("감사 대상이 일치하지 않습니다. 원접수를 다시 대조하세요.", 500)
-                yield len(ids), subjects, preview.batch_id.hex[:12]
+                yield len(ids), subjects, preview.batch_id
                 if self.persistent:
                     self._check_expiry(preview)
                 committing = True
         except Exception as error:
             if isinstance(error, DBAPIError) and getattr(error.orig, "sqlstate", None) == "55P03":
-                raise DashboardError("잠금 대기 시간을 넘겼습니다. 원기록을 확인하고 다시 대조하세요.", 409) from None
+                raise DashboardError("잠금 대기 시간을 넘겼습니다. 이 폼은 폐기했습니다. 원기록 확인 후 새로 대조하세요.", 409) from None
             # COMMIT 직전까지는 업무 예외로 롤백된다. 이후에는 PostgreSQL이 거부를
             # 명시한 지연 제약 오류만 재시도한다. 연결 단절·반환 뒤 예외는 결과 불명이다.
             disconnected = isinstance(error, DBAPIError) and error.connection_invalidated
@@ -1225,7 +1225,10 @@ class ManualDashboardService:
         with self.confirming_import(token, "") as (count, _, _):
             return count
 
-    def _insert_import(self, preview: _Preview) -> set[UUID]:
+    def import_lookup(self, reference):
+        return import_proof.lookup(self, reference)
+
+    def _insert_import(self, preview: _Preview, actor) -> set[UUID]:
         digest = sha256(json.dumps(sorted((d.normalized() for d in preview.new_rows), key=repr), default=str,
                                    ensure_ascii=False).encode()).hexdigest()
         now = self._clock.now()
@@ -1242,6 +1245,8 @@ class ManualDashboardService:
             review_codes=tuple(d.review_codes), import_batch_id=batch.id,
         ) for d in preview.new_rows]
         self._write(inserted=rows, import_batch=batch)
+        if actor:
+            import_proof.record(self, batch, actor, rows, preview.new_rows)
         return {row.id for row in rows}
 
     # ---------- 엑셀 출력
