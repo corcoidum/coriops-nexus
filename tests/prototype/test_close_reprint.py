@@ -339,7 +339,7 @@ def test_closing_audit_and_evidence_rollback_together(logged, caplog, timing):
         assert not db.exec_driver_sql("SELECT 1 FROM access_logs WHERE target_type='closing'").first()
 
 
-@pytest.mark.parametrize("session", ["logout", "expired", "denied", "valid"])
+@pytest.mark.parametrize("session", ["logout", "expired", "inactive", "denied", "valid"])
 def test_closing_rechecks_after_real_audit_wait(logged, clock, monkeypatch, session):
     from concurrent.futures import ThreadPoolExecutor
 
@@ -358,6 +358,14 @@ def test_closing_rechecks_after_real_audit_wait(logged, clock, monkeypatch, sess
                 auth_service.logout(a.cookies[SESSION_COOKIE])
             elif session == "expired":
                 clock.moment += timedelta(days=1)
+            elif session == "inactive":
+                from sqlalchemy import false, select
+                import app.kernel.auth as auth_db
+
+                # 계정은 변경하지 않는다. 재확인 SELECT의 합성 직원만 비활성으로 읽는다.
+                inactive = select(*(false().label("active") if c.name == "active" else c
+                                    for c in auth_db.staff.c)).subquery()
+                monkeypatch.setattr(auth_db, "staff", inactive)
             elif session == "denied":
                 # 실제 계정의 권한을 바꾸지 않고 재조회 결과만 대체한다.
                 monkeypatch.setattr(auth_service, "_roles", lambda *_: frozenset())
