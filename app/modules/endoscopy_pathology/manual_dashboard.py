@@ -1535,7 +1535,7 @@ class ManualDashboardService:
         elif form == "specimen":
             # 여러 회차의 조직과 CLO를 임의로 짝짓지 않는다. 단일 쌍만 기존 양식대로 묶는다.
             def group_key(e):
-                return e.exam_date, e.chart_no, e.procedure_type or "stomach"
+                return e.exam_date, e.chart_no, e.procedure_type
 
             counts = Counter((group_key(e), e.kind) for e in entries)
             repeated = {key for (key, kind), n in counts.items() if kind in ("BIOPSY", "CLO") and n > 1}
@@ -1544,10 +1544,12 @@ class ManualDashboardService:
                 if e.kind not in ("BIOPSY", "CLO"):
                     continue
                 key = group_key(e)
-                row = grouped.setdefault((*key, e.id if key in repeated else None), {
+                # 종류가 확인되지 않은 행은 같은 날의 다른 검사와 묶지 않는다.
+                separate = not e.procedure_type or key in repeated
+                row = grouped.setdefault((*key, e.id if separate else None), {
                     "subject_ref": self._export_subject(e),
                     "exam_date": e.exam_date, "chart_no": e.chart_no, "name": e.patient_name,
-                    "display_name": e.display_name, "procedure": e.procedure_type or "stomach",
+                    "display_name": e.display_name, "procedure": e.procedure_type or "종류 미상",
                     "biopsy": None, "rut": None})
                 row["biopsy" if e.kind == "BIOPSY" else "rut"] = e
             rows = []

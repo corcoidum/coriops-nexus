@@ -748,7 +748,7 @@ def build_paper_workbook(form: str, rows: list[dict], start: date, end: date, pr
     sheet["A2"].font = Font(size=9, color="555555")
     sheet["A2"].alignment = Alignment(horizontal="right")
     if form == "specimen":
-        sheet["A2"] = sheet["A2"].value + "\n반복 회차의 N은 이 행에 연결된 검사가 없다는 뜻입니다. 미시행을 단정하지 마세요."
+        sheet["A2"] = sheet["A2"].value + "\nN은 이 행에 연결된 검사가 없다는 뜻입니다. 미시행을 단정하지 마세요."
         sheet["A2"].alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         sheet.row_dimensions[2].height = 40
     for block in range(blocks):
