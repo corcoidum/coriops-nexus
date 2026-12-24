@@ -484,43 +484,43 @@ def test_two_up_actual_cells_across_page_break(logged, tmp_path, clock):
 
 
 def test_overlapping_paper_reprint_race_and_independent_day(logged, tmp_path, clock):
+    from paper_evidence import PaperLedger, Source
+
     a, service = logged
+    sources = []
     for i in range(2):
-        service.register("BIOPSY", f"T-98{i}1", "합성기간", DAY - timedelta(days=i),
-                         procedure_type="stomach", specimen_count="3")
+        chart, day = f"T-98{i}1", DAY - timedelta(days=i)
+        key = service.register("BIOPSY", chart, "합성기간", day, procedure_type="stomach", specimen_count="3")
+        sources.append(Source(key, day, chart))
+    plan = PaperLedger(service.engine, tmp_path, sources)
     path = "/ledger/paper/export"
     original = paper_form(a, "pathology")
-    assert send(a, path, original).status_code == 303
-    first, = tmp_path.glob("*.xlsx")
-    saved = first.read_bytes()
+    first = plan.plan(original, "firstshift")
+    first.response(send(a, path, original), 303, "PUBLISHED")
+    plan.check()
     clock.moment += timedelta(seconds=2)
     other = ManualDashboardService(clock=clock, store=PostgresStore(service.engine), export_dir=tmp_path)
     with auth.client_for(create_app(other, auth=a.app.state.auth)) as b:
         auth.login(b, "secondshift")
         old_day = DAY - timedelta(days=1)
         separate = paper_form(b, "pathology", old_day, old_day)
-        assert "reviewed_id" not in separate
-        assert send(b, path, separate).status_code == 303
+        second = plan.plan(separate, "secondshift")
+        second.response(send(b, path, separate), 303, "PUBLISHED")
+        plan.check()
         clock.moment += timedelta(seconds=2)
         one = dict(paper_form(a, "pathology", old_day), reason="HANDOVER")
         two = dict(paper_form(b, "pathology", old_day), reason="CHECK")
-        assert one["reviewed_id"] == two["reviewed_id"] == separate["request_id"]
+        history = [first.key, second.key]
+        requests = [plan.plan(one, "firstshift", history, prior=second.key, reason="HANDOVER"),
+                    plan.plan(two, "secondshift", history, prior=second.key, reason="CHECK")]
         results = intake.race(path, (a, one), (b, two))
         assert sorted(r.status_code for r in results) == [303, 409]
+        for attempt, reply in zip(requests, results, strict=True):
+            attempt.response(reply, reply.status_code, "PUBLISHED" if reply.status_code == 303 else "ISSUED")
+        before = plan.check()
+        assert len(plan.frozen) == 3
         assert send(a, path, one).status_code == send(b, path, two).status_code == 409
-    assert first.read_bytes() == saved and len(list(tmp_path.glob("*.xlsx"))) == 3
-    with service.engine.connect() as db:
-        db.exec_driver_sql("SET TRANSACTION READ ONLY")
-        records = db.exec_driver_sql("""
-            SELECT x.id::text, f.targets->>'prior', f.targets->>'file', x.file_name,
-              (SELECT count(*) FROM access_logs WHERE action='EXPORT_FILE' AND target_type=x.id::text
-               AND actor_id=x.actor_id AND outcome='PUBLISHED') AS published
-            FROM ledger_exports x JOIN form_events f ON f.result_id=x.id AND f.actor_id=x.actor_id
-            ORDER BY x.exported_at
-        """).all()
-    assert len(records) == 3 and records[-1][1] == separate["request_id"]
-    assert records[-1][0] in (one["request_id"], two["request_id"])
-    assert all(r.published == 1 and r[2] == sha256((tmp_path / r.file_name).read_bytes()).hexdigest() for r in records)
+        assert plan.check() == before
 
 
 def test_incomplete_only_takes_priority_over_empty_export(logged, tmp_path):
