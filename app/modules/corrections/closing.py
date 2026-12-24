@@ -37,7 +37,7 @@ LABELS = dict(REASONS, INCOMPLETE="검체 근거 누락", RESULT="결과 표기 
 def snapshot(service, actor, start, end, audit, prior=None):
     # 서로 다른 장부·이력도 한 시점으로 읽는다. 조회 중 바뀐 내용은 다음 조회에서 비교한다.
     with transaction(service.engine) as db:
-        db.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        db.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         before = None
         if prior:
             before = db.execute(select(form_events).where(
@@ -61,6 +61,10 @@ def snapshot(service, actor, start, end, audit, prior=None):
         for case in service.lab.cases():
             add(lab_target(case), lab_flags(case))
         rows.sort(key=lambda row: (row["day"], row["kind"], row["key"]))
+    # 대기 중 다른 직원이 커밋한 감사 순번을 보려면 이전 읽기 시점을 벗어나야 한다.
+    # 원장부를 다시 읽지 않고 위에서 확정한 목록과 그 정보주체 감사만 함께 기록한다.
+    with transaction(service.engine) as db:
+        db.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         key = uuid4()
         item = service.forms.append(key, actor.staff_id, "CLOSE_CHECK", "SNAPSHOT",
                                     targets=dict(period=[start, end], rows=rows))
