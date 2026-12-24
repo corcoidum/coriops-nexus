@@ -280,8 +280,12 @@ class ManualDashboardService:
             raise DashboardError("알 수 없는 장부입니다.", 422)
         return self._config.ledger_kinds(ledger)
 
+    def _sources(self) -> list[LedgerEntry]:
+        # 원접수 기준 조회. 검체가 없으면 업무 쓰기나 검체 재생성에 사용하지 않는다.
+        return self._store.import_entries() if self.persistent else self._store.entries()
+
     def pending_handoff_subjects(self) -> list[str]:
-        return [e.chart_no for e in self._store.entries() if self._stage(e) == "HANDOFF_PENDING"]
+        return [e.chart_no for e in self._sources() if self._stage(e) == "HANDOFF_PENDING"]
 
     # ---------- 공통
 
@@ -334,6 +338,8 @@ class ManualDashboardService:
     # ---------- 조회
 
     def _alert(self, entry: LedgerEntry, stage: str, today: date, pickup: dict) -> Alert:
+        if entry.site is None:
+            return Alert("검체 근거 누락 · 원접수 대조", "danger")
         if stage == "HANDOFF_PENDING":
             if entry.specimen_count is None:
                 return Alert("병 수 미상 · 원자료와 실물 대조", "danger")
@@ -505,7 +511,7 @@ class ManualDashboardService:
                 raise DashboardError(f"검색어는 {SEARCH_MAX}자까지 입력할 수 있습니다.", 422)
             now = self._clock.now()
             today = now.astimezone(KST).date()
-            stored = self._store.entries()
+            stored = self._sources()
             stages = {e.id: self._stage(e) for e in stored}
             ordered = sorted(stored, key=lambda e: self._sort_key(e, stages[e.id], today))
             in_ledger = [e for e in ordered if e.kind in kinds]
@@ -697,7 +703,9 @@ class ManualDashboardService:
                 *, targets: list | None = None, handoff_id: UUID | None = None) -> list[str]:
         """인계 대기 검체 전체를 한 번에 넘긴다. 확인 병 수가 장부와 다르면 기록하지 않는다."""
         with self._lock:
-            pending = [e for e in self._store.entries() if e.kind == "BIOPSY" and self._stage(e) == "HANDOFF_PENDING"]
+            pending = [e for e in self._sources() if e.kind == "BIOPSY" and self._stage(e) == "HANDOFF_PENDING"]
+            if any(e.site is None for e in pending):
+                raise DashboardError("검체 근거 누락 · 전체 인계를 중지하고 원접수와 실물을 대조하세요.", 409)
             if any(e.correction_pending for e in pending):
                 raise DashboardError("정정·취소 미결 검체가 있어 전체 인계를 중지했습니다.", 409)
             expected = self._specimen_total(pending)
@@ -1092,7 +1100,7 @@ class ManualDashboardService:
 
     def excel_context(self) -> dict:
         """엑셀 진입은 할 일 재계산과 원접수 상세 선정을 하지 않는다."""
-        entries, history, today = self._store.entries(), self._store.exports(), self._today()
+        entries, history, today = self._sources(), self._store.exports(), self._today()
         return {
             "output_entries": entries, "output_history": history,
             "today": today, "persistent": self.persistent,
@@ -1424,7 +1432,9 @@ class ManualDashboardService:
             if self.persistent and actor_id is None:
                 raise DashboardError("출력자를 확인할 수 없습니다.", 403)
             folder = self._export_folder()
-            stored = [e for e in self._store.entries() if e.kind in kinds]
+            stored = [e for e in self._sources() if e.kind in kinds]
+            if any(e.site is None for e in stored):
+                raise output.stop()
             if not stored:
                 raise DashboardError("출력할 장부가 없습니다.", 422)
             subjects = [self._export_subject(e) for e in stored]
@@ -1450,7 +1460,9 @@ class ManualDashboardService:
             now = self._clock.now()
             today = now.astimezone(KST).date()
             window = self.due_window(due, today, due_from, due_to)
-            entries = [e for e in self._store.entries() if e.kind in kinds]
+            entries = [e for e in self._sources() if e.kind in kinds]
+            if any(e.site is None for e in entries):
+                raise output.stop()
             rows = self._followups(entries, kind, query, window, kinds)
             if not rows:
                 raise DashboardError("조건에 맞는 재검 대상자가 없습니다.", 422)
@@ -1494,9 +1506,13 @@ class ManualDashboardService:
             raise DashboardError("알 수 없는 대장입니다.", 422)
         start, end = self._paper_window(start, end)
         summary = ""
-        entries = sorted(self._paper_entries(self._store.entries(), form, start, end),
+        entries = sorted(self._paper_entries(self._sources(), form, start, end),
                          key=lambda e: (e.exam_date, e.created_at, e.chart_no, e.id))
-        if form == "specimen":
+        missing = [e for e in entries if e.site is None]
+        if missing:
+            # 불완전한 묶음은 한쪽을 N으로 보이게 하거나 일부만 종이 양식에 배치하지 않는다.
+            rows = []
+        elif form == "specimen":
             # 여러 회차의 조직과 CLO를 임의로 짝짓지 않는다. 단일 쌍만 기존 양식대로 묶는다.
             def group_key(e):
                 return e.exam_date, e.chart_no, e.procedure_type or "stomach"
@@ -1547,6 +1563,7 @@ class ManualDashboardService:
                     "reported_on": e.reported_on,
                     "result": " ".join(part for part in (e.result_notation, sydney) if part)})
         return {"output_entries": entries, "output_history": self._store.exports(),
+                "missing_sources": [(e, self._config.ledger_path(e.kind)) for e in missing],
                 "form": form, "title": PAPER_FORMS[form]["title"], "headers": PAPER_FORMS[form]["headers"],
                 "rows": rows, "start": start, "end": end, "summary": summary}
 
@@ -1558,6 +1575,8 @@ class ManualDashboardService:
                 raise DashboardError("출력자를 확인할 수 없습니다.", 403)
             folder = self._export_folder()
             data = self.paper_rows(form, start, end)
+            if data["missing_sources"]:
+                raise output.stop()
             if not data["rows"]:
                 raise DashboardError("이 기간에 대조할 기록이 없습니다.", 422)
             now = self._clock.now()

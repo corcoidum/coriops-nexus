@@ -529,7 +529,7 @@ def paper(request: Request, service: Service, form: str = "specimen", date_from:
     context.update(forms=PAPER_FORMS, notice=NOTICES.get(notice, ""),
                    paper_scope=f"{PAPER_FORMS[form]['file_prefix']}_{context['start']:%Y%m%d}-{context['end']:%Y%m%d}")
     _export_forms(context, actor, service)
-    audit(request, "LIST", "paper_ledger", subjects=[row["chart_no"] for row in context["rows"]])
+    audit(request, "LIST", "paper_ledger", subjects=[e.chart_no for e in context["output_entries"]])
     return render(request, "ledger_paper.html", context)
 
 

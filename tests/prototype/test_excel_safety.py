@@ -392,9 +392,9 @@ def test_expired_while_waiting_for_audit_never_commits(logged, clock):
 
 def test_missing_specimen_is_not_new_or_a_match(logged):
     client, service = logged
-    assert intake.send(client, intake.REGISTER, intake.intake(client, "CLO")).status_code == 303
-    with service.engine.begin() as db:
-        assert db.exec_driver_sql("DELETE FROM specimens").rowcount == 1
+    from ledger_helpers import incomplete_exam
+
+    incomplete_exam(service, DAY, "CLO", "T-9111", ref="")
     before = state(service)
     for path, fields in ((PREVIEW, {}), ("/ledger/preview", {}),
                          ("/ledger/reconcile", dict(start=str(DAY), end=str(DAY)))):

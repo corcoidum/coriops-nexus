@@ -62,7 +62,7 @@ def detail(request: Request, domain: Domain, key: UUID, prior: UUID | None = Non
         raise UserError("이 계정과 원접수에서 제출 번호를 확인할 수 없습니다.", 409)
     target, history = service.read(domain, key)
     audit(request, "VIEW", "correction_entry", subjects=[target.chart])
-    choices = actions(history, actor) if not prior else []
+    choices = actions(history, actor) if not prior and "INCOMPLETE" not in target.basis["flags"] else []
     form = service.issue(actor, target, history) if choices else None
     return render(request, "corrections.html", dict(LABELS, target=target, history=history,
                   prior=prior, prior_version=version, recorded=any(e.id == prior for e in history),

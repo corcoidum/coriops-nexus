@@ -44,7 +44,7 @@
         <div class="field-help" role="alert">
           <strong>전체 인계를 중지했습니다. {% if pickup.pending_specimens is none %}병 수 미상 검체의 원자료와 실물을 대조해 주세요.{% endif %}</strong>
           {% for item in pending_entries if item.correction_pending %}<div>{% if actor.can("ledger.result") %}<a href="/corrections/exam/{{ item.id }}">정정·취소 미결 · {{ item.id }}</a>{% else %}정정·취소 미결 · 담당 권한자 대조 필요{% endif %}</div>{% endfor %}
-          {% for item in pending_entries if item.specimen_count is none %}<div>{{ item.exam_date }} · {{ item.chart_no }} · {{ item.display_name }} · <a href="/dashboard?selected_id={{ item.id }}">검사 {{ item.id }} (v{{ item.version }})</a> · 병 수 미상</div>{% endfor %}
+          {% for item in pending_entries if item.specimen_count is none %}<div>{{ item.exam_date }} · {{ item.chart_no }} · {{ item.display_name }} · <a href="/dashboard?selected_id={{ item.id }}">검사 {{ item.id }} (v{{ item.version }})</a> · 병 수 미상{% if item.site is none %} · 검체 근거 누락{% endif %}</div>{% endfor %}
         </div>
       </div>
       {% elif handoff_request %}
@@ -202,6 +202,12 @@
             {% endif %}
             <button class="button primary full" type="submit">접수 기록 <span aria-hidden="true">→</span></button>
           </form>
+        </div>
+      {% elif selected and selected.site is none %}
+        <div class="detail-body"><h2 id="detail-title">검체 근거 누락 · 읽기 전용</h2>
+          <p>원접수 {{ selected.id }} · 조회 v{{ selected.version }} · {{ selected.exam_date }} · {{ kind_labels[selected.kind] }}</p>
+          <p>교대 시 원접수와 실물을 확인하세요. {% if selected.correction_pending %}정정·취소 미결 · 중지 유지{% endif %}</p>
+          {% if actor.can("ledger.result") %}<a href="/corrections/exam/{{ selected.id }}">기존 중지·교대 근거 확인</a>{% endif %}
         </div>
       {% elif selected %}{% set alert = alerts[selected.id] %}{% set sel_stage = stages[selected.id] %}
         <div class="detail-header"><span class="eyebrow">NEXT ACTION</span><h2 id="detail-title">{{ "미결 대조" if selected.correction_pending else "전체 인계 중지" if sel_stage == "HANDOFF_PENDING" and handoff_blocked and selected.specimen_count else stage_actions[sel_stage] }}</h2><div class="detail-person">{{ selected.patient_name }}<span>{{ kind_labels[selected.kind] }}{% if selected.procedure_label %} · {{ selected.procedure_label }}{% endif %} · {{ selected.chart_no }}{% if selected.kind != 'STOOL' and selected.specimen_count %} · {{ selected.specimen_count }}병{% endif %}</span></div></div>

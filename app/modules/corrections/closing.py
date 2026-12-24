@@ -12,8 +12,6 @@ from .service import KINDS, PATHS, REASONS, exam_target, lab_target
 
 def exam_flags(entry):
     flags = list(exam_target(entry).basis["flags"])
-    if entry.site is None:
-        flags.append("INCOMPLETE")
     if entry.needs_review:
         flags.append("RESULT")
     if entry.correction_pending:

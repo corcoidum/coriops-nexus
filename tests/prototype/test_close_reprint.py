@@ -206,3 +206,44 @@ def test_closing_preserves_overlapping_critical_hold_and_correction(logged):
     now = a.get(f"/ledger/closing?prior={before.context['key']}")
     assert set(now.context["rows"][0]["flags"]) == {"HOLD", "CORRECTION"}
     assert "변경 감지" in now.text and "위급 미보고" in now.text
+
+
+def test_missing_child_preserves_cancel_and_blocks_partial_handoff_and_paper(logged, tmp_path):
+    from ledger_helpers import incomplete_exam
+
+    client, service = logged
+    good = service.register("BIOPSY", "T-9182", "합성정상", DAY, procedure_type="colon", specimen_count="3")
+    old = intake.handoff(client, "3")
+    service.register("CLO", "T-9181", "합성대조", DAY)
+    lost = incomplete_exam(service, DAY, cancelled=True)
+    before = excel.state(service)
+    for query in ("", "?q=T-9182", "?stage=CLOSED&q=hidden"):
+        html = client.get("/dashboard" + query).text
+        assert 'action="/ledger/handoff"' not in html and str(lost) in html and "전체 인계 중지" in html
+    assert "3병" in client.get(f"/dashboard?selected_id={good}").text
+    assert send(client, intake.HANDOFF, old).status_code == 409
+    assert send(client, intake.HANDOFF, dict(old, request_id=str(uuid4()))).status_code == 409
+    detail = client.get(f"/dashboard?selected_id={lost}")
+    assert detail.status_code == 200 and "검체 근거 누락" in detail.text and "읽기 전용" in detail.text
+    assert str(lost) in client.get("/corrections").text
+    stop = client.get(f"/corrections/exam/{lost}").text
+    assert "취소 요청 미결" in stop and "검체 근거 누락" in stop and 'name="request_id"' not in stop
+    closing = client.get("/ledger/closing")
+    row, = [r for r in closing.context["rows"] if r["key"] == str(lost)]
+    assert row["version"] == 1 and set(row["flags"]) == {"INCOMPLETE", "CORRECTION", "BOTTLES"}
+    for form in ("pathology", "specimen"):
+        page = client.get(f"/ledger/paper?form={form}&date_from={DAY}&date_to={DAY}")
+        assert "검체 근거 누락" in page.text and str(lost) in page.text and ">N<" not in page.text
+        assert "이 기간에 기록이 없습니다" not in page.text
+        assert send(client, "/ledger/paper/export", dict(form=form, date_from=str(DAY), date_to=str(DAY),
+                    request_id=str(uuid4()))).status_code == 409
+    issued = output_form(client, "tissue")
+    assert send(client, "/ledger/export", issued).status_code == 409
+    with service.engine.connect() as db:
+        claims = db.exec_driver_sql("SELECT targets FROM form_events WHERE request_id=%s",
+                                     (issued["request_id"],)).scalar_one()
+        assert any(k == str(lost) and v == 1 and "INCOMPLETE" in f for k, v, f in claims["versions"])
+        assert db.exec_driver_sql("SELECT count(*) FROM form_events WHERE operation='HANDOFF'").scalar_one() == 1
+        assert not db.exec_driver_sql("SELECT 1 FROM access_logs WHERE action IN ('EXPORT','EXPORT_FILE') "
+                                      "OR target_type='ledger_handoff'").first()
+    assert excel.state(service) == before and not service._store.exports() and not list(tmp_path.glob("*.xlsx"))

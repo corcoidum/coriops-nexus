@@ -25,6 +25,10 @@
         </form>{% endif %}
       </div>
       <h2 id="paper-title" class="paper-title">{{ title }}</h2>
+      {% if missing_sources %}
+      <p role="alert">검체 근거 누락 · 일부만 표시할 수 없어 양식 대조와 출력을 보류합니다. 원장부를 확인하세요.</p>
+      {% for item, path in missing_sources %}<a href="{{ path }}?selected_id={{ item.id }}">원접수 {{ item.id }} · v{{ item.version }}{% if item.correction_pending %} · 정정·취소 미결{% endif %}</a>{% endfor %}
+      {% else %}
       <p class="paper-period">{{ start.strftime('%Y.%m.%d') }} ~ {{ end.strftime('%Y.%m.%d') }} · {{ rows|length }}줄{% if summary %} · <strong>{{ summary }}</strong>{% endif %} · 화면에서는 성명 가운데를 가립니다(출력 파일에는 전체 성명)</p>
       {% if auth_enabled %}<p><a href="/ledger/closing?start={{ start }}&amp;end={{ end }}">이 기간의 원회차·버전·보류 근거 대조</a> · 양식 조회와 출력은 마감 확인을 대신하지 않습니다.</p>{% endif %}
       <div class="table-scroll"><table class="paper-table">
@@ -44,5 +48,6 @@
         </tbody>
       </table></div>
       <p class="field-help">{% if form == 'specimen' %}같은 날·차트·검사종류의 조직과 RUT가 각각 한 건일 때만 한 줄로 표시합니다. 반복 회차는 따로 표시하므로 줄 수로 실제 검사 횟수를 판단하지 마세요. 조직검사·RUT가 모두 없는 내시경은 앱에 올리지 않으므로 종이 대장에만 있습니다.{% elif form == 'fobt' %}[검진] Stool occult blood 정량. 엑셀은 원내 대장처럼 한 쪽을 좌우 두 칸 묶음(쪽당 40줄)으로 저장합니다.{% else %}조직검사 건만 보입니다(위·대장). 서명 칸에는 앱에 기록된 이름이 들어가며, 종이 대장의 서명을 대신하지 않습니다.{% endif %}</p>
+      {% endif %}
     </section>
 {% endblock %}
