@@ -380,7 +380,16 @@ def test_handoff_invisible_names_and_disguised_defaults_keep_entire_batch_pendin
     assert state(service) == saved
 
 
-@pytest.mark.parametrize("counts", [(None,), (None, 2)])
+def test_known_count_is_not_labelled_unknown(logged):
+    client, service = logged
+    key = service.register("BIOPSY", "T-9703", "합성병수", date(2026, 11, 5),
+                           procedure_type="stomach", specimen_count="3")
+    page = client.get("/dashboard?q=hidden").text
+    assert f"검사 {key} (v0)" in page and "3병" in page
+    assert "병 수 미상" not in page and 'action="/ledger/handoff"' in page
+
+
+@pytest.mark.parametrize("counts", [(None,), (None, 2), (None, 3)])
 def test_import_unknown_count_blocks_whole_handoff_even_after_filtering(logged, counts):
     client, service = logged
     rows = []
@@ -403,6 +412,9 @@ def test_import_unknown_count_blocks_whole_handoff_even_after_filtering(logged, 
         assert label in view["alerts"][entry.id].text
     page = client.get("/dashboard?q=T-9702").text
     assert "병 수 미상" in page and "원자료" in page and "T-9701" in page
+    assert page.count("(v0)</a> · 병 수 미상") == 1
+    if len(counts) > 1:
+        assert f"이 회차는 {counts[1]}병으로 기록됐습니다" in page
     assert 'action="/ledger/handoff"' not in page
     with service.engine.connect() as db:
         assert not db.exec_driver_sql("SELECT count(*) FROM form_events WHERE operation='HANDOFF'").scalar_one()

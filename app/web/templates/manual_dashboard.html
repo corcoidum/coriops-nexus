@@ -53,7 +53,7 @@
         <input type="hidden" name="request_id" value="{{ handoff_request }}">
         <input type="hidden" name="target_digest" value="{{ target_digest }}">
         <div class="field-help">필터와 관계없이 아래 전체를 대조하고 세 담당자를 직접 입력하세요.
-          {% for item in pending_entries %}<div>{{ item.exam_date }} · {{ item.chart_no }} · {{ item.display_name }} · {{ item.procedure_type }} · {{ item.specimen_count }}병 · <a href="/dashboard?selected_id={{ item.id }}">검사 {{ item.id }} (v{{ item.version }})</a> · 병 수 미상</div>{% endfor %}
+          {% for item in pending_entries %}<div>{{ item.exam_date }} · {{ item.chart_no }} · {{ item.display_name }} · {{ item.procedure_type }} · {{ item.specimen_count }}병 · <a href="/dashboard?selected_id={{ item.id }}">검사 {{ item.id }} (v{{ item.version }})</a></div>{% endfor %}
         </div>
         <div><label for="registered_by">접수인</label><input id="registered_by" name="registered_by" maxlength="20" required autocomplete="off"></div>
         <div><label for="handed_by">인계인</label><input id="handed_by" name="handed_by" maxlength="20" required autocomplete="off"></div>
