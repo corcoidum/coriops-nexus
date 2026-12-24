@@ -616,8 +616,14 @@ EXPORT_COLUMNS = {
 }
 
 
+def _locate(locations, sheet, row, entries, slot=""):
+    # 파일에는 쓰지 않는다. 실제 셀을 채운 순간의 위치와 구성 원회차를 별도 감사 근거로만 전달한다.
+    locations.append(dict(sheet=sheet.title, row=row, slot=slot,
+                          sources=[[str(e.id), e.version, e.kind] for e in entries]))
+
+
 def build_workbook(rows: list[tuple[LedgerEntry, str]], config: LedgerAppConfig, codebook: ResultCodeBook,
-                   kinds: tuple[str, ...] = KINDS) -> Workbook:
+                   kinds: tuple[str, ...] = KINDS, *, locations: list[dict]) -> Workbook:
     """DB 사본 엑셀. 종류별 시트, 기존 17열 + 재검 2열. 수기 엑셀 열이 정해진 장부(CLO 5열, A27)는
     그 열만 쓴다. 이 파일을 고쳐 DB로 되돌리지 않는다."""
     workbook = Workbook()
@@ -631,6 +637,7 @@ def build_workbook(rows: list[tuple[LedgerEntry, str]], config: LedgerAppConfig,
             sheet.freeze_panes = "A2"
             for entry, _ in sorted((r for r in rows if r[0].kind == kind), key=lambda r: (r[0].exam_date, r[0].chart_no)):
                 _append(sheet, [EXPORT_COLUMNS[name](entry) for name in fixed])
+                _locate(locations, sheet, sheet.max_row, [entry])
             sheet.auto_filter.ref = f"A1:{get_column_letter(len(fixed))}{max(sheet.max_row, 1)}"
             continue
         headers = (LEDGER_HEADERS if kind == "BIOPSY" else SHORT_HEADERS) + followup_headers
@@ -646,6 +653,7 @@ def build_workbook(rows: list[tuple[LedgerEntry, str]], config: LedgerAppConfig,
             else:
                 values = common + [entry.handed_by, entry.received_by, entry.reported_on, entry.result_notation]
             _append(sheet, values + [entry.followup_due, _status(entry, stage)])
+            _locate(locations, sheet, sheet.max_row, [entry])
         sheet.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{max(sheet.max_row, 1)}"
     return workbook
 
@@ -654,7 +662,8 @@ FOLLOWUP_HEADERS = ("재검 예정일", "상태", "장부", "검사종류", "검
                     "결과", "원장 지시일")
 
 
-def build_followup_workbook(rows: list[tuple[LedgerEntry, str]], title: str, kind_labels: dict[str, str]) -> Workbook:
+def build_followup_workbook(rows: list[tuple[LedgerEntry, str]], title: str, kind_labels: dict[str, str],
+                            *, locations: list[dict]) -> Workbook:
     """재검 대상자 목록. 화면에서 고른 조건(도래·기간·종류)의 행만, 재검일 순서로 담는다."""
     workbook = Workbook()
     sheet = workbook.active
@@ -674,6 +683,7 @@ def build_followup_workbook(rows: list[tuple[LedgerEntry, str]], title: str, kin
         _append(sheet, [entry.followup_due, status, kind_labels[entry.kind], entry.procedure_label, entry.exam_date,
                         entry.chart_no, entry.patient_name, entry.age, entry.sex, entry.result_notation,
                         entry.decided_at.astimezone(KST).date() if entry.decided_at else None])
+        _locate(locations, sheet, sheet.max_row, [entry])
     sheet.auto_filter.ref = f"A3:{get_column_letter(len(FOLLOWUP_HEADERS))}{max(sheet.max_row, 3)}"
     return workbook
 
@@ -716,7 +726,7 @@ def format_sex_age(sex: str | None, age: int | None) -> str:
 
 
 def build_paper_workbook(form: str, rows: list[dict], start: date, end: date, printed: datetime,
-                         summary: str = "") -> Workbook:
+                         summary: str = "", *, locations: list[dict]) -> Workbook:
     """종이 대장과 같은 열 순서·제목으로 출력한다. A4 가로, 열 이름 줄은 쪽마다 반복."""
     spec = PAPER_FORMS[form]
     workbook = Workbook()
@@ -739,6 +749,10 @@ def build_paper_workbook(form: str, rows: list[dict], start: date, end: date, pr
                    " · CoriOps DB 사본(종이 대장 대조용)")
     sheet["A2"].font = Font(size=9, color="555555")
     sheet["A2"].alignment = Alignment(horizontal="right")
+    if form == "specimen":
+        sheet["A2"] = sheet["A2"].value + "\n반복 회차의 N은 이 행에 연결된 검사가 없다는 뜻입니다. 미시행을 단정하지 마세요."
+        sheet["A2"].alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        sheet.row_dimensions[2].height = 40
     for block in range(blocks):
         for offset, (label, col_width) in enumerate(zip(spec["headers"], spec["widths"]), 1):
             index = block * width + offset
@@ -752,6 +766,7 @@ def build_paper_workbook(form: str, rows: list[dict], start: date, end: date, pr
     if blocks == 1:
         for row in rows:
             _append(sheet, [row[key] if row[key] is not None else "" for key in spec["keys"]])
+            _locate(locations, sheet, sheet.max_row, row["sources"])
             sheet.row_dimensions[sheet.max_row].height = 22
             for cell in sheet[sheet.max_row]:
                 cell.border = border
@@ -768,6 +783,8 @@ def build_paper_workbook(form: str, rows: list[dict], start: date, end: date, pr
                 for block in range(blocks):
                     position = page * per_page * blocks + block * per_page + line
                     row = rows[position] if position < len(rows) else None
+                    if row is not None:
+                        _locate(locations, sheet, sheet_row, row["sources"], ("왼쪽", "오른쪽")[block])
                     for offset, key in enumerate(spec["keys"], 1):
                         value = row[key] if row is not None and row[key] is not None else ""
                         cell = sheet.cell(sheet_row, block * width + offset, value)

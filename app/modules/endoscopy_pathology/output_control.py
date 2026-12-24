@@ -84,6 +84,21 @@ def check_actor(db, actor, audit):
         raise UserError("출력 권한을 확인할 수 없습니다. 재전송하지 마세요.", 403)
 
 
+def verify_locations(data):
+    # 구버전의 정렬된 집합으로 실제 시트 순서를 추정하지 않는다.
+    try:
+        locations = data["locations"]
+        positions = {(p["sheet"], p["row"], p["slot"]) for p in locations}
+        linked = sorted([key, version, []] for p in locations for key, version, kind in p["sources"])
+        if (not locations or len(positions) != len(locations) or len(locations) != data["count"]
+                or linked != data["printed"] or len({row[0] for row in linked}) != len(linked)
+                or any(not p["sources"] or not p["sheet"] or p["row"] < 2
+                       or p["slot"] not in ("", "왼쪽", "오른쪽") for p in locations)):
+            raise stop()
+    except (KeyError, ValueError, TypeError):
+        raise stop() from None
+
+
 def proof(db, record, folder, *, prepared=False, inspecting=False):
     c = form_events.c
     events = db.execute(select(form_events).where(c.request_id == record.id, c.operation == "OUTPUT",
@@ -93,6 +108,7 @@ def proof(db, record, folder, *, prepared=False, inspecting=False):
         raise stop()
     done = phases["DONE"]
     data = done.targets
+    verify_locations(data)
     if (done.result_id != record.id or data["binding"] != phases["ISSUED"].targets
             or data["binding"]["scope"] != record.scope or data["name"] != record.file_name
             or data["count"] != record.row_count or done.fingerprint != digest(data)):
@@ -125,12 +141,19 @@ def inspect_request(service, request_id):
             matches = file_matches(folder / record.file_name, data["file"])
             entries = {str(e.id): e for e in service._store.import_entries()}
             rows = []
-            for key, version, _ in data["printed"]:
-                entry = entries.get(key)
-                if entry is None:
-                    return None
-                rows.append(dict(key=key, version=version, current=entry.version, flags=exam_flags(entry),
-                                 path=service._config.ledger_path(entry.kind)))
+            subjects = set()
+            for position in data["locations"]:
+                for key, version, kind in position["sources"]:
+                    entry = entries.get(key)
+                    if entry is None or entry.kind != kind or entry.version < version:
+                        return None
+                    subjects.add(str(entry.patient_id))
+                    rows.append(dict(sheet=position["sheet"], row=position["row"], slot=position["slot"],
+                                     kind=service._config.kind_ledger(kind)["label"], key=key, version=version,
+                                     current=entry.version, flags=exam_flags(entry),
+                                     path=service._config.ledger_path(kind)))
+            if sorted(subjects) != data["subjects"]:
+                return None
             return dict(record=record, matches=matches, prior=data["prior"], reason=REASONS.get(data["reason"]),
                         rows=rows, subjects=data["subjects"])
         except (UserError, OSError, ValueError, KeyError, TypeError):
@@ -163,7 +186,7 @@ def lock_sources(db, *, publication_wait_ms=None):
         raise
 
 
-def prepare(service, record, audit, folder, content, target, subjects, entries, printed, filters, select_entries):
+def prepare(service, record, audit, folder, content, target, subjects, entries, printed, filters, select_entries, locations):
     with connection(service.engine) as db:
         db.exec_driver_sql("SELECT pg_advisory_xact_lock(7340014)")
         lock_sources(db)
@@ -184,7 +207,7 @@ def prepare(service, record, audit, folder, content, target, subjects, entries, 
             raise stop()
         check_history(db, history, record, folder, audit)
         data = dict(binding=state, name=record.file_name, target=target, count=record.row_count,
-                    printed=versions(printed), subjects=sorted(set(subjects)), file=sha256(content).hexdigest(),
+                    locations=locations, printed=versions(printed), subjects=sorted(set(subjects)), file=sha256(content).hexdigest(),
                     reason=audit.reason, prior=str(audit.reviewed_id) if audit.reviewed_id else None)
         forms.append(record.id, record.actor_id, "OUTPUT", "DONE", digest(data), data, record.id)
         return data

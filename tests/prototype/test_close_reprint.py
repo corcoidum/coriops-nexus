@@ -401,3 +401,75 @@ def test_stale_result_invalid_input_and_output_typo_return_only_to_verified_sour
     # GET 복귀가 갱신하는 규칙 실행 이력과 별개로 원접수·검체·결과·인계는 그대로다.
     assert excel.state(service)[:7] == before[:7] and not list(tmp_path.glob("*.xlsx"))
     assert len([r for r in auth.logs(service.engine) if r.target_type == "ledger_result"]) == 1
+
+
+def paper_form(client, form, start=DAY, end=DAY):
+    page = client.get(f"/ledger/paper?form={form}&date_from={start}&date_to={end}")
+    element = page.text.split('action="/ledger/paper/export"', 1)[1].split("</form>", 1)[0]
+    return dict(re.findall(r'name="(form|date_from|date_to|request_id|reviewed_id)" value="([^"]+)"', element))
+
+
+def published_locations(client, service, folder, data, path="/ledger/paper/export"):
+    from zipfile import ZipFile
+    assert send(client, path, data).status_code == 303
+    page = send(client, "/ledger/output-check", dict(output_id=data["request_id"]))
+    assert "실제 파일 내용 일치" in page.text
+    proof = page.context["proof"]
+    file = folder / proof["record"].file_name
+    with ZipFile(file) as archive:
+        xml = b"".join(archive.read(name) for name in archive.namelist())
+        assert all(str(e.id).encode() not in xml for e in service._store.entries())
+    rows = proof["rows"]
+    assert re.findall(r'selected_id=([a-f0-9-]+)', page.text) == [row["key"] for row in rows]
+    return load_workbook(file).active, rows
+
+
+def test_printed_positions_follow_actual_pairs_repeats_and_changed_copy(logged, tmp_path, clock):
+    client, service = logged
+    expected = []
+    for chart, n in (("T-9531", 2), ("T-9532", 1)):
+        for kind in ["BIOPSY"] + ["CLO"] * n:
+            expected.append(service.register(kind, chart, "합성반복", DAY, procedure_type="stomach",
+                                             specimen_count="3" if kind == "BIOPSY" else ""))
+            clock.moment += timedelta(seconds=2)
+    paper = paper_form(client, "specimen")
+    sheet, rows = published_locations(client, service, tmp_path, paper)
+    assert [r["key"] for r in rows] == list(map(str, expected))
+    assert [r["row"] for r in rows] == [4, 5, 6, 7, 7]
+    assert all(r["sheet"] == sheet.title and r["slot"] == "" and r["version"] == 0 for r in rows)
+    assert "미시행" in sheet["A2"].value and "3병" in sheet["E4"].value and sheet["F4"].value == "N"
+    assert sheet["E5"].value == sheet["E6"].value == "N"
+    assert sheet["F5"].value == sheet["F6"].value == sheet["F7"].value == "Y"
+    assert "3병" in sheet["E7"].value
+    first = output_form(client)
+    original, links = published_locations(client, service, tmp_path, first, "/ledger/export")
+    assert original["E2"].value is None and original["E3"].value is None
+    assert {r["key"] for r in links[:2]} == {str(expected[1]), str(expected[2])}
+    service.receive(expected[1], "", "+", "")
+    clock.moment += timedelta(seconds=2)
+    with auth.client_for(client.app) as other:
+        auth.login(other, "secondshift")
+        new = dict(output_form(other), reason="HANDOVER")
+        copy, links = published_locations(other, service, tmp_path, new, "/ledger/export")
+    assert new["reviewed_id"] == first["request_id"]
+    assert [r["row"] for r in links] == [2, 3, 4]
+    for r in links:
+        changed = r["key"] == str(expected[1])
+        assert r["version"] == int(changed)
+        assert copy.cell(r["row"], 5).value == ("+" if changed else None)
+    assert original["E2"].value is None and original["E3"].value is None
+
+
+def test_two_up_actual_cells_across_page_break(logged, tmp_path, clock):
+    client, service = logged
+    ids = {}
+    for index in range(41):
+        chart = f"T-96{index:02d}"
+        ids[chart] = str(service.register("STOOL", chart, "합성좌우", DAY))
+        clock.moment += timedelta(seconds=1)
+    sheet, links = published_locations(client, service, tmp_path, paper_form(client, "fobt"))
+    assert len(links) == 41 and links[-1]["row"] == 24 and links[-1]["slot"] == "왼쪽"
+    assert {(r["row"], r["slot"]) for r in links[:2]} == {(4, "왼쪽"), (4, "오른쪽")}
+    for r in links:
+        chart = sheet.cell(r["row"], 2 if r["slot"] == "왼쪽" else 9).value
+        assert ids[chart] == r["key"] and r["sheet"] == sheet.title

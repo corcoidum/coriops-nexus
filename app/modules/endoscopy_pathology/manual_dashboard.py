@@ -1340,7 +1340,7 @@ class ManualDashboardService:
 
     def _prepare_export(self, workbook: Workbook, folder: Path, name: str, now: datetime, subjects: list[str],
                         target: str, actor_id: UUID | None, source: ExportAudit | None,
-                        entries, select_entries, *, printed=None, filters=None) -> ExportRecord:
+                        entries, select_entries, *, locations, printed=None, filters=None) -> ExportRecord:
         """환자별 준비 기록과 출력 이력을 먼저 확정한다. 게시 결과는 별도 추가 기록이다."""
         if Path(name).name != name:
             raise DashboardError("출력 파일 이름이 잘못되었습니다.", 409)
@@ -1374,7 +1374,7 @@ class ManualDashboardService:
         if audit.logger is None:
             raise DashboardError("출력 접속기록을 확인할 수 없습니다.", 503)
         evidence = output.prepare(self, record, audit, folder, content, target, subjects, entries,
-                                  printed or entries, filters, select_entries)
+                                  printed or entries, filters, select_entries, locations)
         try:
             self._store.write(export=record)
         except ConcurrentUpdate:
@@ -1454,11 +1454,14 @@ class ManualDashboardService:
             if not stored:
                 raise DashboardError("출력할 장부가 없습니다.", 422)
             subjects = [self._export_subject(e) for e in stored]
-            workbook = build_workbook([(e, self._stage(e)) for e in stored], self._config, self._codebook, kinds)
+            locations = []
+            workbook = build_workbook([(e, self._stage(e)) for e in stored], self._config, self._codebook,
+                                      kinds, locations=locations)
             now = self._clock.now()
             name = f"{prefix}_{now.astimezone(KST):%Y%m%d_%H%M%S}.xlsx"
             record = self._prepare_export(workbook, folder, name, now, subjects, "excel_export", actor_id, source,
-                                          stored, lambda: [e for e in self._store.import_entries() if e.kind in kinds])
+                                          stored, lambda: [e for e in self._store.import_entries() if e.kind in kinds],
+                                          locations=locations)
             return record, subjects
 
     def export_followups(self, kind: str = "ALL", query: str = "", due: str = "", due_from: date | None = None,
@@ -1489,13 +1492,14 @@ class ManualDashboardService:
                 f"{start.isoformat() if start else '처음'} ~ {end.isoformat() if end else '끝'}"
             title = (f"재검 대상자 · {DUE_FILTERS[due]} · {period} · {labels.get(kind, self._config.ledgers[ledger]['label'])}"
                      f" · {len(rows)}명 · 출력 {now.astimezone(KST):%Y-%m-%d %H:%M}")
+            locations = []
             workbook = build_followup_workbook(
-                [(e, self._alert(e, "FOLLOWUP", today, pickup).text) for e in rows], title, labels)
+                [(e, self._alert(e, "FOLLOWUP", today, pickup).text) for e in rows], title, labels, locations=locations)
             name = f"재검대상_{now.astimezone(KST):%Y%m%d_%H%M%S}.xlsx"
             subjects = [self._export_subject(e) for e in rows]
             record = self._prepare_export(workbook, folder, name, now, subjects, "followup_list", actor_id, source,
                                           entries, lambda: [e for e in self._store.import_entries() if e.kind in kinds],
-                                          printed=rows, filters=[ledger, kind, query, due, str(due_from),
+                                          locations=locations, printed=rows, filters=[ledger, kind, query, due, str(due_from),
                                                                  str(due_to), str(today)])
             return record, subjects
 
@@ -1549,13 +1553,14 @@ class ManualDashboardService:
             rows = []
             for row in grouped.values():
                 b, r = row["biopsy"], row["rut"]
+                row["sources"] = [e for e in (b, r) if e is not None]
                 row["biopsy_text"] = "N" if b is None else " · ".join(
                     part for part in ("Y", b.site, f"{b.specimen_count}병" if b.specimen_count else "병 수 미상") if part)
                 row["rut_done"] = "Y" if r else "N"
                 row["rut_result"] = (r.result_code or "판정 전") if r else ""
                 rows.append(row)
         elif form == "fobt":
-            rows = [{"subject_ref": self._export_subject(e),
+            rows = [{"subject_ref": self._export_subject(e), "sources": [e],
                      "exam_date": e.exam_date, "chart_no": e.chart_no, "name": e.patient_name,
                      "display_name": e.display_name, "sex": e.sex, "age": e.age, "reported_on": e.reported_on,
                      "result": e.result_code or ""}
@@ -1571,7 +1576,7 @@ class ManualDashboardService:
                     continue
                 sydney = self._codebook.format_sydney(dict(e.sydney)) if e.sydney else ""
                 rows.append({
-                    "subject_ref": self._export_subject(e),
+                    "subject_ref": self._export_subject(e), "sources": [e],
                     "exam_date": e.exam_date, "report_ref": e.report_ref, "chart_no": e.chart_no,
                     "name": e.patient_name, "display_name": e.display_name,
                     "sex_age": format_sex_age(e.sex, e.age), "site": e.site, "registered_by": e.registered_by,
@@ -1596,14 +1601,15 @@ class ManualDashboardService:
             if not data["rows"]:
                 raise DashboardError("이 기간에 대조할 기록이 없습니다.", 422)
             now = self._clock.now()
+            locations = []
             workbook = build_paper_workbook(form, data["rows"], data["start"], data["end"], now.astimezone(KST),
-                                            data["summary"])
+                                            data["summary"], locations=locations)
             name = (f"{PAPER_FORMS[form]['file_prefix']}_{data['start']:%Y%m%d}-{data['end']:%Y%m%d}"
                     f"_{now.astimezone(KST):%H%M%S}.xlsx")
             subjects = [row["subject_ref"] for row in data["rows"]]
             record = self._prepare_export(workbook, folder, name, now, subjects, "paper_ledger", actor_id, source,
                                           data["output_entries"], lambda: self._paper_entries(
-                                              self._store.import_entries(), form, data["start"], data["end"]))
+                                              self._store.import_entries(), form, data["start"], data["end"]), locations=locations)
             return record, subjects
 
     # ---------- 시연 초기화
