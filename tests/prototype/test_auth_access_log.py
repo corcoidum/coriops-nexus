@@ -446,7 +446,7 @@ def test_copy_uses_written_rows_once_and_rolls_back_partial_audit(
         refs = {chart: str(key) for chart, key in db.execute(select(patients.c.chart_no, patients.c.id))}
 
     reads = 0
-    entries = service._store.entries
+    entries = service._sources
 
     def read_once():
         nonlocal reads
@@ -472,7 +472,8 @@ def test_copy_uses_written_rows_once_and_rolls_back_partial_audit(
             event.remove(clean, "after_cursor_execute", fail_second_log)
         assert inserts == 2 and logs(clean) == initial and logger.verify()["ok"]
         assert not service._store.exports() and not list(tmp_path.iterdir())
-        monkeypatch.setattr(service._store, "entries", read_once)
+        # 파일용 원접수 조회 한 번과 준비·게시 잠금 뒤의 버전 재검사를 구별한다.
+        monkeypatch.setattr(service, "_sources", read_once)
         assert client.post("/ledger/export", data=data, follow_redirects=False).status_code == 303
         assert reads == 1
 
