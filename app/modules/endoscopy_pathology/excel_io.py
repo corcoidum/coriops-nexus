@@ -201,6 +201,7 @@ class SheetResult:
     kind: str
     sheet: str
     rows: list[RowDraft] = field(default_factory=list)
+    uncertain_rows: set[tuple] = field(default_factory=set, repr=False)
     excluded_refs: set[str] = field(default_factory=set, repr=False)
     ignored_headers: list[str] = field(default_factory=list)
     unknown_headers: list[str] = field(default_factory=list)
@@ -385,6 +386,15 @@ class LedgerReader:
             warnings.append(Issue(label, 0, "UNASSIGNED_SHEET"))
         warnings.extend(Issue(label, 0, "MISSING_HEADER", column) for column in missing)
         if warnings:
+            # 등록 장부도 월별 탭과 마찬가지로 밀린 머리글의 위치만 알린다.
+            if missing:
+                for number, row in enumerate(rows, 2):
+                    if number > self.config.max_rows_per_sheet + 1:
+                        break
+                    fields = {self._risk_fields.get(_header_key(_text(cell.value))) for cell in row}
+                    if len(fields - {None}) >= 2:
+                        warnings.append(Issue(label, number, "UNASSIGNED_SHEET"))
+                        break
             issues.extend(warnings)
             sheet.skipped = True
             return sheet
@@ -420,6 +430,14 @@ class LedgerReader:
             if period and exam_date and not period[0] <= exam_date <= period[1]:
                 issues.append(Issue(sheet.sheet, row_no, "OUTSIDE", FIELD_LABELS["exam_date"]))
                 continue
+            ref = _text(cells.get("report_ref"))
+            if (exam_date and (unreadable or (ref and not REPORT_REF.fullmatch(ref)))
+                    and not REPORT_REF.fullmatch(ref) and CHART_NO.fullmatch(_text(cells.get("chart_no")))):
+                # 번호를 복구하거나 무번호 접수로 채택하지 않는다. 미대조 후보의 누락 단정만 막는다.
+                procedure = _text(cells.get("procedure_type")).casefold()
+                labels = {label: code for code, label in self.config.procedure_types.items()}
+                kind_hint = procedure if procedure in self.config.procedure_types else labels.get(procedure)
+                sheet.uncertain_rows.add((_text(cells["chart_no"]), exam_date, kind_hint))
             if unreadable:
                 # 한 행의 오류는 한 번만 센다. 원문 머리글·수식 대신 등록된 항목명만 표시한다.
                 fields = ", ".join(FIELD_LABELS[name] for name in mapped if name not in cells and name in FIELD_LABELS)
@@ -493,8 +511,9 @@ class LedgerReader:
         if kind == "CLO" and draft.procedure_type is None:
             draft.procedure_type = "stomach"
         ref = _text(cells.get("report_ref"))
-        if ref and not REPORT_REF.match(ref):
+        if ref and not REPORT_REF.fullmatch(ref):
             bad("report_ref")
+            return None
         else:
             draft.report_ref = ref
         for field_name, limit in (("site", 80), ("registered_by", 20), ("handed_by", 20), ("received_by", 20)):

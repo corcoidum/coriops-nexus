@@ -242,14 +242,14 @@ class LabDashboardService:
         if case.correction_pending:
             raise UserError("정정·취소 미결입니다. 번호 연결과 결과 입력을 중지하세요.", 409)
         if case.order_state == "MISMATCH":
-            raise UserError("원의뢰와 일치하지 않습니다. 입력을 중지하고 정정 미결에서 대조하세요.", 422)
+            raise UserError("원의뢰와 일치하지 않습니다. 양쪽 회차의 입력을 중지하고 담당자와 원본을 각각 대조하세요. 번호를 옮기지 마세요.", 422)
 
     def validate_result(self, case: LabCase, ref: str, reported: date | None) -> None:
         self._check_intake_stop(case)
         if case.stage != "RESULT_PENDING":
             raise UserError("이미 결과가 입력됐습니다. 새로 고친 뒤 확인해 주세요.", 409)
         if ref and ref != case.record.report_ref and any(c.record.report_ref == ref for c in self._store.cases()):
-            raise UserError("다른 접수 회차의 번호입니다. 원의뢰를 대조해 주세요.", 409)
+            raise UserError("다른 접수 회차의 번호입니다. 양쪽 원의뢰와 원접수를 각각 대조하세요. 번호를 옮기지 마세요.", 409)
         if not case.record.report_ref or ref != case.record.report_ref:
             raise UserError("원의뢰 접수번호를 대조하고 올바른 회차를 선택해 주세요.", 422)
         self._match_order(case.id, case.record, ref)

@@ -3,7 +3,7 @@
 {% block crumb %}오늘 할 일 / 담당별 처리{% endblock %}
 {% block footer %}<span>CoriOps Nexus · 담당별 할 일</span><span>확인 기록과 검사 상태는 별도로 관리합니다</span>{% endblock %}
 {% block content %}
-<div class="page-heading"><div><span class="eyebrow">TASKS</span><h1>{% if scope == 'mine' %}내 역할의 할 일{% else %}전체 역할의 할 일{% endif %}</h1><p>원본 업무를 확인한 뒤 처리합니다. 이 기록만으로 검사 결과·원장 지시·검사 종결 상태가 바뀌지 않습니다.</p></div><a class="text-link" href="/">장부별 현황</a></div>
+<div class="page-heading"><div><span class="eyebrow">TASKS</span><h1>{% if scope == 'mine' %}내 역할의 할 일{% else %}전체 역할의 할 일{% endif %}</h1><p>정정·취소 미결은 할 일 완료 후에도 유지됩니다. 원본 업무를 확인한 뒤 처리합니다. 이 기록만으로 검사 결과·원장 지시·검사 종결 상태가 바뀌지 않습니다.</p></div><a class="text-link" href="/">장부별 현황</a></div>
 <nav class="kind-tabs" aria-label="담당 역할"><a class="{% if scope == 'mine' %}active{% endif %}" href="/tasks?scope=mine&amp;bucket={{ bucket }}">내 역할 ({{ actor.role_labels }})</a><a class="{% if scope == 'all' %}active{% endif %}" href="/tasks?scope=all&amp;bucket={{ bucket }}">전체 역할</a></nav>
 <section class="stat-grid four" aria-label="할 일 기간별 건수">{% for key, label in buckets.items() %}<a class="stat-card {% if bucket == key %}selected{% endif %}" href="/tasks?scope={{ scope }}&amp;bucket={{ key }}"><div class="stat-top">{{ label }}</div><div class="stat-number">{{ counts[key] }}<span>건</span></div></a>{% endfor %}</section>
 <section class="panel"><div class="panel-header"><div><h2>{{ buckets.get(bucket, '열린 할 일 전체') }} <span class="count-tag">{{ rows|length }}</span></h2><p>처리됨은 최근 {{ done_days }}일의 확인 완료·해당 없음·자동 해소를 구분합니다.</p></div><a class="text-link" href="/tasks?scope={{ scope }}">열린 할 일 전체</a></div>

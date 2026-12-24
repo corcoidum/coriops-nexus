@@ -953,7 +953,8 @@ class ManualDashboardService:
                     if reconcile and draft.key in mixed and not review:
                         issues.append(Issue(sheet.sheet, draft.row, "AMBIGUOUS" if match else "MIXED_IDENTITY"))
                         review = True
-                if not reconcile and match and match.correction_pending:
+                if match and match.correction_pending:
+                    pending.add(match.id)
                     issues.append(Issue(sheet.sheet, draft.row, "PENDING_CORRECTION"))
                     continue
                 if review:
@@ -975,7 +976,11 @@ class ManualDashboardService:
         # 번호가 다른 여러 행이 하나의 무번호 원접수에 걸려도 첫 행을 임의 배정하지 않는다.
         hits = Counter(match.id for _, match, _ in pairs)
         pending.update(key for key, count in hits.items() if count > 1)
-        if reconcile:
+        for sheet in parsed.sheets:
+            for chart, day, procedure in sheet.uncertain_rows:
+                pending.update(e.id for e in by_natural[sheet.kind, chart, day]
+                               if not procedure or not e.procedure_type or procedure == e.procedure_type)
+        if reconcile or any(sheet.uncertain_rows for sheet in parsed.sheets):
             # 전체 시트의 후보를 먼저 보류한다. 검증된 독립 번호 일치만 남기고
             # 다회차의 나머지 후보는 소거법으로 배정하지 않는다.
             pending.difference_update(match.id for draft, match, _ in pairs
@@ -1012,7 +1017,7 @@ class ManualDashboardService:
             detail["counts"]["invalid"] = len(excluded[detail["sheet"]])
         sheet_order = {s.sheet: index for index, s in enumerate(parsed.sheets)}
         summary = {
-            "sheets": sheets, "other_sheets": parsed.other_sheets, "blocked": bool(issues), "pending_total": len(pending),
+            "sheets": sheets, "uncertain": any(s.uncertain_rows for s in parsed.sheets), "other_sheets": parsed.other_sheets, "blocked": bool(issues), "pending_total": len(pending),
             "issues": sorted(issues, key=lambda i: (sheet_order[i.sheet], i.row))[:PREVIEW_LIST_MAX], "issue_total": len(issues),
             "differences": differences[:PREVIEW_LIST_MAX], "difference_total": len(differences),
             "missing": missing[:PREVIEW_LIST_MAX], "missing_total": len(missing), "new_total": len(new_rows),
@@ -1059,7 +1064,9 @@ class ManualDashboardService:
         kinds = self._ledger_kinds(ledger)
         existing = [e for e in self._store.entries() if e.kind in kinds and start <= e.exam_date <= end]
         summary, _ = self._classify(parsed, existing, reconcile=True)
-        summary.update(start=start, end=end, ledger=ledger, label=self._config.ledgers[ledger]["label"])
+        held = [e for e in existing if output.exam_flags(e)]
+        summary.update(start=start, end=end, ledger=ledger, label=self._config.ledgers[ledger]["label"],
+                       holds=len(held), incomplete=summary["incomplete"] or bool(held))
         return summary
 
     def _import_state(self, parsed: ParsedWorkbook) -> tuple[dict, list[RowDraft], dict]:

@@ -133,7 +133,7 @@ def _from_row(row) -> LabCase:
     order = LabOrder(row.order_id, row.order_chart, row.order_name, row.order_date,
                      tuple(row.order_kinds), row.order_ref) if row.order_id else None
     state = "MISMATCH" if row.number_conflict else "ABSENT"
-    if order:
+    if order and not row.number_conflict:
         matches = order.matches(row.id, record) and (not record.report_ref or record.report_ref == order.report_ref)
         state = "MATCH" if matches else "MISMATCH"
     return LabCase(record=record, hold=hold, review_history=tuple(values["review_history"]),
@@ -172,6 +172,11 @@ class PostgresLabStore:
         conflict = select(other.c.id).where(lab_cases.c.report_ref != "",
                                              other.c.report_ref == lab_cases.c.report_ref,
                                              other.c.id != lab_cases.c.id).exists()
+        # 역방향도 대조한다. 이 회차의 원의뢰 번호를 다른 기존 접수가 점유한 경우다.
+        occupied = lab_cases.alias()
+        conflict = conflict | select(occupied.c.id).where(
+            occupied.c.report_ref == o.report_ref, occupied.c.id != lab_cases.c.id).correlate(
+                lab_cases, lab_orders).exists()
         pending = select(events.c.id).where(events.c.lab_id == lab_cases.c.id).exists()
         return (select(lab_cases, pending.label("correction_pending"), o.id.label("order_id"),
                        conflict.label("number_conflict"),

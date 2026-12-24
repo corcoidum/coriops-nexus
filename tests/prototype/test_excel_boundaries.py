@@ -437,7 +437,7 @@ def test_invalid_numbered_row_never_hands_its_db_candidate_to_a_blank_row(logged
 
 @pytest.mark.parametrize("index,value,held", [
     (0, None, 1), (0, "=TODAY()", 1), (0, "#N/A", 1), (2, None, 1), (3, None, 1),
-    (1, '="X001"', 0), (1, "#VALUE!", 0), (1, True, 0), (1, DAY, 0), (0, DAY.replace(day=1), 0),
+    (1, '="X001"', 1), (1, "#VALUE!", 1), (1, True, 1), (1, DAY, 1), (1, "잘못된번호", 1), (0, DAY.replace(day=1), 0),
 ])
 def test_four_repeats_preserve_exact_matches_and_respect_unreadable_number_or_outside(logged, index, value, held):
     client, service = logged
