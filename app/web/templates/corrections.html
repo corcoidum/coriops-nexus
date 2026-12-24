@@ -27,7 +27,9 @@
   {% else %}
   <p>현재 등록된 요청 없음 · 저장 불명 시 수기 중지 유지. 새 폼 번호는 이전 제출의 증빙이 아닙니다.</p>
   {% endif %}
-  {% if target.kind == "lab" %}
+  {% if "INCOMPLETE" in target.basis.flags %}
+  <p role="alert">검체 근거 누락 · 인계 여부 미확인 · 읽기 전용입니다. 중지를 유지하고 원접수와 실물을 대조하세요.</p>
+  {% elif target.kind == "lab" %}
   <p>원의뢰 {{ {"MATCH":"일치", "MISMATCH":"불일치", "ABSENT":"대조표 없음"}[target.basis.order] }} · 결과 {{ "수신" if target.basis.received else "미수신" }} · {{ "기존 확인 있음" if target.basis.checked else "확인 전" }}</p>
   {% elif target.kind == "BIOPSY" %}
   <p>{% if target.basis.bottles is none %}병 수 미상{% else %}{{ target.basis.bottles }}병{% endif %}
@@ -76,7 +78,7 @@
     <p>제출 전에 장부·원접수·버전·이 번호와 작업·사유·근거 위치를 수기 중지대장에 적으세요. 무응답이면 같은 원회차에서 기존 제출 번호를 조회하세요.</p>
     <button class="button primary" type="submit">미결 이력에 기록</button>
   </form>
-  {% elif not prior %}<p>다음 직원의 교대 인수 대기 중입니다.</p>{% endif %}
+  {% elif not prior and "INCOMPLETE" not in target.basis.flags %}<p>다음 직원의 교대 인수 대기 중입니다.</p>{% endif %}
   {% include "correction_recovery.html" %}
   <a class="button secondary" href="{{ target.path }}{% if prior %}?prior={{ prior }}{% endif %}">같은 원접수의 미결·이력 재조회</a>
   {% if prior %}<a class="text-link" href="{{ target.path }}">대조 후 원접수의 요청·교대 화면으로</a>{% endif %}
