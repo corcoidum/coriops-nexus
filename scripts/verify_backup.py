@@ -113,7 +113,7 @@ def main() -> int:
         run("run", "--rm", "keys", "age-keygen", "-o", "/keys/wrong.key")
         env["CORIOPS_BACKUP_TEST_RECIPIENT"] = run("run", "--rm", "keys", "age-keygen", "-y", "/keys/identity.key")
         run("run", "--rm", "prepare", "python", "-m", "scripts.role_smoke")
-        run("run", "--rm", "check", "python", "-m", "scripts.backup_seed")
+        output = json.loads(run("run", "--rm", "-T", "check", "python", "-m", "scripts.backup_seed"))
         # 쓰기를 멈춘 합성 원본에서 서로 다른 연결로 수집하고 호스트 메모리에만 둔다.
         baseline = json.loads(reader("scripts.backup_check", "snapshot"))
         run("run", "--rm", "check", "python", "-m", "scripts.backup_check", "app")
@@ -166,9 +166,13 @@ def main() -> int:
         verify_copy(True)
         verify_copy(False)
         # 오류 주입은 기준 대조를 마친 복원본의 일회용 사본에만 수행한다.
-        for case in ("date", "duplicate", "reference", "bottles", "retry", "lab", "supplement"):
+        for case in ("date", "duplicate", "reference", "bottles", "retry", "lab", "supplement", "output"):
             run("exec", "-T", "restore", "createdb", "-U", "backup_demo", "-T", "coriops_restore_test",
                 f"trial_{case}_restore_test")
+        output_trial = ["-e", "PGHOST=restore", "-e", "PGDATABASE=trial_output_restore_test"]
+        if run("run", "--rm", "-T", *output_trial, "-e", "CORIOPS_BACKUP_PASSWORD", "check", "python", "-m",
+               "scripts.backup_output", stdin=json.dumps(output)) != "OUTPUT_TRIAL_OK":
+            raise RuntimeError("RESTORED_OUTPUT_TRIAL_FAILED")
         context = json.dumps({"anchor": anchor, "tables": baseline["tables"]})
         if run("run", "--rm", "-T", *target, "-e", "CORIOPS_BACKUP_PASSWORD", "check", "python", "-m",
                "scripts.backup_recovery_trials", stdin=context) != "RECOVERY_TRIALS_OK":
@@ -197,6 +201,7 @@ def main() -> int:
                       access_chain_ok=True, supplement_audit_ok=True, recovery_rollback_ok=True, wrong_anchor_rejected=True,
                       export_rows=baseline["tables"]["ledger_exports"][0],
                       access_rows=json.loads(anchor)["count"], legacy_export_preserved=True, external_anchor="MATCH",
+                      restored_output_without_file_held=True, restored_output_trial=True,
                       recovery_point_utc=cutoff, backup_seconds=backup_seconds, restore_seconds=restore_seconds,
                       restore_and_verify_seconds=verified_seconds, recovery="HOLD_EXCEL")
         result.update(role_checks=True, encrypted=True, wrong_key_rejected=True, tamper_rejected=True, nonempty_target_rejected=True,

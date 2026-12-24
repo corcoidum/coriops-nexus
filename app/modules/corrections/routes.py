@@ -1,5 +1,6 @@
 """DB 장부 전용. 기존 업무 권한으로만 요청·교대 사실을 기록한다."""
 
+import logging
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -7,8 +8,9 @@ from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import RedirectResponse
 
 from app.kernel.form_requests import submitted_fields
-from app.kernel.web import UserError, audit, check_csrf, render, require
+from app.kernel.web import SESSION_COOKIE, UserError, audit, check_csrf, render, require
 from app.modules.screening_lab.dashboard import KST
+from .closing import snapshot
 from .service import ACTIONS, EVIDENCE, KINDS, REASONS, actions
 
 
@@ -19,6 +21,35 @@ LABELS = dict(kinds=KINDS, actions=ACTIONS, reasons=REASONS, evidence=EVIDENCE, 
 
 def permission(domain):
     return "lab.critical_mark" if domain == "lab" else "ledger.result"
+
+
+@router.get("/ledger/closing")
+def closing(request: Request, start: str = "", end: str = "", prior: UUID | None = None):
+    from app.modules.endoscopy_pathology.manual_dashboard import form_date
+
+    actor = require(request, "ledger.view")
+    service = request.app.state.corrections
+    today = service.forms.clock.now().astimezone(KST).date().isoformat()
+    if not start and not end:
+        start = end = today
+    if set(request.query_params) - {"start", "end", "prior"} or any(
+            len(request.query_params.getlist(k)) > 1 for k in request.query_params):
+        raise UserError("검색 조건 없이 기간 전체를 대조하세요.", 422)
+    for day in (start, end):
+        if not form_date(day) or form_date(day).isoformat() != day:
+            raise UserError("시작일과 종료일을 확인하세요.", 422)
+    try:
+        data = snapshot(service, actor, start, end,
+                        lambda subjects, key: audit(request, "LIST", "closing", subjects, outcome=key), prior)
+        # REPEATABLE READ를 종료한 뒤 새 연결에서 대기 중 바뀐 세션과 권한을 본다.
+        if not request.app.state.auth.still_authorized(request.cookies.get(SESSION_COOKIE, ""), actor, "ledger.view"):
+            raise UserError("로그인 상태와 장부 조회 권한을 확인하세요.", 403)
+        return render(request, "closing.html", dict(data, kst=KST))
+    except UserError:
+        raise
+    except Exception as error:
+        logging.getLogger(__name__).error("CLOSE_CHECK %s", type(error).__name__)
+        raise UserError("마감 대조 기록을 확인할 수 없습니다. 마감 보류를 유지하세요.", 500) from None
 
 
 @router.get("/corrections")
@@ -41,7 +72,7 @@ def detail(request: Request, domain: Domain, key: UUID, prior: UUID | None = Non
         raise UserError("이 계정과 원접수에서 제출 번호를 확인할 수 없습니다.", 409)
     target, history = service.read(domain, key)
     audit(request, "VIEW", "correction_entry", subjects=[target.chart])
-    choices = actions(history, actor) if not prior else []
+    choices = actions(history, actor) if not prior and "INCOMPLETE" not in target.basis["flags"] else []
     form = service.issue(actor, target, history) if choices else None
     return render(request, "corrections.html", dict(LABELS, target=target, history=history,
                   prior=prior, prior_version=version, recorded=any(e.id == prior for e in history),

@@ -1,0 +1,22 @@
+{% extends "ledger_base.html" %}
+{% block crumb %}출력 대조{% endblock %}
+{% block content %}
+<section class="panel detail-body">
+<h1>출력 근거 대조 · 실제 인쇄·수령 미확인</h1>
+{% if proof %}
+{% set record = proof.record %}
+<p>{{ "재출력" if proof.prior else "최초 출력" }} · {{ record.exported_time }} KST · 준비 감사 {{ record.row_count }}행 · {{ record.publication_label }}</p>
+<p class="lab-receipt">요청 {{ record.id }} · 출력 계정 {{ record.actor_id }} · {{ record.file_name }}</p>
+{% if proof.prior %}<p>이전 요청 {{ proof.prior }} · {{ proof.reason }}</p>{% endif %}
+<p>{{ "조회 시 실제 파일 내용 일치" if proof.matches else "현재 파일 확인 불가 또는 내용 불일치" }}</p>
+{% if not proof.matches or record.publication != "PUBLISHED" %}<p class="notice">재출력 보류 · 파일이 있어도 게시 결과를 추정하지 마세요.</p>{% endif %}
+<p>파일의 시트·행·칸과 구성 회차를 대조하세요. 링크 순서나 같은 표시값으로 추정하지 말고 불명 시 사용을 중지하세요.</p>
+<ul>{% for row in proof.rows %}<li>{{ row.sheet }} · {{ row.row }}행 {{ row.slot }} · {{ row.kind }} <a href="{{ row.path }}?selected_id={{ row.key }}">{{ row.key }}</a> · 당시 v{{ row.version }} → 조회 v{{ row.current }}
+{% if row.flags %}현재 마감 보류{% endif %}{% if row.current != row.version %} · 변경됨{% endif %}</li>{% endfor %}</ul>
+{% else %}
+<p role="alert">요청·원본 근거 확인 불가 · 미발행으로 단정하지 말고 재출력을 보류하세요.</p>
+{% endif %}
+<p>교대 시 요청 번호·사유·담당자·시각과 미확인 항목을 수기 인계하세요. 원장부와 별도 대조 전에는 재전송하지 마세요.</p>
+<a class="button secondary" href="/ledger/excel#output-check">출력 대조 화면으로</a>
+</section>
+{% endblock %}

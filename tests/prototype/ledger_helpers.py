@@ -105,3 +105,25 @@ def import_token(response):
     assert len(tokens) == 2 and tokens[0] == tokens[1]
     assert tokens[0] not in str(response.url) and tokens[0] not in str(response.headers)
     return tokens[0]
+
+
+def incomplete_exam(service, day, kind="BIOPSY", chart="T-9181", ref="X071", *, cancelled=False):
+    """검체를 처음부터 받지 못한 전용 합성 원접수. 기존 행을 수정하거나 지우지 않는다."""
+    from uuid import uuid4
+
+    from app.kernel.patients import ensure_patient
+    from app.modules.corrections.log import events
+    from app.modules.endoscopy_pathology.ledger_db import exams
+
+    now, key = service.clock.now(), uuid4()
+    with service.engine.begin() as db:
+        patient = ensure_patient(db, chart, "합성대조", now)
+        db.execute(exams.insert().values(id=key, patient_id=patient, kind=kind, exam_date=day,
+                   procedure_type="stomach" if kind == "BIOPSY" else None, report_ref=ref or None,
+                   source="MANUAL", version=int(cancelled), created_at=now, updated_at=now))
+        if cancelled:
+            actor = db.exec_driver_sql("SELECT id FROM staff WHERE username='firstshift'").scalar_one()
+            db.execute(events.insert().values(id=uuid4(), exam_id=key, source_version=0, step=1,
+                       action="CANCEL", reason="INTAKE", evidence="REGISTER", basis={"bottles": 2},
+                       actor_id=actor, actor_label="firstshift", created_at=now, updated_at=now))
+    return key

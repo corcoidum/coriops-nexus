@@ -437,7 +437,7 @@ def test_invalid_numbered_row_never_hands_its_db_candidate_to_a_blank_row(logged
 
 @pytest.mark.parametrize("index,value,held", [
     (0, None, 1), (0, "=TODAY()", 1), (0, "#N/A", 1), (2, None, 1), (3, None, 1),
-    (1, '="X001"', 0), (1, "#VALUE!", 0), (1, True, 0), (1, DAY, 0), (0, DAY.replace(day=1), 0),
+    (1, '="X001"', 1), (1, "#VALUE!", 1), (1, True, 1), (1, DAY, 1), (1, "잘못된번호", 1), (0, DAY.replace(day=1), 0),
 ])
 def test_four_repeats_preserve_exact_matches_and_respect_unreadable_number_or_outside(logged, index, value, held):
     client, service = logged
@@ -655,3 +655,43 @@ def test_exact_headers_preserve_every_result_and_blank_with_a_summary(logged, le
         ).all()
         assert rows == expected
     assert len(state(service)[-1]) == len(expected)
+
+
+@pytest.mark.parametrize("index,value", [(1, "X?"), (1, "#REF!"), (1, '="X071"'), (10, "#VALUE!"), (1, "")])
+def test_incomplete_candidates_checked_before_row_exclusion(logged, index, value):
+    from ledger_helpers import incomplete_exam
+
+    client, service = logged
+    incomplete_exam(service, DAY)
+    bad = row("X071", "T-9181")
+    bad[index] = value
+    before = state(service)
+    for path in (INSPECT, PREVIEW, "/ledger/reconcile"):
+        period = dict(start=str(DAY), end=str(DAY)) if path == "/ledger/reconcile" else {}
+        page = upload(client, period_book("tissue", [row("X099"), bad]), "tissue", path, **period)
+        assert page.status_code == 409 and "검체 근거" in page.text
+        assert 'name="token"' not in page.text and COMMIT not in page.text
+    assert not service._previews and state(service) == before
+    for path in (INSPECT, PREVIEW):
+        for valid in (row("X099"), row("Z071", "T-9181", kind="colon")):
+            assert upload(client, period_book("tissue", [valid]), "tissue", path).status_code == 200
+    assert state(service) == before
+
+
+def test_blank_among_repeats_preserves_exact_numbers_and_pending_id(logged):
+    client, service = logged
+    records = [row("X101"), row("X102"), row("X103")]
+    service.commit_import(service.preview_import(period_book("tissue", records), "tissue"))
+    key, = [e.id for e in service._store.entries() if e.report_ref == "X101"]
+    before = state(service)
+    for first in ("", "X?", "#REF!"):
+        records[0][1] = first
+        for order in (records, records[::-1]):
+            for path in (INSPECT, PREVIEW, "/ledger/reconcile"):
+                period = dict(start=str(DAY), end=str(DAY)) if path == "/ledger/reconcile" else {}
+                page = upload(client, period_book("tissue", order), "tissue", path, **period)
+                summary = page.context["preview"]
+                assert summary["pending_total"] == 1 and summary["pending_ids"] == {key}
+                assert summary["sheets"][0]["counts"]["same"] == 2
+                assert str(key) not in page.text and COMMIT not in page.text
+    assert not service._previews and state(service) == before

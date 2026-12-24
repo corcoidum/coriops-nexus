@@ -19,7 +19,7 @@
   {% if lab %}
   <a class="nav-item nav-critical {% if critical_count %}has-pending{% endif %} {% if nav == '/critical' or (nav == '/lab' and stage == 'CRITICAL_PENDING') %}active{% endif %}" href="/critical"><span aria-hidden="true">!</span> 위급치 보고 <span class="nav-badge" aria-label="보고 대기 {{ critical_count }}건">{{ critical_count }}</span></a>
   {% endif %}
-  {% if auth_enabled %}<a class="nav-item {% if nav.startswith('/corrections') %}active{% endif %}" href="/corrections">정정·취소 미결</a>{% endif %}
+  {% if auth_enabled %}<a class="nav-item" href="/ledger/closing">기간 마감 대조</a><a class="nav-item {% if nav.startswith('/corrections') %}active{% endif %}" href="/corrections">정정·취소 미결</a>{% endif %}
   <nav class="nav-group tissue" aria-label="병리">
   <div class="sidebar-section">병리</div>
   <a class="nav-item {% if nav == '/dashboard' and stage != 'FOLLOWUP' %}active{% endif %}" href="/dashboard"><span aria-hidden="true">▦</span> 조직검체 장부</a>
@@ -57,7 +57,7 @@
 <main class="workspace">
   <header class="topbar"><span>진료 지원 <span class="breadcrumb">/</span> {% block crumb %}<span class="ledger-chip tissue">조직검체</span> 장부{% endblock %}</span>
     {% if critical_count %}<a class="critical-alert" href="/critical" role="status">⚠ 위급치<span class="alert-long"> 원장 보고 대기</span> {{ critical_count }}건</a>{% endif %}
-    <span class="date">{% if today %}{{ today.strftime('%Y.%m.%d') }}{% endif %}</span></header>
+    <span class="date">{{ "DB 저장" if auth_enabled else "합성 시연" }} · KST {% if today %}{{ today.strftime('%Y.%m.%d') }}{% endif %}</span></header>
   <div class="page-body">
     {% if blood_counts and blood_counts.holds %}
     <div class="notice" role="alert"><a href="/lab?stage=HELD">혈액 회차 보류 {{ blood_counts.holds }}건</a> · 종결 중지 · 검토·보고 대기와 겹칠 수 있습니다.</div>

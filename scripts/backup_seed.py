@@ -1,6 +1,8 @@
 """백업 리허설의 새 합성 DB에만 접수·결과·계정·접속기록을 만든다."""
 
+from base64 import b64encode
 from contextlib import contextmanager
+import json
 from datetime import date, datetime, timedelta, timezone
 import os
 import secrets
@@ -204,13 +206,20 @@ def seed_ledgers():
                          intake_id=UUID("00000000-0000-0000-0000-000000003001"))
             AccessLogger(engine, clock).record(actor_id=staff, actor_label="backup-check", client_ip="local",
                 action="CREATE", target_type="backup_rehearsal", subjects=["T-1001", "T-1002", "T-2001", "T-2002", "T-3001"])
-        service.export(actor_id=staff)
+        original = service.export(actor_id=staff)
+        # 백업점에는 조직 사본 한 건과 미제출 CLO 최초 폼, 미제출 조직 재출력 폼이 있다.
+        context = service.excel_context()
+        unsubmitted = {kind: str(service.issue_output(staff, prefix, context)[0])
+                       for kind, prefix in service.export_scopes().items()}
+        payload = dict(unsubmitted=unsubmitted, original=str(original.id),
+                       workbook=b64encode((Path(folder) / original.file_name).read_bytes()).decode("ascii"))
         # 복원본의 점검 이력 보호도 실제 1행을 대상으로 확인한다.
         AccessLogger(engine, clock).add_review(staff, clock.now() - timedelta(days=1), clock.now(), "합성 복원 점검")
         service.tasks.run()
     seed_reviews(engine, clock)
     engine.dispose()
-    print("THREE_LEDGERS_OK")
+    # 합성 원본 파일은 검증 부모의 메모리에서 복원 사본으로만 전달한다.
+    print(json.dumps(payload))
 
 
 if __name__ == "__main__":

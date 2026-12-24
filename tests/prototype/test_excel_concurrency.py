@@ -1,5 +1,6 @@
 """격리 PG16에서 실제 집합·규칙·감사 잠금과 별도 세션의 원행을 관찰한다."""
 
+import re
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 from datetime import date, timedelta
@@ -44,6 +45,22 @@ def test_fifteen_confirms_leave_connections_for_staff_and_timeout_without_late_w
             done, pending = wait(jobs, timeout=2)
             assert len(done) == 13 and len(pending) == 2
             assert all(job.result().status_code == 409 for job in done)
+            limited = next(iter(done))
+            form = forms[jobs.index(limited)]
+            page = limited.result()
+            assert page.text.count('action="/ledger/import/review"') == 1 and COMMIT not in page.text
+            assert f'name="token" value="{form["token"]}"' in page.text
+            assert f'name="csrf_token" value="{form["csrf_token"]}"' in page.text
+            assert form["token"] not in str(page.url) + str(page.headers)
+            assert "no-store" in page.headers["cache-control"]
+            busy = forms[jobs.index(next(iter(pending)))]
+            for response in (a.post(COMMIT, data=busy),
+                             b.post(COMMIT, data=dict(form, csrf_token=auth.csrf(b)))):
+                assert response.status_code in (409, 410) and safety.REVIEW not in response.text
+            assert a.post(safety.REVIEW, data=dict(form, csrf_token="invalid")).status_code == 403
+            review = a.post(safety.REVIEW, data=form)
+            assert import_token(review) == form["token"] and "시트 1" in review.text
+            assert re.search(r"대조 번호 [a-f0-9]{12}", page.text)[0] in review.text
             assert gate.exec_driver_sql("SELECT count(*) FROM pg_locks WHERE objid=7340013 "
                                         "AND locktype='advisory' AND NOT granted").scalar_one() == 2
             assert pool.submit(b.get, "/ledger/excel").result(timeout=2).status_code == 200
@@ -51,6 +68,7 @@ def test_fifteen_confirms_leave_connections_for_staff_and_timeout_without_late_w
             for job in pending:
                 response = job.result(timeout=8)
                 assert response.status_code == 409 and "대기 시간" in response.text
+                assert safety.REVIEW not in response.text and COMMIT not in response.text
             assert state(service) == before
         assert state(service) == before and not service._confirming
 

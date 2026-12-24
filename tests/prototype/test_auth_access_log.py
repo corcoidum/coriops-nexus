@@ -211,11 +211,11 @@ def test_audit_failure_rolls_back_business_tasks_and_outputs(parts, clean, tmp_p
                                              files={"ledger_file": ("합성.xlsx", content)}))
             data["token"] = token
         data.update(request_fields(client, path, data.get("kind")))
+        if operation.startswith("export"):
+            data["request_id"] = _issued(service, actor, operation.removeprefix("export_") if "_" in operation else "tissue")
         before_logs = len(logs(clean))
         before_runs = service.tasks.store.runs()
         before_tasks = service.tasks.store.tasks()
-        if operation.startswith("export"):
-            data["request_id"] = str(uuid4())
         response = client.post(path, data={"csrf_token": csrf_token, **data}, follow_redirects=False)
         assert response.status_code == 500
         assert {e.id: e for e in service._store.entries()} == before_entries
@@ -407,14 +407,14 @@ def test_nurse_can_register_but_not_record_results_or_decisions(parts, clean):
 
 def test_views_changes_and_exports_are_logged_per_chart_and_chain_verifies(parts, clean):
     app, auth, logger, service = parts
-    make_staff(auth, "admin1", ["ADMIN"])
+    actor = make_staff(auth, "admin1", ["ADMIN"])
     service.register("BIOPSY", "C-0001", "합성일", date(2026, 11, 5), procedure_type="colon", specimen_count="1")
     service.register("BIOPSY", "C-0002", "합성이", date(2026, 11, 5), procedure_type="stomach", specimen_count="1")
     with client_for(app) as client:
         login(client, "admin1")
         client.get("/dashboard")
         token = csrf(client)
-        client.post("/ledger/export", data={"csrf_token": token, "request_id": str(uuid4())})
+        client.post("/ledger/export", data={"csrf_token": token, "request_id": _issued(service, actor, "tissue")})
     rows = logs(clean)
     by_action = {}
     for row in rows:
@@ -446,7 +446,7 @@ def test_copy_uses_written_rows_once_and_rolls_back_partial_audit(
         refs = {chart: str(key) for chart, key in db.execute(select(patients.c.chart_no, patients.c.id))}
 
     reads = 0
-    entries = service._store.entries
+    entries = service._sources
 
     def read_once():
         nonlocal reads
@@ -462,7 +462,7 @@ def test_copy_uses_written_rows_once_and_rolls_back_partial_audit(
 
     with TestClient(app, base_url="https://testserver", client=OFFICE_PC, raise_server_exceptions=False) as client:
         assert login(client, "exportdoctor").status_code == 303
-        data = {"csrf_token": csrf(client), "ledger": ledger, "request_id": str(uuid4())}
+        data = {"csrf_token": csrf(client), "ledger": ledger, "request_id": _issued(service, actor, ledger)}
         initial = logs(clean)
         inserts = 0
         event.listen(clean, "after_cursor_execute", fail_second_log)
@@ -472,7 +472,8 @@ def test_copy_uses_written_rows_once_and_rolls_back_partial_audit(
             event.remove(clean, "after_cursor_execute", fail_second_log)
         assert inserts == 2 and logs(clean) == initial and logger.verify()["ok"]
         assert not service._store.exports() and not list(tmp_path.iterdir())
-        monkeypatch.setattr(service._store, "entries", read_once)
+        # 파일용 원접수 조회 한 번과 준비·게시 잠금 뒤의 버전 재검사를 구별한다.
+        monkeypatch.setattr(service, "_sources", read_once)
         assert client.post("/ledger/export", data=data, follow_redirects=False).status_code == 303
         assert reads == 1
 
@@ -501,17 +502,30 @@ def test_copy_uses_written_rows_once_and_rolls_back_partial_audit(
     assert logger.verify()["ok"]
 
 
-def _export_case(service, case):
+def _issued(service, actor, case):
+    if case == "paper":
+        context = service.paper_rows("specimen")
+        scope = context["paper_scope"] = "검체관리장부_20261105-20261105"
+    elif case == "followups":
+        context = service.snapshot(stage="FOLLOWUP")
+        scope = "재검대상"
+    else:
+        scope = service.export_scopes()[case]
+        context = service.excel_context()
+    return str(service.issue_output(actor, scope, context)[0])
+
+
+def _export_case(service, case, actor):
     day = date(2026, 11, 5)
     ids = [service.register("CLO" if case == "clo" else "BIOPSY", f"T-77{n}", f"합성출력{n}", day,
                             procedure_type="stomach", specimen_count="1") for n in (1, 2)]
-    key = {"request_id": str(uuid4())}
     if case == "followups":
         service.handoff("테스트접수", "테스트인계", "테스트수령", 2)
         for n, entry_id in enumerate(ids):
             service.receive(entry_id, f"T77000{n}", "H#1", "합성위치")
             service.decide(entry_id, "required", day + timedelta(days=5))
-        return "/ledger/export/followups", key
+        return "/ledger/export/followups", {"request_id": _issued(service, actor, case)}
+    key = {"request_id": _issued(service, actor, case)}
     if case == "paper":
         return "/ledger/paper/export", key
     return "/ledger/export", {**key, "ledger": case}
@@ -522,8 +536,8 @@ def _export_case(service, case):
 def test_no_public_file_during_second_export_insert_or_commit(parts, clean, tmp_path, case, timing):
     """별도 DB 연결이 두 번째 감사 행을 대기시킨 사이 호스트 관찰자가 출력 폴더 전체를 확인한다."""
     app, auth, logger, service = parts
-    make_staff(auth, "waitdoctor", ["DOCTOR"])
-    path, data = _export_case(service, case)
+    actor = make_staff(auth, "waitdoctor", ["DOCTOR"])
+    path, data = _export_case(service, case, actor)
     with TestClient(app, base_url="https://testserver", client=OFFICE_PC, raise_server_exceptions=False) as client:
         login(client, "waitdoctor")
         data["csrf_token"] = csrf(client)
@@ -582,7 +596,7 @@ def test_no_public_file_during_second_export_insert_or_commit(parts, clean, tmp_
 def test_export_publication_after_commit_preserves_evidence(parts, clean, tmp_path, monkeypatch, mode, status, expected, case):
     app, auth, logger, service = parts
     actor = make_staff(auth, "publishdoctor", ["DOCTOR"])
-    path, data = _export_case(service, case)
+    path, data = _export_case(service, case, actor)
     original = manual_dashboard.publish_workbook
     original_log = logger.record
     existing = b"SYNTHETIC_EXISTING"
@@ -678,7 +692,7 @@ def test_link_error_with_secondary_failure_stays_unconfirmed(parts, clean, clock
     """실제 링크 생성 후 응답 유실에 이어 링크 수 검사나 ExitStack 정리까지 실패한다."""
     app, auth, logger, service = parts
     actor = make_staff(auth, "linkdoctor", ["DOCTOR"])
-    path, data = _export_case(service, case)
+    path, data = _export_case(service, case, actor)
     request_id = UUID(data["request_id"])
     link, fstat, unlink = os.link, os.fstat, os.unlink
     observed = []
@@ -1509,7 +1523,7 @@ def _kill_export(case, actor, request_id, folder, phase):
 def test_killed_export_is_private_or_complete_and_retry_stops(parts, clean, clock, tmp_path, case, phase):
     _, auth, logger, service = parts
     actor = make_staff(auth, "crashdoctor", ["DOCTOR"])
-    path, data = _export_case(service, case)
+    path, data = _export_case(service, case, actor)
     request_id = UUID(data["request_id"])
     foreign = tmp_path / ".coriops-unverified"
     foreign.mkdir()
@@ -1551,20 +1565,20 @@ def test_killed_export_is_private_or_complete_and_retry_stops(parts, clean, cloc
         assert list(tmp_path.glob("*.xlsx")) == copies
         assert [row for row in logs(clean) if row.action.startswith("EXPORT")] == initial
         assert str(request_id) in client.get("/ledger/excel").text
-        # 대조 후 명시적으로 별도 출력해도 중단된 실행과 다른 임시 자료는 보존한다.
+        # 이전 미확인 번호를 직접 보내도 새로 발행하지 않는다.
         separate = {**data, "request_id": str(uuid4()), "reviewed_id": str(request_id)}
-        assert client.post(path, data=separate, follow_redirects=False).status_code == 303
+        assert client.post(path, data=separate, follow_redirects=False).status_code == 409
         assert client.post(path, data=separate, follow_redirects=False).status_code == 409
     assert pending.read_bytes() == original and (foreign / "pending").read_bytes() == b"KEEP"
-    assert len(list(tmp_path.glob("*.xlsx"))) == len(copies) + 1
+    assert len(list(tmp_path.glob("*.xlsx"))) == len(copies)
     assert restarted.unconfirmed_exports() == [record] and logger.verify()["ok"]
 
 
 @pytest.mark.parametrize("case", ["tissue", "followups", "paper"])
 def test_same_request_in_two_services_and_new_request(parts, clean, clock, tmp_path, case):
     app, auth, logger, service = parts
-    make_staff(auth, "twodoctor", ["DOCTOR"])
-    path, data = _export_case(service, case)
+    actor = make_staff(auth, "twodoctor", ["DOCTOR"])
+    path, data = _export_case(service, case, actor)
     other = ManualDashboardService(clock=clock, store=PostgresStore(clean), export_dir=tmp_path)
     with client_for(app) as first, client_for(create_app(other, auth=auth, access_log=logger)) as second:
         for client in (first, second):
@@ -1580,7 +1594,9 @@ def test_same_request_in_two_services_and_new_request(parts, clean, clock, tmp_p
         for invalid in ("", "SYNTHETIC_PRIVATE_TEXT"):
             response = first.post(path, data={**forms[0], "request_id": invalid})
             assert response.status_code == 422 and "SYNTHETIC_PRIVATE_TEXT" not in response.text
-        new = {**forms[0], "request_id": str(uuid4())}
+        assert first.post(path, data={**forms[0], "request_id": str(uuid4())}).status_code == 409
+        new = {**forms[0], "request_id": _issued(service, actor, case),
+               "reviewed_id": forms[0]["request_id"], "reason": "CHECK"}
         assert first.post(path, data=new, follow_redirects=False).status_code == 303
     assert len(list(tmp_path.iterdir())) == 2
     assert [r.publication for r in service._store.exports()] == ["PUBLISHED"] * 2
@@ -1595,7 +1611,7 @@ def test_ambiguous_result_is_one_unconfirmed_row_even_outside_recent(parts, clea
     other = make_staff(auth, "anotherdoctor", ["DOCTOR"])
     make_staff(auth, "officer", ["PRIVACY_OFFICER"])
     make_staff(auth, "nurse", ["NURSE"])
-    path, data = _export_case(service, "tissue")
+    path, data = _export_case(service, "tissue", actor)
     original = logger.record
 
     def result(**kwargs):
@@ -1621,7 +1637,10 @@ def test_ambiguous_result_is_one_unconfirmed_row_even_outside_recent(parts, clea
         assert record.publication is None and record.actor_id == actor
         for _ in range(4):
             clock.moment += timedelta(seconds=1)
-            service.export_paper("specimen", actor_id=actor)
+            prior = [r.id for r in service._store.exports() if r.scope.startswith("검체관리장부")]
+            source = manual_dashboard.ExportAudit(logger, "resultdoctor", "local", UUID(_issued(service, actor, "paper")),
+                                                  prior[-1] if prior else None, "CHECK" if prior else "")
+            service.export_paper("specimen", actor_id=actor, source=source)
         assert len(service._store.exports()) == 5
         assert record not in service.snapshot()["exports"]
         page = client.get("/ledger/excel").text

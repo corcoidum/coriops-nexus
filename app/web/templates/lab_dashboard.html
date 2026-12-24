@@ -96,6 +96,7 @@
           {% else %}<p>정정·취소 이력은 담당 권한자에게 확인하세요.</p>{% endif %}
           {% if selected.correction_pending or selected.order_state == 'MISMATCH' %}
           <p class="notice" role="alert">{{ "원의뢰 불일치 · " if selected.order_state == 'MISMATCH' else "" }}{% if selected.correction_pending %}정정·취소 미결{% else %}요청 미등록{% endif %} · 번호 연결·결과 입력·종결 중지. 위급치 검토와 보고는 계속하세요.</p>
+          {% if selected.order_state == "MISMATCH" %}<p>번호 충돌 가능 · 양쪽 원의뢰와 접수 회차를 권한자가 각각 확인하세요. 상대 정보를 복사하거나 번호를 옮기지 마세요.</p>{% endif %}
           <p>결과 입력이 막히면 기존 승인된 별도 보고와 수기 인계를 유지하세요. 자동 재전송이나 임의 해제는 하지 마세요.</p>
           {% endif %}
           {% if selected.missing_review_basis %}<p class="notice">이전 검토 근거 미확인 · 신규 미검토와 구분해 원본과 이전 기록을 대조하세요.</p>{% endif %}

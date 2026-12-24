@@ -18,8 +18,10 @@ from app.kernel.form_requests import conflict, digest, submitted_fields
 from app.kernel.web import SESSION_COOKIE, UserError, audit, current_actor, check_csrf, client_ip, render, require
 
 from .excel_io import PAPER_FORMS
+from .output_control import REASONS
 from .ledger_model import KINDS, KST, PROCEDURE_LABELS, STAGE_LABELS
-from .manual_dashboard import DashboardError, ExportAudit, ManualDashboardService, form_date, parse_sex_age
+from .manual_dashboard import (ConfirmationLimit, DashboardError, ExportAudit, ManualDashboardService,
+                               form_date, parse_sex_age)
 
 
 router = APIRouter()
@@ -70,15 +72,19 @@ def edit_case(request: Request, service: ManualDashboardService, entry_id: UUID)
             yield
         return
     except UserError as error:
-        if error.status_code not in (409, 500):
+        if error.status_code not in (400, 409, 422, 500):
             raise
         failure = error
     except Exception:
         failure = DashboardError("저장 여부를 확인할 수 없습니다.", 500)
     # 쓰기 종료 뒤 서버의 원접수로만 복귀한다. 제출된 종류·검색 조건·이동 주소를 쓰지 않는다.
-    if current_actor(request).can("ledger.view"):
+    actor = current_actor(request)
+    if actor.can("ledger.view"):
         try:
-            request.state.entry_path = f"{service.ledger_path_of(entry_id)}?selected_id={entry_id}"
+            path = service.ledger_path_of(entry_id)
+            auth = request.app.state.auth
+            if not auth or auth.still_authorized(request.cookies.get(SESSION_COOKIE, ""), actor, "ledger.view"):
+                request.state.entry_path = f"{path}?selected_id={entry_id}"
         except Exception:
             pass
     raise failure from None
@@ -86,12 +92,17 @@ def edit_case(request: Request, service: ManualDashboardService, entry_id: UUID)
 
 def _export_forms(context: dict, actor, service: ManualDashboardService) -> None:
     context["can_export"] = actor.can("excel.export")
+    # 게시 결과는 임의의 notice 쿼리로 확인할 수 없다.
+    if service.persistent and context.get("notice") in {
+            NOTICES[k] for k in ("exported", "followups_exported", "paper_exported")}:
+        context["notice"] = ""
     if not context["can_export"]:
+        context["exports"] = []
         return
     rows = context["unconfirmed"] if "unconfirmed" in context else service.unconfirmed_exports()
     own = [row for row in rows if row.actor_id == actor.staff_id]
-    context.update(new_request=uuid4, scopes=service.export_scopes(), unconfirmed=own,
-                   pending={row.scope: row.id for row in reversed(own)})
+    context.update(new_request=lambda scope: service.issue_output(actor.staff_id, scope, context),
+                   scopes=service.export_scopes(), unconfirmed=own, output_reasons=REASONS)
 
 
 def ledger_page(request: Request, service: ManualDashboardService, ledger: str, stage: str, kind: str,
@@ -406,9 +417,19 @@ def import_review(request: Request, service: Service, form: ImportForm):
 @router.post("/ledger/import/commit", dependencies=[Csrf])
 def import_commit(request: Request, service: Service, form: ImportForm):
     with excel_errors():
-        with service.confirming_import(*form) as (count, subjects, reference):
-            audit(request, "IMPORT", "excel_commit", subjects=subjects, count=count)
+        try:
+            with service.confirming_import(*form, actor=current_actor(request).staff_id) as (count, subjects, batch_id):
+                audit(request, "IMPORT", "excel_commit", subjects=subjects, count=count, outcome=f"IMPORTED:{batch_id}")
+                reference = batch_id.hex[:12]
+                _recheck(request)
+        except ConfirmationLimit as error:
+            # 한도 거부 후 다른 탭에서 이미 사용한 폼이나 권한이 사라진 세션은 제외한다.
             _recheck(request)
+            preview = service.preview(*form)
+            return render(request, "manual_error.html", {
+                "message": error.message, "status_code": 409, "review_token": form[0],
+                "reference": preview["reference"],
+            }, status_code=409)
         # COMMIT 반환 후 같은 POST에만 응답한다. URL·세션 공용 알림으로 다른 탭에 전달하지 않는다.
         try:
             _recheck(request)
@@ -419,7 +440,24 @@ def import_commit(request: Request, service: Service, form: ImportForm):
         return render(request, "excel_receipt.html", {"count": count, "reference": reference})
 
 
-def _export_source(request: Request, request_id: str, reviewed_id: str) -> ExportAudit | None:
+@router.post("/ledger/import/lookup", dependencies=[Csrf])
+def lookup_import(request: Request, service: Service, fields: Annotated[dict, Depends(submitted_fields)]):
+    require(request, "ledger.view")
+    require(request, "excel.import")
+    if not service.persistent:
+        raise DashboardError("DB 저장 모드에서만 조회합니다.", 403)
+    if request.query_params or set(fields) != {"reference"}:
+        raise DashboardError("대조 번호를 다시 확인하세요.", 422)
+    with excel_errors():
+        reference = fields["reference"][0]
+        proof = service.import_lookup(reference)
+        audit(request, "VIEW", "import_lookup", subjects=proof["subjects"] if proof else None,
+              outcome="MATCH" if proof else "UNKNOWN")
+        _recheck(request)
+        return render(request, "import_lookup.html", dict(proof=proof, reference=reference, kst=KST))
+
+
+def _export_source(request: Request, request_id: str, reviewed_id: str, reason: str) -> ExportAudit | None:
     if request.app.state.access_log is None and not request_id:
         return None
     try:
@@ -429,31 +467,59 @@ def _export_source(request: Request, request_id: str, reviewed_id: str) -> Expor
         reviewed = UUID(reviewed_id) if reviewed_id else None
     except ValueError:
         raise DashboardError("출력 요청 번호를 확인할 수 없습니다. 화면을 다시 열어 주세요.", 422) from None
-    return ExportAudit(request.app.state.access_log, request.state.actor.label, client_ip(request), key, reviewed)
+    actor = require(request, "ledger.view")
+    auth = request.app.state.auth
+    if request.query_params:
+        raise DashboardError("출력 양식을 다시 확인하세요.", 422)
+    return ExportAudit(request.app.state.access_log, actor.label, client_ip(request), key, reviewed, reason,
+                       lambda: auth.still_authorized(request.cookies.get(SESSION_COOKIE, ""), actor,
+                                                     "excel.export", "ledger.view"))
 
 
-@router.post("/ledger/export", dependencies=[Csrf])
+@router.post("/ledger/output-check", dependencies=[Csrf])
+def output_check(request: Request, service: Service, fields: Annotated[dict, Depends(submitted_fields)]):
+    actor = require(request, "excel.export")
+    require(request, "ledger.view")
+    if not service.persistent:
+        raise DashboardError("DB 저장 모드에서만 조회합니다.", 403)
+    if request.query_params or set(fields) != {"output_id"}:
+        raise DashboardError("요청 번호를 확인하세요.", 422)
+    try:
+        key = UUID(fields["output_id"][0])
+    except ValueError:
+        raise DashboardError("요청 번호를 확인하세요.", 422) from None
+    with excel_errors():
+        proof = service.output_lookup(key)
+        audit(request, "VIEW", "output_check", subjects=proof["subjects"] if proof else None,
+              outcome="FOUND" if proof else "UNKNOWN")
+        if not request.app.state.auth.still_authorized(request.cookies.get(SESSION_COOKIE, ""), actor,
+                                                       "excel.export", "ledger.view"):
+            raise DashboardError("로그인과 권한을 확인하세요.", 403)
+        return render(request, "output_check.html", dict(proof=proof))
+
+
+@router.post("/ledger/export", dependencies=[Csrf, Depends(submitted_fields)])
 def export(request: Request, service: Service, ledger: Annotated[str, Form()] = "tissue",
            back: Annotated[str, Form()] = "", request_id: Annotated[str, Form()] = "",
-           reviewed_id: Annotated[str, Form()] = ""):
+           reviewed_id: Annotated[str, Form()] = "", reason: Annotated[str, Form()] = ""):
     actor = require(request, "excel.export")
-    with service.transaction():
-        service.export(ledger, actor_id=actor.staff_id, source=_export_source(request, request_id, reviewed_id))
+    with service.output_transaction():
+        service.export(ledger, actor_id=actor.staff_id, source=_export_source(request, request_id, reviewed_id, reason))
         if back == "ledger":
             return redirect(service.ledger_path(ledger), notice="exported")
         return redirect("/ledger/excel", notice="exported")
 
 
-@router.post("/ledger/export/followups", dependencies=[Csrf])
+@router.post("/ledger/export/followups", dependencies=[Csrf, Depends(submitted_fields)])
 def export_followups(request: Request, service: Service, kind: Annotated[str, Form()] = "ALL",
                      q: Annotated[str, Form()] = "", due: Annotated[str, Form()] = "",
                      due_from: Annotated[str, Form()] = "", due_to: Annotated[str, Form()] = "",
                      ledger: Annotated[str, Form()] = "tissue", request_id: Annotated[str, Form()] = "",
-                     reviewed_id: Annotated[str, Form()] = ""):
+                     reviewed_id: Annotated[str, Form()] = "", reason: Annotated[str, Form()] = ""):
     actor = require(request, "excel.export")
-    with service.transaction():
+    with service.output_transaction():
         service.export_followups(kind, q, due, form_date(due_from), form_date(due_to), ledger,
-                                 actor_id=actor.staff_id, source=_export_source(request, request_id, reviewed_id))
+                                 actor_id=actor.staff_id, source=_export_source(request, request_id, reviewed_id, reason))
         return redirect(service.ledger_path(ledger), stage="FOLLOWUP", kind=kind, q=q, due=due, due_from=due_from, due_to=due_to,
                         notice="followups_exported")
 
@@ -467,18 +533,18 @@ def paper(request: Request, service: Service, form: str = "specimen", date_from:
     context.update(forms=PAPER_FORMS, notice=NOTICES.get(notice, ""),
                    paper_scope=f"{PAPER_FORMS[form]['file_prefix']}_{context['start']:%Y%m%d}-{context['end']:%Y%m%d}")
     _export_forms(context, actor, service)
-    audit(request, "LIST", "paper_ledger", subjects=[row["chart_no"] for row in context["rows"]])
+    audit(request, "LIST", "paper_ledger", subjects=[e.chart_no for e in context["output_entries"]])
     return render(request, "ledger_paper.html", context)
 
 
-@router.post("/ledger/paper/export", dependencies=[Csrf])
+@router.post("/ledger/paper/export", dependencies=[Csrf, Depends(submitted_fields)])
 def paper_export(request: Request, service: Service, form: Annotated[str, Form()] = "specimen",
                  date_from: Annotated[str, Form()] = "", date_to: Annotated[str, Form()] = "",
-                 request_id: Annotated[str, Form()] = "", reviewed_id: Annotated[str, Form()] = ""):
+                 request_id: Annotated[str, Form()] = "", reviewed_id: Annotated[str, Form()] = "", reason: Annotated[str, Form()] = ""):
     actor = require(request, "excel.export")
-    with service.transaction():
+    with service.output_transaction():
         service.export_paper(form, form_date(date_from), form_date(date_to),
-                             actor_id=actor.staff_id, source=_export_source(request, request_id, reviewed_id))
+                             actor_id=actor.staff_id, source=_export_source(request, request_id, reviewed_id, reason))
         return redirect("/ledger/paper", form=form, date_from=date_from, date_to=date_to, notice="paper_exported")
 
 

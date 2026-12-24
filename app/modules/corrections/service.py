@@ -20,7 +20,7 @@ from .log import events
 
 ACTIONS = {"CORRECT": "정정 요청", "CANCEL": "취소 요청", "TAKEOVER": "교대 인수", "RECHECK": "재확인 기록"}
 REASONS = {"INTAKE": "접수 오류", "DUPLICATE": "중복 의심", "ORDER": "원의뢰 불일치",
-           "BOTTLES": "병 수 미상", "HANDOFF": "인계 오류", "LEGACY": "이전 검토 근거 미확인",
+           "INCOMPLETE": "검체 근거 누락", "BOTTLES": "병 수 미상", "HANDOFF": "인계 오류", "LEGACY": "이전 검토 근거 미확인",
            "HOLD": "기존 회차 보류", "REPLY": "결과 회신 대조", "UNKNOWN": "저장 여부 불명"}
 EVIDENCE = {"REGISTER": "원접수 대장", "ORDER": "독립 원의뢰", "HANDOFF": "인계표·실물",
             "REPORT": "원결과지", "STOP": "수기 중지대장"}
@@ -88,6 +88,8 @@ def lab_target(case):
 
 def exam_target(entry):
     flags = ["BOTTLES"] if entry.kind == "BIOPSY" and entry.specimen_count is None else []
+    if entry.site is None:
+        flags.append("INCOMPLETE")
     basis = dict(flags=flags, received=bool(entry.reported_on), bottles=entry.specimen_count,
                  handoff=str(entry.handoff_id) if entry.handoff_id else None)
     if entry.kind == "BIOPSY":
@@ -115,7 +117,7 @@ class CorrectionService:
     def _targets(self, domain):
         if domain == "lab":
             return [lab_target(c) for c in self.lab.cases()]
-        return [exam_target(e) for e in self.ledger.entries()]
+        return [exam_target(e) for e in self.ledger.import_entries()]
 
     def queue(self):
         # 요청 생성이 실패해도 원자료의 불일치·미상·이전 보류는 별도로 검출한다.
@@ -183,7 +185,7 @@ class CorrectionService:
                     raise conflict() from None
                 raise
             target, history = self._load(db, domain, key)
-            if (form.targets != self._binding(target, history)
+            if ("INCOMPLETE" in target.basis["flags"] or form.targets != self._binding(target, history)
                     or fields.get("version") != [str(target.version)]):
                 raise conflict()
             if (set(fields) != {"request_id", "version", "action", "reason", "evidence", "confirmed"}

@@ -146,7 +146,7 @@ def test_two_confirmations_overlapping_sources(logged, clock, mode, ledger):
         size = 1 if mode == "same" or results[0].status_code == 200 else 2
         assert len(saved[0]) == len(saved[1]) == len(saved[-1]) == size and len(saved[2]) == 1
         assert {str(row["patient_id"]) for row in saved[0]} == {row.subject_ref for row in saved[-1]}
-        assert all(row.detail_count == size and row.outcome == "OK" for row in saved[-1])
+        assert all(row.detail_count == size and row.outcome == f"IMPORTED:{saved[2][0]['id']}" for row in saved[-1])
         reject(a, first, 410)
         reject(b, second, 410)
         assert 'name="token"' not in upload(a, ledger=ledger).text
@@ -392,12 +392,17 @@ def test_expired_while_waiting_for_audit_never_commits(logged, clock):
 
 def test_missing_specimen_is_not_new_or_a_match(logged):
     client, service = logged
-    assert intake.send(client, intake.REGISTER, intake.intake(client, "CLO")).status_code == 303
-    with service.engine.begin() as db:
-        assert db.exec_driver_sql("DELETE FROM specimens").rowcount == 1
+    from ledger_helpers import incomplete_exam
+
+    incomplete_exam(service, DAY, "CLO", "T-9111", ref="")
     before = state(service)
-    page = upload(client, ledger="clo")
-    assert page.status_code == 409 and "검체 근거" in page.text and COMMIT not in page.text
+    for path, fields in ((PREVIEW, {}), ("/ledger/preview", {}),
+                         ("/ledger/reconcile", dict(start=str(DAY), end=str(DAY)))):
+        page = upload(client, ledger="clo", path=path, **fields)
+        assert page.status_code == 409 and "검체 근거" in page.text and COMMIT not in page.text
+        assert "엑셀에만 있는 행" not in page.text and "비교 항목 일치" not in page.text
+    closing = client.get(f"/ledger/closing?start={DAY}&end={DAY}")
+    assert "검체 근거 누락" in closing.text and "보류 1회차" in closing.text
     assert state(service) == before and not service._previews
 
 
