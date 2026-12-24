@@ -396,8 +396,13 @@ def test_missing_specimen_is_not_new_or_a_match(logged):
     with service.engine.begin() as db:
         assert db.exec_driver_sql("DELETE FROM specimens").rowcount == 1
     before = state(service)
-    page = upload(client, ledger="clo")
-    assert page.status_code == 409 and "검체 근거" in page.text and COMMIT not in page.text
+    for path, fields in ((PREVIEW, {}), ("/ledger/preview", {}),
+                         ("/ledger/reconcile", dict(start=str(DAY), end=str(DAY)))):
+        page = upload(client, ledger="clo", path=path, **fields)
+        assert page.status_code == 409 and "검체 근거" in page.text and COMMIT not in page.text
+        assert "엑셀에만 있는 행" not in page.text and "비교 항목 일치" not in page.text
+    closing = client.get(f"/ledger/closing?start={DAY}&end={DAY}")
+    assert "검체 근거 누락" in closing.text and "보류 1회차" in closing.text
     assert state(service) == before and not service._previews
 
 

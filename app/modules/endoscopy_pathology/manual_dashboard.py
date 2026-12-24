@@ -1062,7 +1062,11 @@ class ManualDashboardService:
             raise DashboardError("검사 시작일과 종료일을 빠짐없이 순서대로 입력해 주세요.", 422)
         parsed = self._read_excel(data, ledger, (start, end))
         kinds = self._ledger_kinds(ledger)
-        existing = [e for e in self._store.entries() if e.kind in kinds and start <= e.exam_date <= end]
+        # 검체가 사라진 회차를 제외하고 집계하면 '엑셀에만' 또는 양쪽 일치로 잘못 보일 수 있다.
+        entries = self._store.import_entries() if self.persistent else self._store.entries()
+        existing = [e for e in entries if e.kind in kinds and start <= e.exam_date <= end]
+        if any(e.site is None for e in existing):
+            raise DashboardError("기간 내 검체 근거가 없는 원접수가 있습니다. 마감을 보류하고 기간 마감 대조에서 원회차를 확인하세요.", 409)
         summary, _ = self._classify(parsed, existing, reconcile=True)
         held = [e for e in existing if output.exam_flags(e)]
         summary.update(start=start, end=end, ledger=ledger, label=self._config.ledgers[ledger]["label"],

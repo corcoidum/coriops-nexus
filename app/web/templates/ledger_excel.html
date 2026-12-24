@@ -87,7 +87,8 @@
         <p>검사일 {{ preview.start }} ~ {{ preview.end }} (양끝 포함) · DB {{ preview.db_total }}건 · 엑셀 비교 대상 {{ preview.excel_total }}건</p>
       </div><a class="button secondary" href="/ledger/excel">다시 대조</a></div>
       <div class="excel-card">
-      {% if preview.holds %}<p class="alert-text danger">마감 보류 {{ preview.holds }}회차 · <a href="/ledger/closing?start={{ preview.start }}&amp;end={{ preview.end }}">네 장부의 겹친 사유 확인</a></p>{% endif %}
+      {% if preview.holds %}<p class="alert-text danger">선택 장부 마감 보류 {{ preview.holds }}회차</p>{% endif %}
+      {% if auth_enabled %}<p>항목 일치만으로 마감을 확정할 수 없습니다. <a href="/ledger/closing?start={{ preview.start }}&amp;end={{ preview.end }}">네 장부의 현재 회차·버전과 겹친 사유 확인</a></p>{% endif %}
       {% if preview.incomplete %}<p class="alert-text danger" role="alert"><strong>대조 미완료</strong> · {% if not preview.excel_total %}기간 내 비교 가능한 엑셀 행이 없습니다. {% endif %}건수는 잠정치입니다. 제외·오류·중복·범위 밖·미확인 열과 시트를 원본에서 확인하고 다시 대조하세요.</p>
       {% elif not preview.db_total and not preview.excel_total %}<p class="alert-text warn">양쪽 모두 빈 기간입니다. 원접수 기록에도 접수가 없는지 확인하세요.</p>
       {% elif preview.new_total or preview.missing_total or preview.difference_total %}<p class="alert-text danger" role="alert">누락 또는 차이가 있습니다. 원접수 기록과 양쪽 장부를 확인하세요.</p>
