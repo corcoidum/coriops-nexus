@@ -87,18 +87,17 @@ def edit_case(request: Request, service: ManualDashboardService, entry_id: UUID)
 
 def _export_forms(context: dict, actor, service: ManualDashboardService) -> None:
     context["can_export"] = actor.can("excel.export")
+    # 게시 결과는 임의의 notice 쿼리로 확인할 수 없다.
+    if service.persistent and context.get("notice") in {
+            NOTICES[k] for k in ("exported", "followups_exported", "paper_exported")}:
+        context["notice"] = ""
     if not context["can_export"]:
-        context.update(exports=[], notice="" if service.persistent and context.get("notice") in
-                       {NOTICES[k] for k in ("exported", "followups_exported", "paper_exported")} else context.get("notice"))
+        context["exports"] = []
         return
     rows = context["unconfirmed"] if "unconfirmed" in context else service.unconfirmed_exports()
     own = [row for row in rows if row.actor_id == actor.staff_id]
     context.update(new_request=lambda scope: service.issue_output(actor.staff_id, scope, context),
                    scopes=service.export_scopes(), unconfirmed=own, output_reasons=REASONS)
-    if service.persistent:
-        # DB 게시 결과는 임의의 notice 쿼리로 확인할 수 없다.
-        if context.get("notice") in {NOTICES[k] for k in ("exported", "followups_exported", "paper_exported")}:
-            context["notice"] = ""
 
 
 def ledger_page(request: Request, service: ManualDashboardService, ledger: str, stage: str, kind: str,

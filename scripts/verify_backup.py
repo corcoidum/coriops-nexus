@@ -197,6 +197,7 @@ def main() -> int:
                       access_chain_ok=True, supplement_audit_ok=True, recovery_rollback_ok=True, wrong_anchor_rejected=True,
                       export_rows=baseline["tables"]["ledger_exports"][0],
                       access_rows=json.loads(anchor)["count"], legacy_export_preserved=True, external_anchor="MATCH",
+                      restored_output_without_file_held=True,
                       recovery_point_utc=cutoff, backup_seconds=backup_seconds, restore_seconds=restore_seconds,
                       restore_and_verify_seconds=verified_seconds, recovery="HOLD_EXCEL")
         result.update(role_checks=True, encrypted=True, wrong_key_rejected=True, tamper_rejected=True, nonempty_target_rejected=True,

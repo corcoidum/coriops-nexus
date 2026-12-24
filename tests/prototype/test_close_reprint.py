@@ -1,0 +1,176 @@
+"""2C. 사전에 정한 합성 원행과 두 직원의 응답·파일·독립 SQL을 비교한다."""
+
+from datetime import timedelta
+from hashlib import sha256
+import re
+from uuid import uuid4
+
+from openpyxl import load_workbook
+import pytest
+
+from app.main import create_app
+from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
+from app.modules.endoscopy_pathology.ledger_db import PostgresStore
+from ledger_helpers import import_token
+import test_auth_access_log as auth
+import test_corrections as corrections
+import test_excel_safety as excel
+import test_intake_handoff as intake
+
+
+engine, clean, clock, parts, logged = auth.engine, auth.clean, auth.clock, auth.parts, intake.logged
+send = intake.send
+DAY = excel.DAY
+
+
+def output_form(client, ledger="clo"):
+    html = client.get("/ledger/excel").text
+    forms = re.findall(r'<form action="/ledger/export".*?</form>', html, re.S)
+    form, = [f for f in forms if f'name="ledger" value="{ledger}"' in f]
+    return dict(re.findall(r'name="(request_id|ledger|reviewed_id)" value="([^"]+)"', form))
+
+
+def test_staff_shift_source_file_sql_and_changed_tab(logged, tmp_path, clock):
+    a, service = logged
+    source = ("T-9911", "합성대조", "F", "+")
+    preview = excel.upload(a, excel.book(source[0], ledger="clo"), "clo")
+    ref = preview.context["preview"]["reference"]
+    form = dict(token=import_token(preview))
+    assert send(a, excel.COMMIT, form).status_code == 200
+    assert send(a, excel.COMMIT, form).status_code == 410
+    with service.engine.connect() as db:
+        db.exec_driver_sql("SET TRANSACTION READ ONLY")
+        saved = db.exec_driver_sql("""
+            SELECT e.id, p.chart_no,p.name,e.sex,r.result_code,f.targets,a.detail_count
+            FROM exams e JOIN patients p ON e.patient_id=p.id JOIN exam_results r ON r.exam_id=e.id
+            JOIN form_events f ON f.result_id=e.import_batch_id
+            JOIN access_logs a ON a.outcome='IMPORTED:'||e.import_batch_id::text
+             AND a.actor_id=f.actor_id AND a.subject_ref=e.patient_id::text AND a.action='IMPORT'
+        """).one()
+        assert tuple(saved[1:5]) == source and saved.detail_count == 1
+        assert saved.targets == [dict(key=str(saved.id), kind="CLO", sheet="시트 1", row=2, version=0)]
+    lookup = "/ledger/import/lookup"
+    export = "/ledger/export"
+    check = "/ledger/output-check"
+    other = ManualDashboardService(clock=clock, store=PostgresStore(service.engine), export_dir=tmp_path)
+    with auth.client_for(create_app(other, auth=a.app.state.auth)) as b:
+        auth.login(b, "secondshift")
+        page = send(b, lookup, dict(reference=ref))
+        assert "성공 감사 일치" in page.text and f"/clo?selected_id={saved.id}" in page.text
+        assert "확인 불가" in send(b, lookup, dict(reference="0" * 12)).text
+        first, competing = output_form(a), output_form(b)
+        assert send(b, export, first).status_code == 409
+        assert send(a, export, dict(first, ledger="tissue")).status_code in (409, 422)
+        results = intake.race(export, (a, first), (b, competing))
+        assert sorted(r.status_code for r in results) == [303, 409]
+        original, = service._store.exports()
+        path, = tmp_path.glob("*.xlsx")
+        assert tuple(load_workbook(path).active.values)[1][1:] == source
+        assert "실제 파일 내용 일치" in send(b, check, dict(output_id=str(original.id))).text
+        clock.moment += timedelta(seconds=2)
+        retry = output_form(a)
+        assert send(a, export, retry).status_code == 409
+        assert send(a, export, dict(retry, reason="HANDOVER")).status_code == 303
+        copies = list(tmp_path.glob("*.xlsx"))
+        assert len(copies) == 2
+        with service.engine.connect() as db:
+            db.exec_driver_sql("SET TRANSACTION READ ONLY")
+            proof = db.exec_driver_sql("""
+              SELECT targets FROM form_events WHERE operation='OUTPUT' AND phase='DONE'
+              AND targets->>'reason'='HANDOVER'
+            """).scalar_one()
+        assert proof["prior"] == str(original.id) and proof["printed"] == [[str(saved.id), 0, []]]
+        assert proof["file"] == sha256((tmp_path / proof["name"]).read_bytes()).hexdigest()
+        before = a.get("/ledger/closing").context["key"]
+        stale = output_form(a)
+        stop = f"/corrections/exam/{saved.id}"
+        assert send(b, stop, corrections.form(b, stop)).status_code == 303
+        assert send(a, export, dict(stale, reason="UPDATED")).status_code == 409
+        current = a.get(f"/ledger/closing?prior={before}")
+        assert "변경 감지" in current.text and "보류 1회차" in current.text
+        assert current.context["rows"][0]["flags"] == ["CORRECTION"]
+        assert a.get("/ledger/closing?q=hidden").status_code == 422
+        assert "미결" in send(a, lookup, dict(reference=ref)).text
+        assert "엑셀을 저장했습니다" not in a.get("/ledger/excel?notice=exported").text
+    auth.make_staff(a.app.state.auth, "nurseshift", ["NURSE"])
+    with auth.client_for(a.app) as nurse:
+        auth.login(nurse, "nurseshift")
+        for path, data in [(lookup, dict(reference=ref)), (check, dict(output_id=str(original.id)))]:
+            response = send(nurse, path, data)
+            assert response.status_code == 403 and str(saved.id) not in response.text and ref not in response.text
+
+
+@pytest.mark.parametrize("damage", ["file", "missing", "orphan", "audit", "wrong-version"])
+def test_output_fails_closed_after_restart(logged, clock, tmp_path, damage):
+    a, service = logged
+    key = service.register("CLO", "T-9900", "합성대조", DAY)
+    form = output_form(a)
+    path = "/ledger/export"
+    if damage == "orphan":
+        (tmp_path / "CLO대장_20261105_090000.xlsx").write_bytes(b"SYNTHETIC")
+    elif damage == "wrong-version":
+        service.receive(key, "", "+", "")
+    else:
+        assert send(a, path, form).status_code == 303
+        original, = service._store.exports()
+        file = tmp_path / original.file_name
+        if damage == "file":
+            file.write_bytes(b"SYNTHETIC_CHANGED")
+        elif damage == "missing":
+            file.rename(tmp_path / "preserved.xlsx")
+        else:
+            a.app.state.access_log.record(actor_id=original.actor_id, actor_label="firstshift", client_ip="local",
+                                         action="EXPORT", target_type="excel_export", subjects=[str(uuid4())],
+                                         detail_count=1, outcome=f"PREPARED:{original.id}")
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    clock.moment += timedelta(seconds=5)
+    reopened = ManualDashboardService(clock=clock, store=PostgresStore(service.engine), export_dir=tmp_path)
+    with auth.client_for(create_app(reopened, auth=a.app.state.auth)) as b:
+        auth.login(b, "firstshift")
+        if damage not in ("orphan", "wrong-version"):
+            form = dict(output_form(b), reason="CHECK", reviewed_id=str(original.id))
+        assert send(b, path, form).status_code == 409
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+def test_lab_collision_both_sides_without_disclosing_other_id(logged):
+    a, service = logged
+    first, second = uuid4(), uuid4()
+    for key, chart in ((first, "T-9922"), (second, "T-9923")):
+        assert auth.lab_intake(a, auth.csrf(a), chart_no=chart, intake_id=str(key)).status_code == 303
+    with service.engine.begin() as db:
+        db.exec_driver_sql("UPDATE lab_cases SET report_ref='TEST-LAB-0101' WHERE id=%s", (first,))
+    auth.source_order(service.engine, second, chart="T-9923")
+    lab = a.app.state.lab_service
+    for key, other in ((first, second), (second, first)):
+        assert lab.case(key).order_state == "MISMATCH"
+        detail = a.get(f"/corrections/lab/{key}").text
+        assert "원의뢰 불일치" in detail and str(other) not in detail
+    assert a.get("/ledger/closing").context["held"] == 2
+
+
+def test_handoff_symbols_and_multilingual_letters(logged):
+    a, service = logged
+    service.register("BIOPSY", "T-9944", "합성인계", DAY, procedure_type="colon", specimen_count="2")
+    form = intake.handoff(a)
+    for name in ("…", "★+!", "👤", "１２３・", "⁕\u0301"):
+        assert send(a, intake.HANDOFF, dict(form, receiver_name=name)).status_code == 422
+    assert not service._store.handoffs()
+    assert send(a, intake.HANDOFF, dict(form, registered_by="合成", handed_by="합성नमस्ते",
+                                       receiver_name="테스트É")).status_code == 303
+
+
+def test_closing_preserves_overlapping_critical_hold_and_correction(logged):
+    a, service = logged
+    key, path = corrections.lab(a)
+    assert auth.lab_result(a, auth.csrf(a), key).status_code == 303
+    case = f"/lab/cases/{key}/"
+    assert send(a, case + "mark-critical", dict(version=2, critical_items="AST")).status_code == 303
+    assert send(a, case + "hold", dict(version=3, reason="CORRECTION", confirmed="1")).status_code == 303
+    assert send(a, path, corrections.form(a, path)).status_code == 303
+    before = a.get("/ledger/closing")
+    assert set(before.context["rows"][0]["flags"]) == {"CRITICAL", "HOLD", "CORRECTION"}
+    assert send(a, case + "report-critical", dict(version=5, reported_items="AST")).status_code == 303
+    now = a.get(f"/ledger/closing?prior={before.context['key']}")
+    assert set(now.context["rows"][0]["flags"]) == {"HOLD", "CORRECTION"}
+    assert "변경 감지" in now.text and "위급 미보고" in now.text

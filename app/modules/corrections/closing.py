@@ -68,4 +68,4 @@ def snapshot(service, actor, start, end, audit, prior=None):
                                     targets=dict(period=[start, end], rows=rows))
     audit(subjects, str(key))
     return dict(start=start, end=end, rows=rows, before=before, key=key, checked=item["created_at"],
-                    held=sum(bool(row["flags"]) for row in rows), labels=LABELS, kinds=KINDS, paths=PATHS)
+                held=sum(bool(row["flags"]) for row in rows), labels=LABELS, kinds=KINDS, paths=PATHS)

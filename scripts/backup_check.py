@@ -5,10 +5,13 @@ from hashlib import sha256
 import json
 import os
 import sys
+from tempfile import TemporaryDirectory
 
 from sqlalchemy import create_engine
 
+from app.kernel.web import UserError
 from app.modules.endoscopy_pathology.ledger_db import PostgresStore
+from app.modules.endoscopy_pathology.output_control import proof
 from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
 from app.modules.screening_lab.dashboard import LabDashboardService
 from app.modules.screening_lab.store import PostgresLabStore
@@ -259,6 +262,21 @@ def main():
             print(json.dumps(snapshot(db)))
     elif mode == "app" and os.environ.get("PGUSER") == "nexus_app":
         check_rows(app_rows(engine))
+        # DB 백업에는 실제 게시 파일이 없다. 과거 성공 이력만으로 사본을 다시 만들지 않는다.
+        with TemporaryDirectory() as folder:
+            service = ManualDashboardService(clock=FixedClock(), store=PostgresStore(engine), export_dir=folder)
+            record, = [item for item in service._store.exports() if item.publication == "PUBLISHED"]
+            evidence = service.output_lookup(record.id)
+            if not evidence or evidence["matches"] or len(evidence["rows"]) != 2:
+                raise ValueError("RESTORED_OUTPUT_EVIDENCE_MISMATCH")
+            with engine.connect() as db:
+                try:
+                    proof(db, record, service._export_folder())
+                except UserError as error:
+                    if error.status_code != 409:
+                        raise
+                else:
+                    raise ValueError("MISSING_OUTPUT_NOT_HELD")
         print("APP_CHECK_OK")
     else:
         raise SystemExit("SYNTHETIC_RESTORE_APP_REQUIRED")
