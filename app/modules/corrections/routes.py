@@ -9,6 +9,7 @@ from fastapi.responses import RedirectResponse
 from app.kernel.form_requests import submitted_fields
 from app.kernel.web import UserError, audit, check_csrf, render, require
 from app.modules.screening_lab.dashboard import KST
+from .closing import snapshot
 from .service import ACTIONS, EVIDENCE, KINDS, REASONS, actions
 
 
@@ -19,6 +20,26 @@ LABELS = dict(kinds=KINDS, actions=ACTIONS, reasons=REASONS, evidence=EVIDENCE, 
 
 def permission(domain):
     return "lab.critical_mark" if domain == "lab" else "ledger.result"
+
+
+@router.get("/ledger/closing")
+def closing(request: Request, start: str = "", end: str = "", prior: UUID | None = None):
+    from app.modules.endoscopy_pathology.manual_dashboard import form_date
+
+    actor = require(request, "ledger.view")
+    service = request.app.state.corrections
+    today = service.forms.clock.now().astimezone(KST).date().isoformat()
+    if not start and not end:
+        start = end = today
+    if set(request.query_params) - {"start", "end", "prior"} or any(
+            len(request.query_params.getlist(k)) > 1 for k in request.query_params):
+        raise UserError("검색 조건 없이 기간 전체를 대조하세요.", 422)
+    for day in (start, end):
+        if not form_date(day) or form_date(day).isoformat() != day:
+            raise UserError("시작일과 종료일을 확인하세요.", 422)
+    data = snapshot(service, actor, start, end,
+                    lambda subjects, key: audit(request, "LIST", "closing", subjects, outcome=key), prior)
+    return render(request, "closing.html", dict(data, kst=KST))
 
 
 @router.get("/corrections")

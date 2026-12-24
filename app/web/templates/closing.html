@@ -1,0 +1,25 @@
+{% extends "ledger_base.html" %}
+{% block crumb %}마감 대조{% endblock %}
+{% macro records(items) %}
+<div class="table-scroll"><table><thead><tr><th>시행·접수일</th><th>장부</th><th>원회차 재조회</th><th>조회 버전</th><th>확인할 근거</th></tr></thead>
+<tbody>{% for row in items %}<tr><td>{{ row.day }}</td><td>{{ kinds[row.kind] }}</td>
+<td><a href="{{ paths[row.kind] }}?selected_id={{ row.key }}">{{ row.key }}</a></td><td>v{{ row.version }}</td>
+<td>{% for flag in row.flags %}<strong class="alert-text danger">{{ labels[flag] }}</strong> {% else %}별도 보류 표시 없음{% endfor %}</td></tr>
+{% else %}<tr><td colspan="5">조회된 원회차 없음 · 독립 원접수와 대조하세요.</td></tr>{% endfor %}</tbody></table></div>
+{% endmacro %}
+{% block content %}
+<section class="panel detail-body">
+<h1>기간 마감 대조 · 네 장부 전체</h1>
+<form action="/ledger/closing" class="due-range" method="get">
+<label>시작일 <input type="date" name="start" value="{{ start }}" required></label>
+<label>종료일 <input type="date" name="end" value="{{ end }}" required></label>
+<button class="button primary">전체 재조회</button></form>
+<p>현재 조회 {{ checked.astimezone(kst).strftime('%Y-%m-%d %H:%M:%S') }} KST · {{ rows|length }}회차 · 보류 {{ held }}회차</p>
+<p role="alert" class="notice">{% if held %}마감 보류 · {% endif %}자동 마감·승인 없음. 기존 엑셀·실물·독립 원접수와 대조하고 미확인 시 마감을 보류하세요. 위급 보고는 계속하세요.</p>
+<p>교대 시 기간·대조 번호·원회차·버전·겹친 사유·담당자와 다음 조치를 수기 인계하세요. 같은 번호로 조회해 변경 여부를 확인하세요.</p>
+<a class="text-link" href="/ledger/closing?prior={{ key }}">대조 번호 {{ key }}로 이전·현재 비교</a>
+{% if before %}<h2>이전 조회 {{ before.created_at.astimezone(kst).strftime('%Y-%m-%d %H:%M:%S') }} KST · {{ before.request_id }}</h2>
+<p>{{ "변경 감지 · 이전 근거 사용 중지" if before.targets.rows != rows else "조회한 회차·버전·사유 동일" }}</p>{{ records(before.targets.rows) }}{% endif %}
+<h2>현재 조회 근거</h2>{{ records(rows) }}
+</section>
+{% endblock %}
