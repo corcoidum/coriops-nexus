@@ -20,7 +20,8 @@ from app.kernel.web import SESSION_COOKIE, UserError, audit, current_actor, chec
 from .excel_io import PAPER_FORMS
 from .output_control import REASONS
 from .ledger_model import KINDS, KST, PROCEDURE_LABELS, STAGE_LABELS
-from .manual_dashboard import DashboardError, ExportAudit, ManualDashboardService, form_date, parse_sex_age
+from .manual_dashboard import (ConfirmationLimit, DashboardError, ExportAudit, ManualDashboardService,
+                               form_date, parse_sex_age)
 
 
 router = APIRouter()
@@ -412,10 +413,19 @@ def import_review(request: Request, service: Service, form: ImportForm):
 @router.post("/ledger/import/commit", dependencies=[Csrf])
 def import_commit(request: Request, service: Service, form: ImportForm):
     with excel_errors():
-        with service.confirming_import(*form, actor=current_actor(request).staff_id) as (count, subjects, batch_id):
-            audit(request, "IMPORT", "excel_commit", subjects=subjects, count=count, outcome=f"IMPORTED:{batch_id}")
-            reference = batch_id.hex[:12]
+        try:
+            with service.confirming_import(*form, actor=current_actor(request).staff_id) as (count, subjects, batch_id):
+                audit(request, "IMPORT", "excel_commit", subjects=subjects, count=count, outcome=f"IMPORTED:{batch_id}")
+                reference = batch_id.hex[:12]
+                _recheck(request)
+        except ConfirmationLimit as error:
+            # 한도 거부 후 다른 탭에서 이미 사용한 폼이나 권한이 사라진 세션은 제외한다.
             _recheck(request)
+            preview = service.preview(*form)
+            return render(request, "manual_error.html", {
+                "message": error.message, "status_code": 409, "review_token": form[0],
+                "reference": preview["reference"],
+            }, status_code=409)
         # COMMIT 반환 후 같은 POST에만 응답한다. URL·세션 공용 알림으로 다른 탭에 전달하지 않는다.
         try:
             _recheck(request)

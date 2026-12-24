@@ -73,6 +73,10 @@ class DashboardError(UserError):
     """장부 업무 오류. 화면 처리는 커널 UserError와 같다."""
 
 
+class ConfirmationLimit(DashboardError):
+    """본인 폼을 예약하기 전 동시 한도에서만 거부됐다."""
+
+
 @dataclass(frozen=True)
 class DashboardPolicy:
     result_delay_business_days: int
@@ -1182,7 +1186,7 @@ class ManualDashboardService:
             preview = self._owned_preview(key, owner)
             # DB 연결을 대기열로 쓰지 않는다. 로그인·다른 업무의 풀 여유를 남긴다.
             if len(self._confirming) >= self._config.maximum_confirmations:
-                raise DashboardError("다른 가져오기 처리 중입니다. 동시 한도 초과로 이번 확정은 시작하지 않았습니다. 잠시 후 같은 폼을 다시 보기로 확인하세요.", 409)
+                raise ConfirmationLimit("다른 가져오기 처리 중입니다. 동시 한도 초과로 이번 확정은 시작하지 않았습니다. 잠시 후 같은 폼을 다시 보기로 확인하세요.", 409)
             self._confirming.add(key)
         committing = retryable = False
         try:

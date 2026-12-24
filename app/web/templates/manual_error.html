@@ -2,7 +2,7 @@
 <html lang="ko">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>입력 확인 · CoriOps Nexus</title><link rel="stylesheet" href="/static/dashboard.css"></head>
 <body><main class="error-page"><span class="eyebrow">CORIOPS NEXUS · {{ "DB 저장" if request.app.state.auth else "합성 시연" }}</span>
-<h1>{% if request.url.path.startswith('/ledger/import/') and status_code == 500 %}처리 결과 확인 불가 · 재전송 중지{% elif request.state.import_unverified %}확정 응답 확인 불가 · 재입력 중지{% elif request.url.path.startswith('/corrections/') %}처리 중지 · 미결 이력 확인{% elif request.state.lab_failure == 500 %}종결 중지 · 저장 여부 확인 필요{% else %}입력을 확인해 주세요{% endif %}</h1>
+<h1>{% if review_token %}동시 한도 초과 · 이번 확정은 시작 전입니다{% elif request.url.path.startswith('/ledger/import/') and status_code == 500 %}처리 결과 확인 불가 · 재전송 중지{% elif request.state.import_unverified %}확정 응답 확인 불가 · 재입력 중지{% elif request.url.path.startswith('/corrections/') %}처리 중지 · 미결 이력 확인{% elif request.state.lab_failure == 500 %}종결 중지 · 저장 여부 확인 필요{% else %}입력을 확인해 주세요{% endif %}</h1>
 {% if request.url.path.startswith("/corrections/") and status_code in (401, 403) %}
 <p>로그인과 처리 권한, 화면의 유효 여부를 담당자와 확인하세요.</p>
 {% else %}<p>{{ message }}</p>{% endif %}
@@ -15,6 +15,14 @@
 <a class="button primary" href="{{ request.state.correction_path }}">같은 원접수의 미결·이력 재조회</a>
 {% endif %}
 {% elif request.url.path.startswith("/ledger/import/") or request.url.path in ("/ledger/excel", "/ledger/preview", "/ledger/reconcile") %}
+{% if review_token %}
+<p>대조 번호 {{ reference }} · 같은 세션에서 원행을 다시 확인합니다. 다시 보기만으로 저장되지 않습니다.</p>
+<form method="post" action="/ledger/import/review" autocomplete="off">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="token" value="{{ review_token }}">
+  <button class="button primary" type="submit">같은 폼 다시 보기</button>
+</form>
+{% endif %}
 {% include "excel_recovery.html" %}
 <a class="button primary" href="/ledger/excel">본인 세션에서 다시 대조</a>
 {% if status_code in (413, 422) %}<p>입력 형식과 크기를 확인하세요. 원본은 그대로 보존하고 별도 사본만 수정하세요.</p>{% endif %}
