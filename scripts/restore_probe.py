@@ -387,6 +387,15 @@ def open_copy(context):
             saved(new_intake(a, "N2", "T-4A91", keys["N2"], report_ref=""))  # 유실 UUID에 다른 차트가 들어간다.
             with browser_for(host, context["cookies"]["leaver"]) as left:  # 원본에서는 사용을 중지한 계정이다.
                 assert left.get("/lab").status_code == 200
+    # 응답 코드나 화면이 아니라 저장된 행으로 판정한다. 목록 응답은 200이어도 잘릴 수 있다.
+    wanted = {"P1": True, "P2": False, "R6": context["hazards"]}
+    with owner.connect() as db:
+        closed = dict(db.execute(text("SELECT id::text, checked_at IS NOT NULL FROM lab_cases WHERE id::text = ANY(:ids)"),
+                                 {"ids": [keys[tail] for tail in wanted]}).tuples().all())
+        charts = db.scalars(text("SELECT p.chart_no FROM lab_cases l JOIN patients p ON p.id=l.patient_id WHERE l.id=:id"),
+                            {"id": keys["N2"]}).all()
+    assert closed == {keys[tail]: value for tail, value in wanted.items()}
+    assert charts == (["T-4A91"] if context["hazards"] else [])
     return {}
 
 

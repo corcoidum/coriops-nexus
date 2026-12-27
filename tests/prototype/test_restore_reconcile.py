@@ -2,6 +2,8 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from io import StringIO
+import json
 
 import pytest
 from sqlalchemy import text
@@ -135,6 +137,36 @@ def test_unproven_coverage_is_never_reported_as_no_difference(change, gap):
     found = judge(value, copy)
     assert gap in found["coverage"]["gaps"] and not found["coverage"]["complete"]
     assert "COVERAGE_UNKNOWN" in found["reasons"]
+
+
+@pytest.mark.parametrize("cut", ["orders", "intakes", "state"])
+def test_list_cut_before_its_last_receipts_is_never_no_pending(cut):
+    """86회차 가운데 뒤쪽 회차가 근거에서 빠져도 사본의 전체 회차 집합과 비교해 드러난다."""
+    keys = [f"00000000-0000-4000-8000-{number:012}" for number in range(86)]
+    copy = copy_of()
+    copy["receipts"] = {key: case(report_ref=f"TEST-LAB-{key[-3:]}") for key in keys}
+    copy["receipts"][keys[-1]].update(hold=["CORRECTION", 4], unreported=True)
+    copy.update(orders={key: dict({name: row[name] for name in restore_reconcile.FIELDS}, id=key)
+                        for key, row in copy["receipts"].items()},
+                audited=dict(lab_entry=86, lab_hold=1), links=[["EXACT", keys[-1]]])
+    value = evidence_for(copy)
+    whole = judge(value, copy)
+    assert whole["findings"] == [] and set(whole["receipts"]) == set(keys)
+    if cut == "state":
+        value["state"]["receipts"] = {key: value["state"]["receipts"][key] for key in keys[:60]}
+    else:
+        value[cut] = value[cut][:60]
+    found = judge(value, copy)
+    assert {row["id"] for row in found["findings"] if row["code"] == "ONLY_IN_COPY"} == set(keys[60:])
+    assert found["receipts"][keys[-1]]["pending"] == ["CRITICAL_UNREPORTED", "HOLD"]
+    assert "RECEIPTS_PENDING" in found["reasons"] and set(found["receipts"]) == set(keys)
+
+
+def test_evidence_cut_in_the_middle_is_refused(monkeypatch, capsys):
+    monkeypatch.setattr("sys.stdin", StringIO(json.dumps(evidence_for(copy_of()))[:-40]))
+    assert restore_reconcile.main() == 1
+    printed = capsys.readouterr()
+    assert printed.out == "" and printed.err == "HOLD_EXCEL: INVALID_EVIDENCE\n"
 
 
 def test_missing_uuid_lists_candidates_and_never_links():
