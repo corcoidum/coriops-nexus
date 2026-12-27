@@ -7,11 +7,13 @@ import json
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 from app.kernel.access_log import AccessLogger
 from app.kernel.database import transaction
 from scripts import restore_reconcile
 from scripts.prepare_db import SchemaStop, prepare
+from scripts.restore_gate import decide, install
 from scripts.restore_reconcile import NOT_COMPARED, UNKNOWN, read_copy, reconcile, review_state
 from scripts.restore_seal import RestoreStop, access_rules, check_copy, require_target, seal_faults
 import test_auth_access_log as auth
@@ -38,7 +40,7 @@ def copy_of(**receipts):
     """같은 차트·같은 날의 두 회차. 접수번호만 다르다."""
     rows = {A: case(report_ref="TEST-LAB-A", **receipts.get("a", {})), B: case(report_ref="TEST-LAB-B", **receipts.get("b", {}))}
     held = [row for row in rows.values() if row["hold"]]
-    return dict(receipts=rows, accounts={}, sessions={}, tasks="-", sequence=9, chain_ok=True,
+    return dict(receipts=rows, schema="0011_lab_hold_guard", tail="0" * 64, accounts={}, sessions={}, tasks="-", sequence=9, chain_ok=True,
                 orders={key: dict({name: row[name] for name in restore_reconcile.FIELDS}, id=key) for key, row in rows.items()},
                 audited=dict(lab_entry=2, lab_check=sum(row["closed"] for row in rows.values()), lab_hold=len(held)),
                 links=[["EXACT", key] for key, row in rows.items() if row["hold"]])
@@ -294,9 +296,130 @@ def test_version_without_the_tables_is_unknown_not_zero():
     assert UNKNOWN in found["coverage"]["gaps"] and found["findings"] == []
 
 
+def test_ledger_holds_stay_pending_when_the_version_could_not_record_them():
+    """사라진 보류(HOLD_MISSING)와 구분한다. 기준표도 같은 버전이면 서로 충돌로 보지 않는다."""
+    copy = copy_of(a=dict(hold=UNKNOWN, correction=UNKNOWN), b=dict(hold=UNKNOWN, correction=UNKNOWN))
+    copy.update(orders=None, links=[], audited=dict(lab_entry=2))
+    value = evidence_for(copy_of())
+    value["state"] = dict(copy, at=at(13))
+    value["stops"] = [dict(id=A, reason="CORRECTION", seq=3, at=at(9))]
+    value["window"]["final_sequence"] = 3
+    found = judge(value, copy)
+    assert codes(found) == {("HOLD_NOT_RECORDED", A)} and found["coverage"]["gaps"] == [UNKNOWN]
+    assert found["receipts"] == {A: row("HOLD", findings=["HOLD_NOT_RECORDED"], held=["STOP_LEDGER"]), B: row()}
+    assert decide(value, found, found)["closable"] == {A: False, B: True}
+
+
+def test_hold_written_after_the_outage_is_not_a_conflict_with_the_baseline():
+    copy = copy_of()
+    value = evidence_for(copy)
+    value["stops"] = [dict(id=A, reason="CORRECTION", seq=3, at=at(13))]
+    value["window"]["final_sequence"] = 3
+    found = judge(value, copy)
+    assert codes(found) == {("HOLD_MISSING", A)} and found["coverage"]["complete"]
+
+
+# ---------- 작업본의 관문
+
+def lost_receipt(**changes):
+    """원본의 C가 사본에 없다. 원의뢰와 접수번호는 없고 원접수에 이름이 있다."""
+    copy = copy_of()
+    value = evidence_for(copy)
+    fields = {name: case()[name] for name in restore_reconcile.FIELDS}
+    value["intakes"].append({**fields, "id": C, "seq": 3, "at": at(11), "patient_name": "테스트혈액", **changes})
+    value["window"]["final_sequence"] = 3
+    value["state"]["receipts"][C] = case()
+    value["state"]["audited"]["lab_entry"] = 3
+    value["state"]["sequence"] = value["audit"]["count"] = 10
+    return value, copy
+
+
+def test_gate_lists_come_from_the_same_comparison():
+    value, copy = lost_receipt()
+    found = judge(value, copy)
+    decision = decide(value, found, found)
+    assert decision["closable"] == {A: True, B: True, C: False} and decision["unconfirmed"] == 0
+    assert [item["id"] for item in decision["supplement"]] == [C]
+
+
+@pytest.mark.parametrize("change", [
+    lambda row: row.pop("patient_name"), lambda row: row.update(patient_name=""),
+])
+def test_chart_date_and_kind_alone_never_allow_a_supplement(change):
+    value, copy = lost_receipt()
+    change(value["intakes"][-1])
+    if value["intakes"][-1].get("patient_name") == "":
+        with pytest.raises(RestoreStop, match="^INVALID_EVIDENCE$"):
+            judge(value, copy)
+        return
+    found = judge(value, copy)
+    decision = decide(value, found, found)
+    assert decision["supplement"] == [] and decision["unconfirmed"] == 1 and decision["closable"][C] is False
+
+
+def test_receipt_that_differs_from_the_baseline_or_was_never_saved_is_not_supplemented():
+    value, copy = lost_receipt(chart_no="T-4A77")
+    found = judge(value, copy)
+    assert decide(value, found, found)["supplement"] == []
+    value, copy = lost_receipt(at=at(13))  # 장애 중 종이로만 받은 접수는 유실이 아니라 새 업무다.
+    del value["state"]["receipts"][C]
+    value["state"]["audited"]["lab_entry"] = 2
+    found = judge(value, copy)
+    decision = decide(value, found, found)
+    assert decision["supplement"] == [] and decision["unconfirmed"] == 1
+
+
+@pytest.mark.parametrize("change", [
+    lambda report: report["receipts"].pop(A), lambda report: report["receipts"].clear(),
+    lambda report: report["receipts"][A].update(pending=[]), lambda report: report["findings"].pop(),
+    lambda report: report["source"].update(copy="0" * 64), lambda report: report.clear(),
+])
+def test_edited_or_foreign_report_is_refused(change):
+    copy = copy_of(a=dict(unreported=True))
+    value = evidence_for(copy)
+    value["state"]["receipts"][B]["closed"] = True
+    value["state"]["audited"]["lab_check"] = 1
+    found = judge(value, copy)
+    report = deepcopy(found)
+    change(report)
+    with pytest.raises(RestoreStop, match="^RESTORE_REPORT_MISMATCH$"):
+        decide(value, report, found)
+    # 회차 목록이 같아도 다른 사본에서 나온 결과면 지문이 다르다.
+    other = judge(value, dict(copy, tail="1" * 64))
+    assert other["receipts"] == found["receipts"]
+    with pytest.raises(RestoreStop, match="^RESTORE_REPORT_MISMATCH$"):
+        decide(value, other, found)
+
+
+@pytest.mark.parametrize("change", [
+    lambda v: v.update(state=None), lambda v: v.update(audit=None), lambda v: v.update(orders=None),
+    lambda v: v.update(stops=None), lambda v: v["window"].update(final_sequence=9),
+    lambda v: v["window"].update(outage_at=at(9)), lambda v: v["intakes"][0].update(id=None),
+    lambda v: v["intakes"].append(dict(v["intakes"][0], id=None, chart_no="T-4A55", report_ref="", seq=3)),
+    lambda v: v["state"]["receipts"][A].update(hold=["CORRECTION", 4]),
+    lambda v: v["state"]["audited"].update(lab_check=1),
+])
+def test_insufficient_evidence_never_opens_a_work_copy(change):
+    copy = copy_of()
+    value = evidence_for(copy)
+    change(value)
+    found = judge(value, copy)
+    with pytest.raises(RestoreStop, match="^RESTORE_EVIDENCE_INSUFFICIENT$"):
+        decide(value, found, found)
+
+
+def test_unattributed_audit_gap_in_the_copy_never_opens_a_work_copy():
+    copy = copy_of()
+    value = evidence_for(copy)
+    copy["audited"]["lab_hold"] = 1
+    found = judge(value, copy)
+    with pytest.raises(RestoreStop, match="^RESTORE_EVIDENCE_INSUFFICIENT$"):
+        decide(value, found, found)
+
+
 @pytest.mark.parametrize("change", [
     lambda row: row.update(chart_no="4A01"), lambda row: row.update(kind="OTHER"), lambda row: row.pop("report_ref"),
-    lambda row: row.update(patient_name="합성이름"), lambda row: row.update(id="not-a-uuid"), lambda row: row.update(date="11-05"),
+    lambda row: row.update(patient_name="이름"), lambda row: row.update(note="합성"), lambda row: row.update(id="not-a-uuid"), lambda row: row.update(date="11-05"),
 ])
 def test_unusable_evidence_stops_instead_of_being_skipped(change):
     copy = copy_of()
@@ -399,6 +522,43 @@ def test_wrong_hold_audit_is_reported_on_its_receipt(logged, link):
             undo.rollback()
     rows = [row for row in judge(evidence_for(copy), copy)["findings"] if row["code"] == "AUDIT_LINK_MISMATCH"]
     assert [(row["id"], row["link"]) for row in rows] == [(wanted, link)]
+
+
+def test_installed_gate_allows_only_confirmed_receipts(logged):
+    client, service = logged
+    first, second = guard.pair(client, service)
+    exam = intake.intake(client, "STOOL", "T-9117")
+    assert intake.send(client, intake.REGISTER, exam).status_code == 303
+    with service.engine.connect() as db, db.begin() as undo:
+        exam_id = db.scalar(text("SELECT id FROM exams"))
+        named = dict(id=C, chart_no="T-L0101", patient_name="테스트혈액", date="2026-11-05", report_ref="", exam_kinds=["일반검진6종"])
+        decision = dict(closable={str(first): False, str(second): True, str(exam_id): False, C: False}, supplement=[named], unconfirmed=0)
+        with pytest.raises(RestoreStop, match="^GATE_COUNT_MISMATCH$"), db.begin_nested():
+            install(db, dict(decision, closable={str(second): True, str(exam_id): False, C: False}))
+        assert install(db, decision) == dict(closable=1, blocked=3, supplement=1, unconfirmed=0)
+
+        def stops(code, sql, **values):
+            with pytest.raises(DBAPIError) as error, db.begin_nested():
+                db.execute(text(sql), values)
+            assert error.value.orig.diag.message_primary == code and error.value.orig.diag.message_detail is None
+
+        close = "UPDATE lab_cases SET checked_at=now(), checked_by='direct' WHERE id=:id"
+        copied = """INSERT INTO lab_cases SELECT (jsonb_populate_record(l, CAST(:new AS jsonb))).* FROM lab_cases l WHERE l.id=:id"""
+        plain = dict(id=C, report_ref="", version=1)
+        stops("RESTORE_CLOSE_BLOCKED", close, id=first)
+        stops("RESTORE_CLOSE_BLOCKED", """INSERT INTO exam_results (id, exam_id, result_code, findings, sydney, review_codes,
+            created_at, updated_at) VALUES (gen_random_uuid(), :id, 'X', '[]', '[]', '[]', now(), now())""", id=exam_id)
+        for wrong in (dict(id=A), dict(received_date="2026-11-04"), dict(report_ref="TEST-LAB-X"), dict(exam_kinds=["기타"]),
+                      dict(checked_at="2026-11-05T09:00:00+09:00")):
+            stops("RESTORE_INTAKE_BLOCKED", copied, id=second, new=json.dumps({**plain, **wrong}))
+        with db.begin_nested() as renamed:  # 이름만 다른 같은 차트
+            db.execute(text("UPDATE patients SET name='테스트다른이' WHERE chart_no='T-L0101'"))
+            stops("RESTORE_INTAKE_BLOCKED", copied, id=second, new=json.dumps(plain))
+            renamed.rollback()
+        assert db.execute(text(copied), dict(id=second, new=json.dumps(plain))).rowcount == 1
+        stops("RESTORE_CLOSE_BLOCKED", close, id=C)
+        assert db.execute(text(close), dict(id=second)).rowcount == 1
+        undo.rollback()
 
 
 def everything(db):

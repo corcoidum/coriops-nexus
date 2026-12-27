@@ -1,4 +1,4 @@
-"""합성 복원 리허설 전용. 보존용 사본 E를 닫고(seal·status), 검증 작업본 W의 새 접수를 막는다(gate).
+"""합성 복원 리허설 전용. 보존용 사본 E를 닫고 확인한다(seal·status). 작업본 W는 restore_gate가 맡는다.
 
 기본 읽기 전용 설정은 세션에서 풀 수 있으므로 그것만 믿지 않는다. 접속 규칙이 읽기 계정 외의 접속을 모두 거부하고,
 앱 역할을 만들지 않으며, 읽기 계정에는 쓰기 권한이 없다. 여는 명령은 없다. 닫지 못한 사본은 버리고 다시 복원한다.
@@ -164,56 +164,6 @@ def require_sealed(db: Connection) -> str:
     return db.scalar(text("SELECT version_num FROM public.alembic_version"))
 
 
-# 앱 버전과 무관하게 막는다. 문구에 값이 없고 DETAIL도 만들지 않는다.
-GATE = """
-CREATE SCHEMA restore_gate;
-REVOKE ALL ON SCHEMA restore_gate FROM PUBLIC;
-CREATE TABLE restore_gate.lost (id uuid PRIMARY KEY, chart_no text NOT NULL, received_date date NOT NULL,
-    report_ref text NOT NULL, exam_kinds jsonb NOT NULL);
-CREATE TABLE restore_gate.unresolved (id uuid PRIMARY KEY);
-CREATE FUNCTION restore_gate.check_case() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
-BEGIN
-    IF TG_OP = 'INSERT' THEN
-        IF NOT EXISTS (SELECT FROM restore_gate.lost r JOIN public.patients p ON p.chart_no = r.chart_no
-                WHERE r.id = NEW.id AND p.id = NEW.patient_id AND r.received_date = NEW.received_date
-                  AND r.report_ref = NEW.report_ref AND r.exam_kinds @> NEW.exam_kinds AND NEW.exam_kinds @> r.exam_kinds) THEN
-            RAISE EXCEPTION 'RESTORE_INTAKE_BLOCKED' USING ERRCODE = 'check_violation';
-        END IF;
-    ELSIF (NEW.id, NEW.patient_id, NEW.received_date, NEW.exam_kinds)
-            IS DISTINCT FROM (OLD.id, OLD.patient_id, OLD.received_date, OLD.exam_kinds) THEN
-        RAISE EXCEPTION 'RESTORE_TARGET_FIXED' USING ERRCODE = 'check_violation';
-    ELSIF (NEW.checked_at, NEW.checked_by) IS DISTINCT FROM (OLD.checked_at, OLD.checked_by)
-            AND EXISTS (SELECT FROM restore_gate.unresolved WHERE id = NEW.id) THEN
-        RAISE EXCEPTION 'RESTORE_CLOSE_BLOCKED' USING ERRCODE = 'check_violation';
-    END IF;
-    RETURN NEW;
-END $$;
-CREATE FUNCTION restore_gate.no_intake() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $$
-BEGIN
-    RAISE EXCEPTION 'RESTORE_INTAKE_BLOCKED' USING ERRCODE = 'check_violation';
-END $$;
-CREATE TRIGGER restore_gate BEFORE INSERT OR UPDATE ON public.lab_cases
-    FOR EACH ROW EXECUTE FUNCTION restore_gate.check_case();
-CREATE TRIGGER restore_gate BEFORE INSERT ON public.exams FOR EACH ROW EXECUTE FUNCTION restore_gate.no_intake();
-"""
-
-
-def gate(admin: Engine, evidence: dict) -> str:
-    """앱을 열기 전의 W에만 둔다. 근거를 확인한 유실 회차 외의 새 접수와 미해결 회차의 종결을 거부한다."""
-    with admin.begin() as db:
-        require_target(db, "w")
-        version = check_copy(db)
-        db.exec_driver_sql(GATE)
-        for row in evidence["lost"]:
-            db.execute(text("INSERT INTO restore_gate.lost VALUES (:id, :chart_no, :received_date, :report_ref, "
-                            "CAST(:exam_kinds AS jsonb))"), {**row, "exam_kinds": json.dumps(row["exam_kinds"])})
-        for key in evidence["unresolved"]:
-            db.execute(text("INSERT INTO restore_gate.unresolved VALUES (:id)"), {"id": key})
-        if db.scalar(text("SELECT count(*) FROM public.lab_cases JOIN restore_gate.lost USING (id)")):
-            raise RestoreStop("RECEIPT_NOT_LOST")
-    return version
-
-
 def main(command: str) -> None:
     engine = create_engine("postgresql+psycopg://", hide_parameters=True, poolclass=NullPool)
     try:
@@ -224,8 +174,6 @@ def main(command: str) -> None:
                                    connect_args={"user": READER, "password": password})
             with reader.connect() as db:
                 require_sealed(db)
-        elif command == "gate":
-            version = gate(engine, json.load(sys.stdin))
         elif command == "status":
             with engine.connect() as db:
                 version = require_sealed(db)
@@ -236,7 +184,7 @@ def main(command: str) -> None:
     except Exception as error:
         # 예외 원문에는 SQL·접속 정보가 있을 수 있다.
         raise SystemExit(f"RESTORE_STOPPED ({type(error).__name__})") from None
-    print(json.dumps({"status": "GATED" if command == "gate" else "SEALED", "version": version}))
+    print(json.dumps({"status": "SEALED", "version": version}))
 
 
 if __name__ == "__main__":

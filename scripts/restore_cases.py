@@ -37,6 +37,14 @@ PENDING_LATER = {**PENDING, "R6": ["HOLD"], "V1": ["CORRECTION"], "N1": [], "N2"
 # 0010의 보류 감사에는 회차가 없다. 건수만 맞고 어느 회차인지는 잇지 않는다.
 LINKS = {"HOLD_ONLY": 4, "UNLINKED": 4}
 
+# 0005(main)의 별도 원장. 앱은 보류를 적지 못하므로 L2·L3의 보류는 수기 중지대장에만 있다. L5~L7은 복원점 뒤의 접수다.
+# main은 번호를 결과 입력 때 저장하므로 셋 다 번호가 비어 있다. L6은 원의뢰·이름도 없고, L7은 원의뢰만 없다.
+LEGACY = {"L1": "T-4B01", "L2": "T-4B02", "L3": "T-4B02", "L4": "T-4B02", "L5": "T-4B05", "L6": "T-4B06", "L7": "T-4B07"}
+LEGACY_LOST, LEGACY_HELD, LEGACY_NO_ORDER = ("L5", "L6", "L7"), ("L2", "L3"), ("L6", "L7")
+# 관문에 저장돼야 하는 건수. 0010은 PENDING_LATER와 LATER에서 미결·차이가 없는 여덟 회차만 종결할 수 있다.
+GATE_COUNTS = dict(closable=8, blocked=12, supplement=2, unconfirmed=0)
+LEGACY_COUNTS = dict(closable=2, blocked=5, supplement=2, unconfirmed=1)
+
 S, I, O, L, A = "STATE_BASELINE", "INTAKE", "ORDER", "STOP_LEDGER", "AUDIT_ANCHOR"
 # 시점별 기대 판정: 0 복원점, 1 R6만 보류한 뒤, 2 나머지 변화까지. 감사의 유실 행 수는 원본에서 따로 센다.
 TAIL = ("AUDIT_TAIL_MISSING", None, (A,))
@@ -50,6 +58,8 @@ LATER = R6 | {
     ("ACCOUNT_REVERTED", "leaver", (S,)), ("ACCOUNT_REVERTED", "mover", (S,)), ("ACCOUNT_REVERTED", "logout", (S,)),
 }
 PHASES = (set(), R6, LATER)
+LEGACY_FINDINGS = {("HOLD_NOT_RECORDED", "L2", (L,)), ("HOLD_NOT_RECORDED", "L3", (L,)), ("MISSING_IN_COPY", "L5", (I, S)),
+                   ("MISSING_IN_COPY", "L6", (I, S)), ("MISSING_IN_COPY", "L7", (I, S)), TAIL}
 # 유실된 감사 행의 내용을 직접 증명하는 근거는 없다. 다른 차이를 모두 찾아도 구간을 덮은 것이 아니다.
 PHASE_GAPS = ([], ["AUDIT_TAIL_UNEXPLAINED"], ["AUDIT_TAIL_UNEXPLAINED"])
 ACCOUNT_FIELDS = {"leaver": ["active", "changes", "sessions"], "mover": ["changes", "roles", "sessions"],

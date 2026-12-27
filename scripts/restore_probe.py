@@ -259,12 +259,49 @@ def seed_legacy(_):
     with client("app-main-source-legacy") as a:
         sign_in(a, OFFICER)
         context["cookies"][OFFICER] = a.headers["Cookie"]
-        for tail in ("L1", "L2"):
-            key = context["keys"][tail] = str(uuid4())
-            saved(auth.lab_intake(a, auth.csrf(a), intake_id=key, chart_no="T-4B0" + tail[1], report_ref=ref(tail), request_id="-"))
-            saved(result(a, tail, key))
+        context["opened_at"], context["at"] = now(), {}
+        for tail in ("L1", "L2", "L3", "L4"):
+            legacy_intake(a, context, tail)
+            saved(result(a, tail, context["keys"][tail]))
         saved(check(a, context["keys"]["L1"], 2))
+    context["restored_at"] = now()
     return context
+
+
+def legacy_intake(browser, context, tail):
+    key = context["keys"][tail] = str(uuid4())
+    saved(auth.lab_intake(browser, auth.csrf(browser), intake_id=key, chart_no=cases.LEGACY[tail], request_id="-",
+                          report_ref="" if tail in cases.LEGACY_LOST else ref(tail)))
+    context["at"][tail] = now()
+
+
+def change_legacy(context):
+    """복원점 뒤의 접수 세 건과, 앱이 적지 못해 수기로만 남긴 보류 두 건."""
+    with client("app-main-source-legacy") as a:
+        sign_in(a, OFFICER)
+        for tail in cases.LEGACY_LOST:
+            legacy_intake(a, context, tail)
+    context["stops"] = {tail: now() for tail in cases.LEGACY_HELD}
+    context["outage"] = now()
+    with transaction(engine()) as db:
+        context["state"] = read_copy(db)
+        context["audit"] = dict(count=context["state"]["sequence"], last_hash=context["state"]["tail"])
+    context["captured_at"] = now()
+    return context
+
+
+def legacy_evidence(context):
+    keys = context["keys"]
+    rows = {tail: dict(id=keys[tail], kind="LAB", chart_no=chart, date=DAY, exam_kinds=EXAM_KINDS,
+                       report_ref="" if tail in cases.LEGACY_LOST else ref(tail)) for tail, chart in cases.LEGACY.items()}
+    named = {tail: {} if tail == "L6" else dict(patient_name="테스트혈액") for tail in rows}
+    return number(dict(
+        orders=[row for tail, row in rows.items() if tail not in cases.LEGACY_NO_ORDER],
+        intakes=[dict(row, **named[tail], at=context["at"][tail]) for tail, row in rows.items()],
+        stops=[dict(id=keys[tail], reason="CORRECTION", at=at) for tail, at in context["stops"].items()],
+        state=dict(context["state"], at=context["captured_at"]), audit=dict(context["audit"], at=context["captured_at"]),
+        window=dict(register_opened_at=context["opened_at"], restored_at=context["restored_at"],
+                    confirmed_at=context["outage"], outage_at=context["outage"], cutover_at=now(), final_sequence=0)))
 
 
 # ---------- 봉인본. 이 컨테이너에는 관리자·앱 암호가 없다.
@@ -403,6 +440,9 @@ def supplement(context):
     """관문을 둔 작업본. 앱은 고칠 수 없는 #35 그대로다."""
     host, keys = context["host"], context["keys"]
     owner, blocked = engine(), 0
+    assert gate_rows(context) == dict(
+        closable=["E1", "E2", "E3", "P1", "P3", "P9", "PA", "R7"],
+        blocked=["C1", "K1", "N1", "N2", "P2", "P4", "P5", "P6", "P7", "P8", "R6", "V1"], supplement=["N1", "N2"])
     with client(host) as a:
         sign_in(a, OFFICER)
 
@@ -435,6 +475,11 @@ def supplement(context):
         refused(303, lambda: a.post("/lab/cases", data=form, follow_redirects=False))
         attempt("N1", cases.RECEIPTS["N1"][0], keys["N1"], 409)
         saved(result(a, "N1", keys["N1"]))
+        saved(mark(a, keys["N1"], 2))
+        blocked += 1
+        refused(500, lambda: check(a, keys["N1"]))  # 보충해도 대조가 끝난 것은 아니다.
+        blocked += 1
+        refused(500, lambda: check(a, keys["C1"]))  # 원본에서는 종결됐지만 사본과 다른 회차다.
         assert read(owner, "SELECT count(*) FROM lab_cases WHERE report_ref=:ref", ref=ref("N1")) == 1
 
         saved(hold(a, keys["R6"]))
@@ -453,6 +498,9 @@ def supplement(context):
                 raise AssertionError
             db.rollback()
     assert AccessLogger(owner).verify()["ok"]
+    with owner.connect() as db:  # 응답이 아니라 저장된 행으로 센다.
+        closed = db.scalars(text("SELECT id::text FROM lab_cases WHERE checked_at IS NOT NULL")).all()
+    assert sorted(closed) == sorted(keys[tail] for tail in ("P1", "P3"))
     return dict(blocked=blocked)
 
 
@@ -485,7 +533,9 @@ def evidence(context, phase):
                  window=dict(register_opened_at=context["opened_at"], restored_at=context["restored_at"],
                              confirmed_at=snap["outage"], outage_at=snap["outage"], cutover_at=now(), final_sequence=0))
     for at, name, row in lines:
-        value[name].append(dict(row, at=at))
+        # 원접수에는 이름도 있다. 도구는 이름을 출력하지 않고 작업본의 보충 대상을 확인하는 데만 쓴다.
+        named = dict(patient_name="테스트혈액") if name == "intakes" and row["kind"] == "LAB" else {}
+        value[name].append(dict(row, at=at, **named))
     return number(value)
 
 
@@ -681,12 +731,79 @@ def compare_copy(context):
 
 
 def compare_legacy(context):
-    """0005에는 보류·정정·원의뢰가 없다. 0건으로 보고하지 않는다."""
-    value = evidence(context, 0)
+    """0005에는 보류·정정·원의뢰가 없다. 0건으로 보고하지 않고, 수기 중지대장의 회차는 하나씩 미결로 남긴다."""
+    value = legacy_evidence(context)
     found = judge(value)
-    assert "NOT_RECORDED_IN_VERSION" in found["coverage"]["gaps"] and "COVERAGE_UNKNOWN" in found["reasons"]
-    assert not any(row["code"] in ("HOLD_EXTRA", "CORRECTION_BEHIND") for row in found["findings"])
-    return {}
+    receipts = verify(found, cases.LEGACY_FINDINGS, ["AUDIT_TAIL_UNEXPLAINED", "NOT_RECORDED_IN_VERSION"], value,
+                      dict(context, staff={}))
+    assert {tail: (row["pending"], row["hold_sources"], row["in_copy"]) for tail, row in receipts.items()} == {
+        tail: (["HOLD"], [cases.L], True) if tail in cases.LEGACY_HELD else ([], [], tail not in cases.LEGACY_LOST)
+        for tail in cases.LEGACY}
+    # 이 출력과 근거를 그대로 작업본의 관문에 넘긴다.
+    return dict(evidence=value, report=found)
+
+
+def handoff(context):
+    value = evidence(context, 2)
+    return dict(evidence=value, report=judge(value))
+
+
+def gate_rows(context):
+    """관문의 실제 목록. 명령이 알린 건수가 아니라 저장된 행을 사전 원장과 비교한다."""
+    names = {key: tail for tail, key in context["keys"].items()}
+    with engine().connect() as db:
+        rows = db.execute(text("SELECT id::text, closable FROM restore_gate.receipts")).tuples().all()
+        lost = db.scalars(text("SELECT id::text FROM restore_gate.lost")).all()
+    return dict(closable=sorted(names[key] for key, on in rows if on), blocked=sorted(names[key] for key, on in rows if not on),
+                supplement=sorted(names[key] for key in lost))
+
+
+def supplement_legacy(context):
+    """관문을 둔 0005 작업본과 main 앱. main은 원의뢰·이름을 대조하지 않으므로 관문만이 막는다."""
+    host, keys, owner = context["host"], context["keys"], engine()
+    assert gate_rows(context) == dict(closable=["L1", "L4"], blocked=["L2", "L3", "L5", "L6", "L7"], supplement=["L5", "L7"])
+    blocked = 0
+
+    def business():
+        with owner.connect() as db:
+            return {name: db.scalars(text(f"SELECT to_jsonb(t) FROM {name} t ORDER BY id")).all()
+                    for name in ("patients", "lab_cases", "exams")}
+
+    with client(host) as a:
+        sign_in(a, OFFICER)
+
+        def attempt(tail, key=None, stopped=True, **changes):
+            nonlocal blocked
+            before = business()
+            form = dict(intake_id=key or keys[tail], chart_no=cases.LEGACY.get(tail, "T-4B99"), request_id="-",
+                        report_ref="" if tail in cases.LEGACY_LOST else ref(tail))
+            response = auth.lab_intake(a, auth.csrf(a), **{**form, **changes})
+            assert (response.status_code == 303) is not stopped
+            blocked += stopped
+            assert (business() == before) is stopped
+
+        def closing(tail, version, stopped=True):
+            nonlocal blocked
+            before = business()
+            assert (check(a, keys[tail], version).status_code == 303) is not stopped
+            blocked += stopped
+            assert (business() == before) is stopped
+
+        closing("L2", 2)
+        closing("L3", 2)
+        closing("L4", 2, stopped=False)  # 같은 차트의 확인된 회차
+        attempt("ZZ", key=str(uuid4()))
+        attempt("L6")  # 차트·날짜·검사는 맞지만 원의뢰·번호·이름 근거가 모두 없다.
+        attempt("L7", patient_name="테스트다른이")
+        attempt("L7", chart_no="T-4B98")
+        attempt("L7", stopped=False)
+        before = business()
+        saved(auth.lab_intake(a, auth.csrf(a), intake_id=keys["L7"], chart_no=cases.LEGACY["L7"], report_ref="", request_id="-"))
+        assert business() == before  # 같은 폼의 재전송은 저장 0건이다.
+        attempt("L5", stopped=False)
+        saved(result(a, "L5", keys["L5"]))
+        closing("L5", 2)  # 보충한 뒤에도 종결은 막힌다.
+    return dict(blocked=blocked)
 
 
 def refuses(command, **options):
@@ -701,8 +818,8 @@ def wrong_target(context):
     before = state(source=owner)
     unmarked = {**os.environ, "SYNTHETIC_RESTORE_PROJECT": ""}
     other = {**os.environ, "SYNTHETIC_RESTORE_PROJECT": "nx-restore-" + "0" * 12}
-    lost = json.dumps(dict(lost=[], unresolved=[]))
-    codes = [refuses(["scripts.restore_seal", command], input=lost, env=env)
+    commands = dict(seal=["scripts.restore_seal", "seal"], gate=["scripts.restore_gate"])
+    codes = [refuses(commands[command], input="{}", env=env)
              for command, env in ((context["command"], None), ("seal", unmarked), ("seal", other), ("gate", unmarked), ("gate", other))]
     codes.append(refuses(["scripts.restore_reconcile"], input="{}"))
     assert codes == ["RESTORE_STOPPED (SYNTHETIC_RESTORE_REQUIRED)"] * 5 + ["HOLD_EXCEL: " + context["reconcile"]], codes
@@ -713,7 +830,7 @@ def wrong_target(context):
 MODES = {name: globals()[name] for name in (
     "seed", "change_one", "change_rest", "capture", "seed_legacy", "state", "sealed", "tcp_refused", "unreachable",
     "default_is_not_enough", "main_writes", "open_copy", "supplement", "omit_audit", "compare", "invalid_keys", "compare_copy",
-    "compare_legacy", "wrong_target")}
+    "compare_legacy", "wrong_target", "change_legacy", "handoff", "supplement_legacy")}
 
 
 def main(mode):

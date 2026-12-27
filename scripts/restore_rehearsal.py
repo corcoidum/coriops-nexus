@@ -12,18 +12,21 @@ from pathlib import Path
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 from time import monotonic
 from uuid import uuid4
 
-
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from scripts.restore_cases import GATE_COUNTS, LEGACY_COUNTS  # noqa: E402  외부 패키지가 없는 사전 원장
+
 VERSIONS = {"main": "800ba1661bf7e5ca43aa470a2a1649673cf1b789",  # 0005_lab_cases
             "pr35": "e5b93726519b5537af68cb2392d9133b3a16318c",  # 0010_corrections
             "pr36": "631d7d7546fb8a407887f324db46f1bd1912242a",  # 0011_lab_hold_guard
             "now": None}
-COPIES = ("e", "e-layers", "e-omitted", "w-open", "w-supplement", "w-now")
-LEGACY = ("e-legacy", "w-legacy")
+COPIES = ("e", "e-layers", "e-omitted", "w-open", "w-supplement", "w-now", "w-refused")
+LEGACY = ("e-legacy", "w-legacy", "w-old", "w-closed")
 CLUSTERS = ("source", "source-legacy", *COPIES, *LEGACY)
 SEALED_DB, OPEN_DB = "coriops_restore_test", "coriops"
 REFUSED = "pg_hba.conf rejects connection"
@@ -175,6 +178,10 @@ class Rehearsal:
         assert status == done
         return done["version"]
 
+    def gate(self, name, value):
+        return json.loads(self.run("admin-" + name, "python", "-m", "scripts.restore_gate", database=SEALED_DB,
+                                   stdin=json.dumps(value)).stdout)
+
     def open_name(self, name):
         """작업본만 여는 단계. 접속 중인 DB는 이름을 바꿀 수 없어 postgres DB에서 실행한다."""
         assert name.startswith("w-")
@@ -194,7 +201,7 @@ def prepare_source(r):
     together((r.run, "prepare-pr35-source"), (r.up, "app-main-source-legacy"))
     r.up("app-pr35-source")
     context, legacy = together((r.probe, "admin-source", "seed"), (r.probe, "admin-source-legacy", "seed_legacy"))
-    r.stop("app-main-source-legacy")
+    legacy["rows"] = r.probe("admin-source-legacy", "state")["rows"]
 
     def backup(name, recipient):
         return r.run("archive-" + name, "backup", env=["CORIOPS_BACKUP_RECIPIENT=" + recipient]).stdout.splitlines()[-1]
@@ -205,6 +212,8 @@ def prepare_source(r):
     # 쓰기를 멈춘 시점까지 담은 백업이다. 호스트와 컨테이너의 시계를 섞지 않는다.
     context["restored_at"] = context["phases"][0]["outage"]
     files = dict(zip(("source", "legacy"), together((backup, "source", recipient), (backup, "source-legacy", recipient))))
+    legacy = r.probe("admin-source-legacy", "change_legacy", legacy)
+    r.stop("app-main-source-legacy")
     for phase, mode in ((1, "change_one"), (2, "change_rest")):
         context = r.probe("admin-source", mode, context)
         context["phases"].append(r.probe("admin-source", "capture", dict(context, phase=phase)))
@@ -279,14 +288,14 @@ def check_layers(r, legacy):
         assert r.database_log("e-legacy", phrase) >= seen + 3, "REFUSAL_CAUSE_MISSING"
 
 
-def check_controls(r, context, legacy):
+def check_controls(r, context, legacy, reports):
     """막지 않은 같은 복원본. 여기서 정상 동작하지 않으면 앞의 거부는 증거가 아니다."""
     def opened(name):
         r.refused("prepare-now-" + name, "DB_PREPARATION_FAILED (DEDICATED_DATABASE_REQUIRED)", database=SEALED_DB)
         r.open_name(name)
 
     together(*((opened, name) for name in ("w-open", "w-now", "w-legacy")))
-    r.refused("admin-w-open", "DEDICATED_RESTORE_REQUIRED", command=("python", "-m", "scripts.restore_seal", "gate"), stdin="{}")
+    r.refused("admin-w-open", "DEDICATED_RESTORE_REQUIRED", command=("python", "-m", "scripts.restore_gate"), stdin="{}")
 
     def previous():
         r.run("prepare-pr35-w-open")
@@ -316,12 +325,8 @@ def check_controls(r, context, legacy):
         assert found == dict(statuses=[303, 303, 303], unchanged=False, closed=True), f"MAIN_CONTROL_FAILED {found}"
 
     def gated():
-        lost = [dict(id=context["keys"][tail], chart_no="T-4A13", received_date="2026-11-05", report_ref="TEST-LAB-4A" + tail,
-                     exam_kinds=["일반검진6종"]) for tail in ("N1", "N2")]
-        unresolved = [context["keys"][tail] for tail in ("R6", "N2")]
-        done = r.run("admin-w-supplement", "python", "-m", "scripts.restore_seal", "gate", database=SEALED_DB,
-                     stdin=json.dumps(dict(lost=lost, unresolved=unresolved)))
-        assert json.loads(done.stdout) == {"status": "GATED", "version": "0010_corrections"}
+        done = r.gate("w-supplement", reports["e"])
+        assert done == dict(status="GATED", version="0010_corrections", **GATE_COUNTS), f"GATE_COUNT_MISMATCH {done}"
         r.open_name("w-supplement")
         r.run("prepare-pr35-w-supplement")
         r.up("app-pr35-w-supplement")
@@ -330,7 +335,34 @@ def check_controls(r, context, legacy):
         assert sum(r.database_log("w-supplement", "ERROR:  " + code) for code in (
             "RESTORE_INTAKE_BLOCKED", "RESTORE_CLOSE_BLOCKED")) == found["blocked"], "GATE_CAUSE_MISMATCH"
 
-    together((previous,), (current,), (oldest,), (gated,))
+    def gated_legacy():
+        done = r.gate("w-old", reports["e-legacy"])
+        assert done == dict(status="GATED", version="0005_lab_cases", **LEGACY_COUNTS), f"GATE_COUNT_MISMATCH {done}"
+        r.open_name("w-old")
+        r.up("app-main-w-old")
+        found = r.probe("admin-w-old", "supplement_legacy", dict(legacy, host="app-main-w-old"))
+        assert sum(r.database_log("w-old", "ERROR:  " + code) for code in (
+            "RESTORE_INTAKE_BLOCKED", "RESTORE_CLOSE_BLOCKED")) == found["blocked"], "GATE_CAUSE_MISMATCH"
+
+    def refused_gate():
+        """미해결 회차 하나를 뺀 결과와 빈 근거. 관문이 거부하면 이어서 앱을 열어도 저장되지 않아야 한다."""
+        value = json.loads(json.dumps(reports["e"]))
+        value["report"]["receipts"].pop(context["keys"]["R6"])
+        for name, raw, cause in (("w-refused", json.dumps(value), "RESTORE_REPORT_MISMATCH"), ("w-closed", "{}", "INVALID_EVIDENCE")):
+            r.refused("admin-" + name, f"RESTORE_STOPPED ({cause})", command=("python", "-m", "scripts.restore_gate"),
+                      stdin=raw, database=SEALED_DB)
+            r.open_name(name)
+        before = states(r, "admin-", "w-refused", "w-closed")
+        for version, cause in (("pr35", "DB_PREPARATION_FAILED"), ("pr36", "DB_PREPARATION_FAILED"),
+                               ("now", "DB_PREPARATION_FAILED (RESTORE_COPY_SEALED)")):
+            r.refused(f"prepare-{version}-w-refused", cause)
+        r.refused("app-pr35-w-refused", "OperationalError")
+        r.up("app-main-w-closed")
+        found = r.probe("admin-w-closed", "main_writes", dict(legacy, host="app-main-w-closed"))
+        assert found["unchanged"] and not found["closed"] and set(found["statuses"]) <= {500, 0}, "REFUSED_COPY_WROTE"
+        assert states(r, "admin-", *before) == before, "REFUSED_COPY_CHANGED"
+
+    together((previous,), (current,), (oldest,), (gated,), (gated_legacy,), (refused_gate,))
 
 
 def main():
@@ -360,7 +392,7 @@ def main():
         build(project)
         context, legacy, files = prepare_source(r)
         originals = states(r, "admin-", "source", "source-legacy")
-        rows = {"source": context["phases"][0]["state_rows"]["rows"], "source-legacy": originals["source-legacy"]["rows"]}
+        rows = {"source": context["phases"][0]["state_rows"]["rows"], "source-legacy": legacy["rows"]}
         digests = {name: sha256((archives / name).read_bytes()).hexdigest() for name in files.values()}
         assert all((archives / name).read_bytes().startswith(b"age-encryption.org/v1\n") for name in digests), "NOT_ENCRYPTED"
         together(*((r.probe, "admin-" + name, "wrong_target", dict(command="seal", reconcile="SYNTHETIC_RESTORE_REQUIRED"))
@@ -388,7 +420,6 @@ def main():
         def sealed_track():
             kept = check_sealed(r, context, rows)
             print("E: 관리자·앱·준비의 접속을 규칙으로 거부, main·#35·#36·현재 기동과 준비 0건, 다른 망에서 연결 불가", flush=True)
-            r.probe("reader-e-legacy", "compare_legacy", context)
             assert r.probe("reader-e-legacy", "state") == kept["e-legacy"], "SEALED_COPY_CHANGED"
             with ThreadPoolExecutor(3) as pool:
                 compared = pool.submit(r.probe, "reader-e", "compare", context)
@@ -400,12 +431,16 @@ def main():
             print("겹별: 기본 읽기 전용은 관리 계정이 풀 수 있음. 남은 겹에서 #35·#36 준비와 네 앱의 쓰기 0건", flush=True)
             return kept
 
+        # 작업본의 관문은 봉인본에서 나온 대조 결과로만 만든다.
+        reports = dict(zip(("e", "e-legacy"), together((r.probe, "reader-e", "handoff", context),
+                                                       (r.probe, "reader-e-legacy", "compare_legacy", legacy))))
+
         # 두 흐름은 서로 다른 클러스터만 쓴다. E의 시험 중에 W가 실제로 쓰고 있어도 E는 그대로여야 한다.
         with ThreadPoolExecutor(2) as pool:
-            tracks = pool.submit(sealed_track), pool.submit(check_controls, r, context, legacy)
+            tracks = pool.submit(sealed_track), pool.submit(check_controls, r, context, legacy, reports)
             kept = tracks[0].result()
             tracks[1].result()
-        print("W: main·#35·#36 정상 업무, 보류 유실 종결과 UUID 재사용 재현, 관문 뒤에는 모두 거부하고 보충 1건", flush=True)
+        print("W: 관문 없는 대조군은 main·#35·#36 정상 업무와 두 위험 재현. 관문은 E의 대조와 건수가 같고 미해결 종결 0건, 거부된 관문 뒤 저장 0건", flush=True)
 
         # 작업본에 쓴 뒤에도 원본·E·암호문은 처음과 같다.
         assert r.probe("reader-e", "state") == kept["e"], "SEALED_COPY_CHANGED"

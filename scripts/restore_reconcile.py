@@ -30,7 +30,7 @@ FIELDS = ("kind", "chart_no", "date", "report_ref", "exam_kinds")
 # 비교하지 못하는 자료. 할 일은 행 전체의 요약값이 달라진 사실까지만 알린다.
 # 결과값, 기준표가 스스로 담은 원의뢰·체인 판정, 기준표에 없는 사본의 세션도 보지 않는다.
 NOT_COMPARED = ("tasks", "ledger_exports", "ledger_handoffs", "retention", "result_values", "baseline_orders",
-                "baseline_chain", "unlisted_sessions")
+                "baseline_chain", "unlisted_sessions", "patient_names")
 
 
 # ---------- 사본 읽기
@@ -113,7 +113,8 @@ def read_copy(db: Connection) -> dict:
     tasks = "\n".join(json.dumps(row, sort_keys=True) for row in db.scalars(text(
         "SELECT to_jsonb(t) FROM tasks t ORDER BY id")))
     chain = AccessLogger(db.engine).verify()
-    return dict(receipts=receipts, orders=orders, accounts=accounts, sessions=sessions, audited=audited, links=links,
+    return dict(schema=db.scalar(text("SELECT version_num FROM alembic_version")), tail=chain["last"] and chain["last"].hash,
+                receipts=receipts, orders=orders, accounts=accounts, sessions=sessions, audited=audited, links=links,
                 tasks=hashlib.sha256(tasks.encode()).hexdigest(), sequence=chain["count"], chain_ok=chain["ok"])
 
 
@@ -125,7 +126,12 @@ def anchored(db: Connection, baseline: dict) -> bool:
 # ---------- 근거 확인
 
 def _row(row: dict, *, seq=False) -> dict:
+    """원접수에는 이름을 붙일 수 있다. 작업본의 보충 대상을 확인하는 데만 쓰고 비교 결과에는 내지 않는다."""
     known = {"id", *FIELDS} | ({"seq", "at"} if seq else set())
+    if seq and "patient_name" in row:
+        known.add("patient_name")
+        if not re.match("테스트|합성", row["patient_name"]):
+            raise RestoreStop("INVALID_EVIDENCE")
     if set(row) != known or row["kind"] not in KINDS or not re.fullmatch("T-[A-Za-z0-9-]+", row["chart_no"]):
         raise RestoreStop("INVALID_EVIDENCE")
     datetime.strptime(row["date"], "%Y-%m-%d")
@@ -260,8 +266,10 @@ def reconcile(evidence: dict, copy: dict, anchor_ok: bool) -> dict:
     actual, state = copy["receipts"], evidence.get("state")
     orders = intakes = None
     stopped = {}
-    if evidence.get("orders") is not None and copy["orders"] is not None:
-        orders, _ = _documents(found, "ORDER", evidence["orders"], copy["orders"])
+    if evidence.get("orders") is not None:
+        # 원의뢰 표가 없는 버전은 사본과 비교하지 못한다. 원접수와의 충돌은 그대로 본다.
+        orders, _ = _documents(found if copy["orders"] is not None else Findings(), "ORDER", evidence["orders"],
+                               copy["orders"] or {})
     if evidence.get("intakes") is not None:
         intakes, unlinked = _documents(found, "INTAKE", evidence["intakes"], actual)
     if orders and intakes:
@@ -310,14 +318,21 @@ def reconcile(evidence: dict, copy: dict, anchor_ok: bool) -> dict:
             hold = actual[key]["hold"] if key in actual else None
             if hold is None:
                 found.add("HOLD_MISSING", key, "STOP_LEDGER")
-            elif hold != UNKNOWN and hold[0] != reason:
+            elif hold == UNKNOWN:
+                # 이 버전은 보류를 적을 수 없었다. 사라진 것과 구분하고, 회차는 수기 근거로 미결에 남긴다.
+                found.add("HOLD_NOT_RECORDED", key, "STOP_LEDGER")
+            elif hold[0] != reason:
                 found.add("HOLD_MISMATCH", key, "STOP_LEDGER")
         for key, row in actual.items():
             if row["hold"] not in (None, UNKNOWN) and key not in stopped:
                 found.add("HOLD_EXTRA", key, "STOP_LEDGER")
         if state is not None:
             held = {key for key, row in state["receipts"].items() if row["hold"] not in (None, UNKNOWN)}
-            for key in held ^ stopped.keys():
+            outage = _time(evidence["window"]["outage_at"])
+            # 기준표가 담을 수 없는 보류는 충돌이 아니다: 장애 뒤에 적었거나, 보류를 적지 못하는 버전이다.
+            unseen = {str(UUID(row["id"])) for row in evidence["stops"] if _time(row["at"]) >= outage} | {
+                key for key, row in state["receipts"].items() if row["hold"] == UNKNOWN}
+            for key in (held ^ stopped.keys()) - (unseen - held):
                 found.add("SOURCE_CONFLICT", key, "STATE_BASELINE", "STOP_LEDGER")
 
     for target, count in omitted(copy).items():
@@ -347,10 +362,16 @@ def reconcile(evidence: dict, copy: dict, anchor_ok: bool) -> dict:
     gaps = sorted(set(gaps))
     reasons = sorted({code for code, _ in found.rows} | ({"COVERAGE_UNKNOWN"} if gaps else set())
                      | ({"RECEIPTS_PENDING"} if any(row["pending"] for row in receipts.values()) else set()))
-    return dict(decision="HOLD_EXCEL", reasons=[*reasons, "RESUME_POLICY_UNDECIDED"],
+    # 작업본의 관문이 같은 사본·같은 근거의 결과인지 확인하는 지문이다. 값은 되돌릴 수 없다.
+    source = dict(version=copy["schema"], copy=_digest(copy), evidence=_digest(evidence))
+    return dict(decision="HOLD_EXCEL", source=source, reasons=[*reasons, "RESUME_POLICY_UNDECIDED"],
                 coverage=dict(complete=not gaps, gaps=gaps), audit=audit, audit_links=dict(sorted(links.items())),
                 findings=sorted(found.rows.values(), key=lambda row: (row["code"], str(row["id"]))),
                 receipts=receipts, not_compared=list(NOT_COMPARED))
+
+
+def _digest(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
 def _pending(row):
@@ -377,15 +398,21 @@ def _audit(found, baseline, copy, anchor_ok):
     return dict(result, status="MATCH")
 
 
+def compare(db: Connection, evidence: dict) -> tuple[dict, dict]:
+    """(사본, 판정). 봉인본과 작업본이 같은 계산을 쓴다."""
+    baseline = evidence.get("audit")
+    if baseline is not None:
+        parse(json.dumps({"count": baseline["count"], "last_hash": baseline["last_hash"]}))
+    copy = read_copy(db)
+    return copy, reconcile(evidence, copy, baseline is None or anchored(db, baseline))
+
+
 def run(engine, evidence: dict) -> dict:
     with transaction(engine) as db:
         # 여러 표와 감사 체인을 같은 시점에서 읽는다.
         db.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         require_sealed(db)
-        baseline = evidence.get("audit")
-        if baseline is not None:
-            parse(json.dumps({"count": baseline["count"], "last_hash": baseline["last_hash"]}))
-        return reconcile(evidence, read_copy(db), baseline is None or anchored(db, baseline))
+        return compare(db, evidence)[1]
 
 
 def main() -> int:
