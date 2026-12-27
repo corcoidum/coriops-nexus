@@ -60,7 +60,7 @@ def read_rows(db):
         SELECT 'AUDIT', a.id::text, s.username, a.action, a.target_type, a.subject_ref, a.outcome, a.at
         FROM access_logs a LEFT JOIN staff s ON s.id=a.actor_id AND s.username=a.actor_label
         WHERE (a.action='CREATE' AND left(a.target_type,11)='correction_')
-              OR a.id IN (SELECT id FROM correction_events) OR left(a.outcome,3)='OK:'
+              OR a.id IN (SELECT id FROM correction_events) OR (left(a.outcome,3)='OK:' AND a.target_type<>'lab_hold')
     """).all()
     return list(map(tuple, rows))
 

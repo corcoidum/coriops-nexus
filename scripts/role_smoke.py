@@ -10,6 +10,7 @@ from sqlalchemy.exc import DBAPIError
 
 from app.kernel.access_log import AccessLogger
 from app.kernel.database import transaction
+from app.schema_check import HEAD, guard_fault, version_fault
 from scripts import backup_seed, prepare_db
 from scripts.backup_check import PROTECTED_TABLES
 
@@ -54,7 +55,7 @@ def main() -> None:
         command.upgrade(Config("alembic.ini"), revision)
         with admin.connect() as db:
             prepare_db.prepare(db)
-            if db.scalar(text("SELECT version_num FROM alembic_version")) != "0010_corrections":
+            if db.scalar(text("SELECT version_num FROM alembic_version")) != HEAD:
                 raise RuntimeError("LEGACY_UPGRADE_FAILED")
             db.rollback()
     command.upgrade(Config("alembic.ini"), "0008_lab_holds")
@@ -74,6 +75,11 @@ def main() -> None:
         prepare_db.prepare(db)
         db.rollback()
     command.upgrade(Config("alembic.ini"), "0009_form_events")
+    command.upgrade(Config("alembic.ini"), "0010_corrections")
+    with admin.connect() as db:
+        if db.execute(text("SELECT version_num FROM alembic_version")).scalars().all() != ["0010_corrections"]:
+            raise RuntimeError("SINGLE_0010_REQUIRED")
+    check_refusals(admin)
     prepare_db.main()
     prepare_db.main()
     with admin.begin() as db:
@@ -110,6 +116,27 @@ def main() -> None:
     app = check_roles(before)
     check_rollback(admin, app)
     print("ROLE_CHECKS_OK")
+
+
+def check_refusals(admin):
+    """원인마다 다른 코드로 멈추고 버전·소유자·역할·감사가 그대로인지 본다. 변형은 모두 되돌린다."""
+    for ddl, code in (
+        ("ALTER TABLE form_events DISABLE TRIGGER form_events_no_update", "FORM_EVENTS_TRIGGER_DISABLED"),
+        ("DROP TRIGGER form_events_no_truncate ON form_events", "FORM_EVENTS_TRIGGER_MISSING"),
+        ("ALTER TABLE form_events DROP CONSTRAINT uq_form_phase", "FORM_EVENTS_UNIQUE_MISSING"),
+        ("INSERT INTO alembic_version VALUES ('0009_form_events')", "MULTIPLE_MIGRATION_VERSIONS"),
+    ):
+        with admin.connect() as db:
+            db.exec_driver_sql(ddl)
+            before = schema_state(db)
+            try:
+                prepare_db.prepare(db)
+            except prepare_db.SchemaStop as stop:
+                if str(stop) != code or schema_state(db) != before:
+                    raise
+            else:
+                raise RuntimeError("DAMAGED_SCHEMA_ACCEPTED")
+            db.rollback()
 
 
 def check_roles(before):
@@ -210,7 +237,36 @@ def probe_triggers() -> None:
                     raise RuntimeError("APPEND_ONLY_TRIGGER_NOT_FIRED")
             finally:
                 db.rollback()
+    probe_hold_guard(admin)
     print("OWNER_TRIGGER_ROLLBACK_OK")
+
+
+def probe_hold_guard(admin) -> None:
+    """복원본의 보류 회차에 비소유 앱 계정으로 종결을 쓴다. 모든 시도는 거부되거나 롤백된다."""
+    app = create_engine("postgresql+psycopg://", hide_parameters=True, connect_args={
+        "user": "nexus_app", "password": os.environ["CORIOPS_APP_PASSWORD"]})
+    close = "UPDATE lab_cases SET checked_at=now(), checked_by='probe' WHERE id=%s"
+    with admin.connect() as db:
+        held = db.exec_driver_sql("SELECT case_id FROM lab_holds").scalars().all()
+        free, = db.exec_driver_sql("""SELECT l.id FROM lab_cases l JOIN patients p ON p.id=l.patient_id
+            WHERE p.chart_no='T-3102' AND l.checked_at IS NULL""").scalars()
+    if len(held) != 5:
+        raise RuntimeError("HELD_CASES_REQUIRED")
+    for key in held:
+        with app.connect() as db:
+            try:
+                db.exec_driver_sql(close, (key,))
+            except DBAPIError as error:
+                if error.orig.sqlstate != "23514" or error.orig.diag.message_primary != "LAB_CASE_HELD":
+                    raise
+            else:
+                raise RuntimeError("HELD_CASE_CLOSED")
+    with app.connect() as db:
+        # 보류가 없는 회차의 정상 종결은 막지 않는다.
+        if db.exec_driver_sql(close, (free,)).rowcount != 1:
+            raise RuntimeError("OPEN_CASE_NOT_CLOSED")
+        db.rollback()
+    app.dispose()
 
 
 def restore_roles() -> None:
@@ -223,7 +279,8 @@ def restore_roles() -> None:
                 or db.exec_driver_sql("SELECT count(*) FROM pg_database WHERE datname NOT IN "
                                       "(current_database(),'postgres','template0','template1')").scalar_one()
                 or tables != set(prepare_db.TABLES.split(", ")) | {"future_table"}
-                or db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() != "0010_corrections"):
+                or version_fault(db) or guard_fault(db)
+                or db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() != HEAD):
             raise SystemExit("UNEXPECTED_RESTORE_SCHEMA")
         # 스키마 이관을 실행하지 않고 소유자와 권한만 적용한다.
         prepare_db._configure_owners(db, "coriops_restore_test", tables)

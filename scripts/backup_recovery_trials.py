@@ -6,6 +6,7 @@ import sys
 from unittest.mock import patch
 
 from sqlalchemy import create_engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import NullPool
 
 from app.kernel.access_log import AccessLogger
@@ -86,7 +87,7 @@ def lab_trials(app, reader, context):
                         ("TEST-LAB-02", "critical_reported_by='lab-review'"),
                         ("TEST-LAB-03", "review_history='[]'"),
                         ("TEST-LAB-04", "review_history=review_history - 2"),
-                        ("TEST-LAB-05", "checked_at=NULL"),
+                        ("TEST-LAB-05", "result_entered_by='lab-report'"),
                         ("TEST-LAB-08", "review_history=jsonb_set(review_history, '{1,items}', '[]')"),
                         ("TEST-LAB-09", "review_history=review_history - 1")):
         with transaction(app) as db:
@@ -104,6 +105,15 @@ def lab_trials(app, reader, context):
                         raise RuntimeError("LAB_CORRUPTION_MISSED")
             finally:
                 rollback.rollback()
+    # 보류 회차의 기존 확인을 지우는 변조는 이제 대조 전에 DB가 거부한다.
+    try:
+        with transaction(app) as db:
+            db.exec_driver_sql("UPDATE lab_cases SET checked_at=NULL WHERE report_ref='TEST-LAB-05'")
+    except IntegrityError as error:
+        if error.orig.diag.message_primary != "LAB_CASE_HELD":
+            raise
+    else:
+        raise RuntimeError("HELD_CHECK_ERASED")
     if signatures(reader) != context["tables"]:
         raise RuntimeError("LAB_CONTROL_CHANGED_DATA")
 

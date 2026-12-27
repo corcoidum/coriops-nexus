@@ -1,5 +1,6 @@
 """합성 혈액 원접수 및 검토 대장. seed나 DB 조회 결과에서 기대값을 만들지 않는다."""
 
+from collections import Counter
 from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 from uuid import UUID
@@ -76,7 +77,9 @@ def expected(chart, closed=False, *, resumed=False):
         if chart == "T-3105":
             checked_by, checked_at = report, at(4)
             audit.append((at(4), report, "UPDATE", "lab_check", None, "OK"))
-        audit.append((at(4), review, "CREATE", "lab_hold", None, "OK"))
+        # 차트번호만으로는 같은 환자의 회차를 가를 수 없다. 원장부에서 정한 회차 UUID와 보류 버전까지 같아야 한다.
+        audit.append((at(4), review, "CREATE", "lab_hold", None,
+                      f"OK:00000000-0000-0000-0000-00000000{suffix}:{hold_version}"))
         if chart == "T-3106":
             selected, marked_at = ["AST", "Hb"], at(4)
             event("REVIEW_STARTED", selected, review, 4, 6)
@@ -171,6 +174,32 @@ REVIEW_STAGE_SQL = """
 """
 
 
+# 앱을 거치지 않는 읽기 대조. 회차별로 보류 행과 성공 감사가 정확히 한 행씩 이어지는지 본다.
+# 이전 버전의 보류는 HOLD_ONLY, 회차를 적지 않던 그 감사는 UNLINKED다. 차트번호·시각·직원이 같아도 어느 회차인지 추정하지 않는다.
+HOLD_AUDIT_SQL = """
+    WITH logs AS (
+        SELECT a.*, CASE WHEN a.outcome ~ '^OK:[0-9a-f-]{36}:[0-9]+$' THEN split_part(a.outcome, ':', 2) END AS receipt
+        FROM access_logs a WHERE a.target_type='lab_hold'),
+    pairs AS (
+        SELECT h.id, a.id AS log_id, count(*) OVER (PARTITION BY h.id) AS found,
+               a.id=h.id AND a.outcome='OK:'||h.case_id||':'||h.case_version AND a.action='CREATE'
+                 AND a.subject_ref=p.chart_no AND a.actor_label=h.held_by AND s.username=h.held_by
+                 AND a.at>=h.created_at AS exact
+        FROM lab_holds h JOIN lab_cases l ON l.id=h.case_id JOIN patients p ON p.id=l.patient_id
+        LEFT JOIN logs a ON a.id=h.id OR a.receipt=h.case_id::text LEFT JOIN staff s ON s.id=a.actor_id)
+    SELECT CASE WHEN log_id IS NULL THEN 'HOLD_ONLY' WHEN exact AND found=1 THEN 'EXACT' ELSE 'MISMATCH' END, id
+    FROM pairs
+    UNION ALL
+    SELECT CASE WHEN receipt IS NULL THEN 'UNLINKED' ELSE 'AUDIT_ONLY' END, id
+    FROM logs a WHERE NOT EXISTS (SELECT FROM lab_holds h WHERE a.id=h.id OR a.receipt=h.case_id::text)
+    ORDER BY 1, 2
+"""
+
+
+def hold_audits(db):
+    return dict(Counter(row[0] for row in db.exec_driver_sql(HOLD_AUDIT_SQL)))
+
+
 def check_lab_sql(db, closed=False, *, resumed=False):
     # 원본과 사본 양쪽에서 요청 근거가 함께 유실돼도 거부한다.
     completed = db.exec_driver_sql("""
@@ -181,6 +210,8 @@ def check_lab_sql(db, closed=False, *, resumed=False):
     """).scalars().all()
     if completed != sorted(expected(chart)[0]["id"] for chart in RECEIPTS):
         raise ValueError("LAB_REQUEST_MISMATCH")
+    if hold_audits(db) != {"EXACT": 1 + 1 + len(INTERRUPTED)}:
+        raise ValueError("LAB_HOLD_AUDIT_MISMATCH")
     for chart in RECEIPTS:
         rows = db.execute(text(f"""
             SELECT l.id, p.chart_no, p.name AS patient_name, l.report_ref, l.received_date, l.exam_kinds,

@@ -28,6 +28,9 @@ class LabHold:
     at: datetime
     version: int
 
+    def outcome(self, case_id: UUID) -> str:
+        return f"OK:{case_id}:{self.version}"
+
 
 @dataclass(frozen=True, repr=False)
 class LabCase:

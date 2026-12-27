@@ -15,10 +15,11 @@ from app.modules.endoscopy_pathology.output_control import proof
 from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
 from app.modules.screening_lab.dashboard import LabDashboardService
 from app.modules.screening_lab.store import PostgresLabStore
+from app.schema_check import guard_fault, version_fault
 from scripts.backup_corrections import negative_controls, read_rows, verify_rows
 from scripts.backup_lab_check import RECEIPTS, REVIEW_STAGE_SQL, check_lab_app, check_lab_sql
 from scripts.backup_seed import FixedClock
-from scripts.prepare_db import TABLES
+from scripts.prepare_db import GUARDS, TABLES
 
 
 PROTECTED_TABLES = ("access_logs", "access_log_reviews", "permission_history", "ledger_exports", "lab_orders", "lab_holds", "form_events", "correction_events")
@@ -142,7 +143,7 @@ def check_owners(rows):
             or not any(kind == "i" for kind, _, _ in inventory)
             or {name for kind, name, _ in inventory if kind == "S"} != {"future_table_id_seq"}
             or {name for kind, name, _ in inventory if kind == "function"}
-            != {"coriops_append_only()", "future_function()"}):
+            != {*(name + "()" for name in GUARDS), "future_function()"}):
         raise ValueError("PUBLIC_OBJECT_OWNER_MISMATCH")
     return inventory
 
@@ -152,6 +153,9 @@ def check_triggers(rows):
     expected = {(table, f"{table}_{suffix}", flags, "O", True, True)
                 for table in PROTECTED_TABLES
                 for suffix, flags in (("no_update", 2 | 1 | 8 | 16), ("no_truncate", 2 | 32))}
+    # 보류 회차의 종결 차단. INSERT(4). 함수와 조건은 schema_check가 정의 전체로 대조한다.
+    expected |= {("lab_cases", "lab_cases_held_no_close", 2 | 1 | 16, "O", False, False),
+                 ("lab_holds", "lab_holds_lock_case", 2 | 1 | 4, "O", False, True)}
     if {tuple(row) for row in rows} != expected:
         raise ValueError("APPEND_ONLY_TRIGGER_MISMATCH")
 
@@ -173,6 +177,8 @@ def verify_protection(db):
     if " ".join(body.split()) != ("BEGIN RAISE EXCEPTION 'APPEND_ONLY_TABLE: %', TG_TABLE_NAME "
                                   "USING ERRCODE = 'insufficient_privilege'; END;"):
         raise ValueError("APPEND_ONLY_FUNCTION_MISMATCH")
+    if version_fault(db) or guard_fault(db):
+        raise ValueError("SCHEMA_GUARD_MISMATCH")
 
 
 def table_signatures(db, *, include_future=True):
@@ -209,7 +215,7 @@ def snapshot(db):
                has_function_privilege('nexus_backup', oid, 'EXECUTE')
         FROM pg_proc WHERE pronamespace='public'::regnamespace ORDER BY proname
     """).all()
-    if functions != [("coriops_append_only", False, False), ("future_function", False, False)]:
+    if functions != [(name, False, False) for name in sorted({*GUARDS, "future_function"})]:
         raise ValueError("FUNCTION_EXECUTE_MISMATCH")
     # 복원 때 FK 생성·검증이 끝나야 한다. 정의도 전후 비교해 제약 자체가 사라진 경우를 잡는다.
     foreign_keys = db.exec_driver_sql("""

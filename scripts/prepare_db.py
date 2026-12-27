@@ -8,6 +8,8 @@ from alembic.config import Config
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Connection
 
+from app.schema_check import HEAD, guard_fault, version_fault
+
 
 ROOT = Path(__file__).resolve().parents[1]
 LEGACY_APPEND = "access_logs, access_log_reviews, permission_history, ledger_exports"
@@ -20,6 +22,11 @@ HOLD_TABLES = f"{LAB_TABLES}, lab_holds"
 APPEND = f"{LEGACY_APPEND}, lab_holds, form_events, correction_events"
 FORM_TABLES = f"{HOLD_TABLES}, form_events"
 TABLES = f"{FORM_TABLES}, correction_events"
+GUARDS = ("coriops_append_only", "coriops_held_no_close", "coriops_hold_locks_case")
+
+
+class SchemaStop(ValueError):
+    """쓰기 전에 멈춘 원인. 고정 코드만 담으므로 그대로 출력할 수 있다."""
 
 
 def roles(db: Connection) -> None:
@@ -67,13 +74,19 @@ def prepare(db: Connection) -> None:
     actual = set(db.execute(text("SELECT tablename FROM pg_tables WHERE schemaname='public'")).scalars())
     if actual:
         if "alembic_version" not in actual:
-            raise ValueError("UNSUPPORTED_LEDGER_SCHEMA")
+            raise SchemaStop("UNSUPPORTED_LEDGER_SCHEMA")
+        if fault := version_fault(db):
+            raise SchemaStop(fault)
         version = db.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
         expected = {"0005_lab_cases": LEGACY_TABLES, "0006_export_actor": LEGACY_TABLES,
                     "0007_lab_safety": LAB_TABLES, "0008_lab_holds": HOLD_TABLES,
-                    "0009_form_events": FORM_TABLES, "0010_corrections": TABLES}.get(version)
+                    "0009_form_events": FORM_TABLES, "0010_corrections": TABLES,
+                    HEAD: TABLES}.get(version)
         if not expected or actual != set(expected.split(", ")):
-            raise ValueError("UNSUPPORTED_LEDGER_SCHEMA")
+            raise SchemaStop("UNSUPPORTED_LEDGER_SCHEMA")
+        # 소유자 변경과 이관보다 먼저 본다. 빠진 보호를 자동으로 다시 만들지 않는다.
+        if fault := guard_fault(db):
+            raise SchemaStop(fault)
     _configure_owners(db, database, actual)
     config = Config(str(ROOT / "alembic.ini"))
     config.set_main_option("script_location", str(ROOT / "migrations"))
@@ -96,8 +109,10 @@ def _configure_owners(db: Connection, database: str, actual: set[str]) -> None:
     # 허용 버전의 기존 객체만 명시적으로 이관한다. 클러스터 전체 REASSIGN OWNED는 하지 않는다.
     for table in sorted(actual):
         db.exec_driver_sql(f"ALTER TABLE public.{table} OWNER TO nexus_migrator")
-    if actual:
-        db.exec_driver_sql("ALTER FUNCTION public.coriops_append_only() OWNER TO nexus_migrator")
+    present = set(db.execute(text("SELECT proname FROM pg_proc WHERE pronamespace='public'::regnamespace")).scalars())
+    for name in GUARDS:
+        if name in present:
+            db.exec_driver_sql(f"ALTER FUNCTION public.{name}() OWNER TO nexus_migrator")
     db.exec_driver_sql("SET LOCAL ROLE nexus_migrator")
     for kind in ("TABLES", "SEQUENCES", "FUNCTIONS"):
         db.exec_driver_sql(f"ALTER DEFAULT PRIVILEGES REVOKE ALL ON {kind} FROM PUBLIC, nexus_app, nexus_backup")
@@ -118,6 +133,8 @@ def main() -> None:
     try:
         with engine.begin() as db:
             prepare(db)
+    except SchemaStop as stop:
+        raise SystemExit(f"DB_PREPARATION_FAILED ({stop})") from None
     except Exception as error:
         # 예외 원문에는 SQL·접속 정보가 있을 수 있다.
         raise SystemExit(f"DB_PREPARATION_FAILED ({type(error).__name__})") from None

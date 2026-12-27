@@ -245,8 +245,9 @@ def place_hold(request: Request, case_id: UUID, service: Service, reason: Annota
     with case_action(request, service, actor, case_id):
         try:
             with service.transaction():
-                chart = service.place_hold(case_id, reason, actor.label, version=version, confirmed=confirmed == "1")
-                audit(request, "CREATE", "lab_hold", subjects=[chart])
+                service.place_hold(case_id, reason, actor.label, version=version, confirmed=confirmed == "1",
+                                   on_saved=lambda chart, key, outcome: audit(
+                                       request, "CREATE", "lab_hold", subjects=[chart], outcome=outcome, event_id=key))
         except UserError:
             raise
         except Exception:

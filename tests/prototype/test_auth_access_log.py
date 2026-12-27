@@ -2908,7 +2908,7 @@ def test_lab_hold_commit_race_and_retry(parts, clock, tmp_path, rollback):
             assert not any(r.target_type == "lab_check" for r in logs(other))
             assert sum(r.target_type == "lab_hold" for r in logs(other)) == 1 and logger.verify()["ok"]
             assert "재검토 시작 저장 여부 불명" in b.get("/lab?stage=HELD").text
-            with pytest.raises(DBAPIError, match="FORM_EVENTS_EXIST"):
+            with pytest.raises(DBAPIError, match="LAB_HOLDS_EXIST"):
                 command.downgrade(alembic_config(), "0007_lab_safety")
             assert PostgresLabStore(other).cases()[0].hold is not None
     finally:
