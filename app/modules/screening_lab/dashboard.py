@@ -376,7 +376,8 @@ class LabDashboardService:
             self._save(case, replace(case, critical_reported_at=now, critical_reported_by=name,
                                      review_history=(*case.review_history, event)))
 
-    def place_hold(self, case_id: UUID, reason: str, actor: str, *, version: int | None, confirmed: bool) -> str:
+    def place_hold(self, case_id: UUID, reason: str, actor: str, *, version: int | None, confirmed: bool,
+                   on_saved: Callable[[str, UUID, str], None]) -> None:
         with self._lock:
             case = self._get(case_id)
             self._version(case, version)
@@ -387,8 +388,11 @@ class LabDashboardService:
             if reason == "LATE_REPLY" and not case.checked_at:
                 raise UserError("완료 후 회신은 확인이 끝난 회차에만 등록하세요.", 422)
             hold = LabHold(reason, self._name(actor, "보류 등록자"), self.now(), case.version + 1)
-            self._store.place_hold(case, hold)
-            return case.record.chart_no
+            key = uuid4()
+            self._store.place_hold(case, hold, key)
+            # 같은 차트의 다른 회차와 섞이지 않게 회차 UUID와 보류 버전을 감사에 남기고, 실제 저장을 다시 대조한다.
+            on_saved(case.record.chart_no, key, hold.outcome(case.id))
+            self._store.confirm_hold(case, hold, key)
 
     def check(self, case_id: UUID, checked_by: str, followup_note: str = "", *, version: int | None,
               on_checked: Callable[[str], None] | None = None) -> None:

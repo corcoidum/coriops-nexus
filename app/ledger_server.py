@@ -11,12 +11,16 @@ from app.demo_server import block_outbound_sockets
 from app.kernel.diagnostics import diagnostic, protect_server_logs
 from app.kernel.network import NetworkPolicy
 from app.modules.endoscopy_pathology.ledger_db import database_url
+from app.schema_check import HEAD, guard_fault, version_fault
 
 
 def check_runtime() -> None:
     engine = create_engine(database_url(), hide_parameters=True)
     try:
         with engine.connect() as db:
+            # 버전이 둘 이상이면 아래 단일 조회부터 실패한다. 원인을 먼저 구별한다.
+            if fault := version_fault(db):
+                raise SystemExit(fault)
             allowed = db.scalar(text("""
                 SELECT current_user = 'nexus_app' AND session_user = current_user
                   AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)
@@ -29,7 +33,7 @@ def check_runtime() -> None:
                          'public.' || quote_ident(tablename), 'TRUNCATE,TRIGGER,REFERENCES')
                        OR (tablename IN ('access_logs','permission_history','access_log_reviews','ledger_exports','lab_holds','form_events','correction_events')
                            AND has_table_privilege('public.' || quote_ident(tablename), 'UPDATE,DELETE'))))
-                  AND (SELECT version_num FROM public.alembic_version) = '0010_corrections'
+                  AND (SELECT version_num FROM public.alembic_version) = :head
                   AND has_table_privilege(to_regclass('public.correction_events'), 'SELECT')
                   AND has_table_privilege(to_regclass('public.correction_events'), 'INSERT')
                   AND has_table_privilege(to_regclass('public.form_events'), 'SELECT')
@@ -39,9 +43,11 @@ def check_runtime() -> None:
                   AND has_table_privilege(to_regclass('public.lab_orders'), 'SELECT')
                   AND NOT has_table_privilege(to_regclass('public.lab_orders'), 'INSERT,UPDATE,DELETE')
                 FROM pg_roles WHERE rolname=current_user
-            """))
+            """), {"head": HEAD})
             if not allowed:
                 raise SystemExit("UNSAFE_LEDGER_DB_ROLE_OR_SCHEMA")
+            if fault := guard_fault(db):
+                raise SystemExit(fault)
     finally:
         engine.dispose()
 

@@ -1,6 +1,6 @@
 # Ontology 데이터 사전
 
-> 원천: `ontology/coriops.yaml` · SHA-256 `5864dd3ca2af1144d69c67b3981ff5a575b52ff4bb08e7907dcd21b97d594e58`
+> 원천: `ontology/coriops.yaml` · SHA-256 `e59a190afb0ed20b8ac55827624671c1f0b4a6953fc1fd58068114539d84cd22`
 > `python scripts/gen_docs.py`가 만든 문서다. 직접 고치지 말고 YAML을 고친 뒤 다시 만든다.
 
 실제 운영 흐름(A04~A13)에 맞춘 정식 모델이다. `implemented`는 실제 테이블이 있고 시험(`tests/prototype/test_ontology.py`)이 열·타입·NULL·FK·UNIQUE 일치를 검사한다. `planned`는 표시된 단계에서 구현한다.
@@ -454,6 +454,8 @@ Sydney 표기 HP-/Neu++/Mon++/Atr+/IM-의 구조화
 | reason | enum | 금지 | enum LabHoldReason |
 | held_by | string | 금지 | — |
 
+제약: 회차마다 한 행 / 등록은 원행을 갱신해 종결과 순서를 하나로 정함 / 회차 UUID와 보류 버전을 적은 성공 감사와 일대일
+
 ### LabReceipt
 
 공통 환자에 연결된 혈액 접수·결과·직원 처리 사실. 임상 판단은 하지 않는다
@@ -487,7 +489,7 @@ Sydney 표기 HP-/Neu++/Mon++/Atr+/IM-의 구조화
 | registered_by | string | 금지 | — |
 | version | integer | 금지 | — |
 
-제약: 공통 환자 대조 / 비어 있지 않은 접수번호 유일 / version 낙관적 동시성 제어
+제약: 공통 환자 대조 / 비어 있지 않은 접수번호 유일 / version 낙관적 동시성 제어 / 보류 회차는 확인 시각과 확인자를 바꿀 수 없음
 
 ### Task
 

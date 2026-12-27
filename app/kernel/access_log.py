@@ -101,10 +101,10 @@ class AccessLogger:
             raise ValueError("EXPORT_PATIENT_UUID_REQUIRED")
         refs = list(dict.fromkeys(s for s in (subjects or []) if s)) or [None]
         if event_id is not None:
-            if len(refs) != 1 or not refs[0] or outcome != "OK":
+            if len(refs) != 1 or not refs[0] or not (outcome == "OK" or outcome.startswith("OK:")):
                 raise ValueError("SINGLE_EVENT_REQUIRED")
-            # PK로 중복을 거부하고 기존 해시 대상인 outcome에도 같은 식별자를 남긴다.
-            outcome = f"OK:{event_id}"
+            # PK로 중복을 거부하고 기존 해시 대상인 outcome에도 식별자를 남긴다. 호출자가 정한 대상이 있으면 그 값을 쓴다.
+            outcome = f"OK:{event_id}" if outcome == "OK" else outcome
         with database_transaction(self._engine) as connection:
             # 순번·직전 해시 읽기·추가를 직렬화한다.
             connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": LOCK_KEY})

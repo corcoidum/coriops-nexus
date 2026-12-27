@@ -20,6 +20,7 @@ from app.kernel.form_requests import digest
 from app.main import create_app
 from app.modules.endoscopy_pathology.ledger_db import PostgresStore, database_url
 from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
+from app.schema_check import HEAD
 from ledger_helpers import import_token, biopsy_row, request_fields, workbook_bytes
 from pdf_helpers import pdf_bytes
 import test_auth_access_log as fixtures
@@ -559,8 +560,10 @@ def test_upgrade_0008_keeps_original_review_hold_and_audit(logged):
             return [db.exec_driver_sql(f"SELECT to_jsonb(t) FROM {table} t ORDER BY id").all()
                     for table in ("patients", "lab_orders", "lab_cases", "lab_holds", "access_logs")]
 
-    # 최신 앱은 0010을 요구한다. 폼 없이 1A 행을 준비하고 0008에서 원본을 다시 읽는다.
+    # 최신 앱은 head를 요구한다. 폼 없이 1A 행을 준비하고 0008에서 원본을 다시 읽는다.
+    # 0011의 종결 차단은 보류가 생긴 뒤에는 되돌릴 수 없으므로 보류 전에 0010으로 맞춘다.
     try:
+        command.downgrade(config, "0010_corrections")
         key = uuid4()
         fixtures.source_order(service.engine, key)
         lab.register(intake_id=key, report_ref="TEST-LAB-0101", chart_no="T-L0101", patient_name="테스트혈액",
@@ -582,7 +585,7 @@ def test_upgrade_0008_keeps_original_review_hold_and_audit(logged):
     assert lab.alert_counts() == dict(critical=1, holds=1, unreported_reviews=0, other_reviews=0)
     with service.engine.connect() as db:
         assert db.exec_driver_sql("SELECT count(*) FROM form_events").scalar_one() == 0
-        assert db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0010_corrections"
+        assert db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == HEAD
 
 
 def test_repeat_without_number_keeps_13_columns_and_blank_signatures(logged):

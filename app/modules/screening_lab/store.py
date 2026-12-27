@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, fields, replace
 from datetime import datetime
 from threading import RLock
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from sqlalchemy import Boolean, CheckConstraint, Column, Date, DateTime, ForeignKey, Index, Integer, MetaData, Table, Text, insert, select, text, update
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PgUUID
@@ -15,6 +15,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from app.kernel.database import connection, transaction
 from app.kernel.patients import PatientConflict, ensure_patient, patients
+from app.kernel.security_db import access_logs
 from app.kernel.web import UserError
 
 from .ledger import LabItem, LabRecord
@@ -113,8 +114,11 @@ class MemoryLabStore:
             self._cases[case.id] = replace(case, version=(expected or 0) + 1,
                                           created_at=case.created_at or now, updated_at=now)
 
-    def place_hold(self, case: LabCase, hold: LabHold) -> None:
+    def place_hold(self, case: LabCase, hold: LabHold, key: UUID) -> None:
         self.write(replace(case, hold=hold), hold.at, case.version)
+
+    def confirm_hold(self, case: LabCase, hold: LabHold, key: UUID) -> None:
+        pass  # 메모리 시연에는 접속기록이 없다.
 
     def reset(self, cases: dict[UUID, LabCase]) -> None:
         with self._lock:
@@ -189,7 +193,7 @@ class PostgresLabStore:
                 .outerjoin(lab_orders, o.id == lab_cases.c.id)
                 .outerjoin(lab_holds, lab_holds.c.case_id == lab_cases.c.id))
 
-    def place_hold(self, case: LabCase, hold: LabHold) -> None:
+    def place_hold(self, case: LabCase, hold: LabHold, key: UUID) -> None:
         # 결과·이력·기존 확인은 건드리지 않고 버전으로 종결·중복 보류와 경합을 판별한다.
         with transaction(self.engine) as db:
             changed = db.execute(update(lab_cases).where(
@@ -197,8 +201,23 @@ class PostgresLabStore:
             ).values(version=hold.version, updated_at=hold.at))
             if changed.rowcount != 1:
                 raise UserError("회차가 변경됐습니다. 종결을 중지하고 최신 회차와 보류 여부를 다시 확인하세요.", 409)
-            db.execute(insert(lab_holds).values(id=uuid4(), case_id=case.id, case_version=hold.version,
+            db.execute(insert(lab_holds).values(id=key, case_id=case.id, case_version=hold.version,
                        reason=hold.reason, held_by=hold.by, created_at=hold.at, updated_at=hold.at))
+
+    def confirm_hold(self, case: LabCase, hold: LabHold, key: UUID) -> None:
+        """같은 트랜잭션에서 회차·보류·성공 감사가 한 행씩인지 다시 읽는다. 오류 없는 생략이나 중복도 전부 취소한다."""
+        h, log = lab_holds.c, access_logs.c
+        prefix = f"OK:{case.id}:"
+        with connection(self.engine) as db:
+            saved = db.execute(select(h.id, h.case_version, h.reason, h.held_by, lab_cases.c.version).join(
+                lab_cases, lab_cases.c.id == h.case_id).where(h.case_id == case.id)).tuples().all()
+            audited = db.execute(select(log.id, log.outcome, log.action, log.actor_label).where(
+                log.subject_ref == case.record.chart_no, log.target_type == "lab_hold",
+                log.outcome.startswith(prefix, autoescape=True))).tuples().all()
+        if saved != [(key, hold.version, hold.reason, hold.by, hold.version)]:
+            raise RuntimeError("LAB_HOLD_MISSING")
+        if audited != [(key, hold.outcome(case.id), "CREATE", hold.by[:40])]:
+            raise RuntimeError("LAB_HOLD_AUDIT_MISMATCH")
 
     def known_id(self, case_id: UUID) -> UUID | None:
         # 오류 트랜잭션이 끝난 뒤에만 사용한다. 경합 중인 행을 잠그거나 감사 순번을 기다리지 않는다.
