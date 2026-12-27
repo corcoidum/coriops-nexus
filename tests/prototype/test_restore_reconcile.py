@@ -13,7 +13,7 @@ from app.kernel.access_log import AccessLogger
 from app.kernel.database import transaction
 from scripts import restore_reconcile
 from scripts.prepare_db import SchemaStop, prepare
-from scripts.restore_gate import decide, install
+from scripts.restore_gate import decide, gate_faults, install
 from scripts.restore_reconcile import NOT_COMPARED, UNKNOWN, read_copy, reconcile, review_state
 from scripts.restore_seal import RestoreStop, access_rules, check_copy, require_target, seal_faults
 import test_auth_access_log as auth
@@ -305,9 +305,42 @@ def test_ledger_holds_stay_pending_when_the_version_could_not_record_them():
     value["stops"] = [dict(id=A, reason="CORRECTION", seq=3, at=at(9))]
     value["window"]["final_sequence"] = 3
     found = judge(value, copy)
-    assert codes(found) == {("HOLD_NOT_RECORDED", A)} and found["coverage"]["gaps"] == [UNKNOWN]
+    assert codes(found) == {("HOLD_NOT_RECORDED", A)} and found["coverage"]["gaps"] == [UNKNOWN, "STOP_LEDGER_UNCORROBORATED"]
     assert found["receipts"] == {A: row("HOLD", findings=["HOLD_NOT_RECORDED"], held=["STOP_LEDGER"]), B: row()}
     assert decide(value, found, found)["closable"] == {A: False, B: True}
+    # 대장에서 줄을 빼고 순번까지 다시 매기면 보류는 찾을 수 없다. 확인하지 못했다는 사실은 남는다.
+    value["stops"], value["window"]["final_sequence"] = [], 2
+    found = judge(value, copy)
+    assert found["findings"] == [] and "STOP_LEDGER_UNCORROBORATED" in found["coverage"]["gaps"]
+    assert not found["coverage"]["complete"] and found["reasons"] == ["COVERAGE_UNKNOWN", *UNDECIDED]
+
+
+@pytest.mark.parametrize("change", [dict(patient_name="테스트혈액"), dict(reason=None), dict(seq="3"), dict(id=None), dict(at=None)])
+def test_stop_ledger_accepts_only_its_own_fields(change):
+    copy = copy_of(a=dict(hold=["CORRECTION", 4]))
+    value = evidence_for(copy)
+    value["stops"][0].update(change)
+    with pytest.raises((RestoreStop, TypeError, AttributeError)):
+        judge(value, copy)
+
+
+def test_older_copy_against_a_newer_baseline_is_not_recorded_instead_of_an_error():
+    """0005 사본과 이후 버전의 기준표. 없는 상태를 0건이나 불일치로 바꾸지 않고, 기준표와 대장의 미결은 남긴다."""
+    unknown = dict(hold=UNKNOWN, correction=UNKNOWN, review=UNKNOWN)
+    copy = copy_of(a=unknown, b=unknown)
+    copy.update(orders=None, links=[], audited=dict(lab_entry=2), schema="0005_lab_cases")
+    newer = copy_of(a=dict(hold=["CORRECTION", 4], correction=[1, "CANCEL"], review="STARTED", unreported=True))
+    value = evidence_for(newer)
+    found = judge(value, copy)
+    assert found["receipts"][A]["pending"] == ["CORRECTION", "CRITICAL_UNREPORTED", "HOLD", "REVIEW_INTERRUPTED"]
+    assert found["receipts"][A]["findings"] == ["CORRECTION_NOT_RECORDED", "CRITICAL_CONFLICT", "HOLD_NOT_RECORDED", "REVIEW_NOT_RECORDED"]
+    assert found["receipts"][A]["hold_sources"] == ["STATE_BASELINE", "STOP_LEDGER"]
+    assert found["receipts"][B] == row() and found["coverage"]["gaps"] == [UNKNOWN] and found["decision"] == "HOLD_EXCEL"
+    # 반대로 기준표가 옛 버전이면 사본의 보류를 지어낸 차이로 보지 않는다.
+    older = evidence_for(newer)
+    older["state"] = dict(copy, at=at(13))
+    assert not {"HOLD_EXTRA", "HOLD_MISMATCH"} & {code for code, _ in codes(judge(older, newer))}
+    assert UNKNOWN in judge(older, newer)["coverage"]["gaps"]
 
 
 def test_hold_written_after_the_outage_is_not_a_conflict_with_the_baseline():
@@ -419,6 +452,9 @@ def test_unattributed_audit_gap_in_the_copy_never_opens_a_work_copy():
 
 @pytest.mark.parametrize("change", [
     lambda row: row.update(chart_no="4A01"), lambda row: row.update(kind="OTHER"), lambda row: row.pop("report_ref"),
+    lambda row: row.update(report_ref=None), lambda row: row.update(report_ref=7), lambda row: row.update(exam_kinds="AB"),
+    lambda row: row.update(exam_kinds=[None]), lambda row: row.update(seq=True), lambda row: row.update(date="2026-11-5"),
+    lambda row: row.update(patient_name=None), lambda row: row.update(patient_name="테스트\n"),
     lambda row: row.update(patient_name="이름"), lambda row: row.update(note="합성"), lambda row: row.update(id="not-a-uuid"), lambda row: row.update(date="11-05"),
 ])
 def test_unusable_evidence_stops_instead_of_being_skipped(change):
@@ -535,7 +571,18 @@ def test_installed_gate_allows_only_confirmed_receipts(logged):
         decision = dict(closable={str(first): False, str(second): True, str(exam_id): False, C: False}, supplement=[named], unconfirmed=0)
         with pytest.raises(RestoreStop, match="^GATE_COUNT_MISMATCH$"), db.begin_nested():
             install(db, dict(decision, closable={str(second): True, str(exam_id): False, C: False}))
-        assert install(db, decision) == dict(closable=1, blocked=3, supplement=1, unconfirmed=0)
+        counts = install(db, decision)
+        assert counts == dict(closable=1, blocked=3, supplement=1, unconfirmed=0) and gate_faults(db, counts) == []
+        for sql, fault in (("ALTER TABLE exams DISABLE TRIGGER restore_gate", "GATE_TRIGGER"),
+                           ("DROP TRIGGER restore_gate ON exam_results", "GATE_TRIGGER"),
+                           ("CREATE OR REPLACE FUNCTION restore_gate.no_intake() RETURNS trigger LANGUAGE plpgsql AS "
+                            "'BEGIN RETURN NEW; END'", "GATE_FUNCTION"),
+                           ("UPDATE restore_gate.receipts SET closable = true", "GATE_LIST"),
+                           ("ALTER ROLE CURRENT_USER SET session_replication_role = replica", "GATE_SETTING")):
+            with db.begin_nested() as broken:
+                db.exec_driver_sql(sql)
+                assert gate_faults(db, counts) == [fault]
+                broken.rollback()
 
         def stops(code, sql, **values):
             with pytest.raises(DBAPIError) as error, db.begin_nested():
@@ -596,6 +643,8 @@ def test_copy_is_checked_before_it_is_sealed_or_gated(clean, ddl, stop):
         db.exec_driver_sql(ddl)
         if stop is None:
             assert check_copy(db) == "0011_lab_hold_guard"
+            with pytest.raises(RestoreStop, match="^WORK_COPY_NOT_CLOSED$"):
+                check_copy(db, closed=True)
         else:
             with pytest.raises(RestoreStop, match=f"^{stop}$"):
                 check_copy(db)
@@ -611,6 +660,7 @@ def test_prepare_names_a_sealed_copy_and_a_wrong_database_before_writing(clean):
         db.exec_driver_sql(f"ALTER DATABASE {name} SET default_transaction_read_only = on")
         # 세션에서 읽기 전용을 풀어도 봉인된 DB로 본다.
         db.exec_driver_sql("SET LOCAL default_transaction_read_only = off")
+        assert check_copy(db, closed=True) == "0011_lab_hold_guard"
         for stop, call in ((SchemaStop, prepare), (RestoreStop, check_copy)):
             with pytest.raises(stop, match="^RESTORE_COPY_SEALED$"):
                 call(db)

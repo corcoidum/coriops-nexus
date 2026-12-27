@@ -1,7 +1,7 @@
 """합성 복원 리허설 전용. 검증 작업본 W를 앱에 열기 전에, 봉인본 E의 대조 결과와 같은 범위만 업무를 허용한다.
 
 막을 회차를 손으로 적지 않는다. 표준입력의 {"evidence": 근거, "report": E의 대조 출력}을 받아 W에서 같은 대조를 다시 하고,
-결과가 전부 같을 때만 목록을 만든다. 거부하면 W도 읽기 전용으로 닫는다. 다시 여는 명령은 없고 새로 복원한다.
+결과가 전부 같을 때만 목록을 만든다. W는 만들 때부터 닫혀 있고, 관문이 저장된 것을 확인한 뒤에만 열린다.
 """
 
 import json
@@ -12,12 +12,12 @@ from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.pool import NullPool
 
 from app.kernel.database import transaction
-from scripts.restore_reconcile import FIELDS, UNKNOWN, _row, compare
+from scripts.restore_reconcile import FIELDS, UNKNOWN, _row, compare, validate
 from scripts.restore_seal import DATABASE, RestoreStop, check_copy, require_target
 
 
 # 복원점 뒤가 유실됐거나 옛 버전이면 언제나 남는 한계다. 나머지 공백은 근거를 보완하기 전에는 열지 않는다.
-KNOWN_GAPS = {"AUDIT_TAIL_UNEXPLAINED", UNKNOWN}
+KNOWN_GAPS = {"AUDIT_TAIL_UNEXPLAINED", "STOP_LEDGER_UNCORROBORATED", UNKNOWN}
 # 회차에 붙지 않아도 어느 회차가 미해결인지 정하는 데 지장이 없는 차이. 그 밖에는 어느 회차인지 모르는 차이다.
 NOT_RECEIPT = {"AUDIT_TAIL_MISSING", "UNSUPPORTED_CHANGED", "ACCOUNT_REVERTED", "ACCOUNT_MISSING", "ACCOUNT_EXTRA"}
 
@@ -89,6 +89,13 @@ def decide(evidence: dict, report: dict, found: dict) -> dict:
     return dict(closable=closable, supplement=supplement, unconfirmed=len(absent) - len(supplement))
 
 
+def _counts(db: Connection) -> dict:
+    return dict(db.execute(text("""SELECT
+        (SELECT count(*) FROM restore_gate.receipts WHERE closable) AS closable,
+        (SELECT count(*) FROM restore_gate.receipts WHERE NOT closable) AS blocked,
+        (SELECT count(*) FROM restore_gate.lost) AS supplement""")).mappings().one())
+
+
 def install(db: Connection, decision: dict) -> dict:
     db.exec_driver_sql(GATE)
     for key, closable in decision["closable"].items():
@@ -97,10 +104,7 @@ def install(db: Connection, decision: dict) -> dict:
         db.execute(text("INSERT INTO restore_gate.lost VALUES (:id, :chart_no, :patient_name, :date, :report_ref, "
                         "CAST(:exam_kinds AS jsonb))"), {**row, "exam_kinds": json.dumps(row["exam_kinds"])})
     # 넘긴 건수가 아니라 저장된 건수를 다시 센다. 사본의 모든 회차가 목록에 있어야 한다.
-    counts = dict(db.execute(text("""SELECT
-        (SELECT count(*) FROM restore_gate.receipts WHERE closable) AS closable,
-        (SELECT count(*) FROM restore_gate.receipts WHERE NOT closable) AS blocked,
-        (SELECT count(*) FROM restore_gate.lost) AS supplement""")).mappings().one(), unconfirmed=decision["unconfirmed"])
+    counts = dict(_counts(db), unconfirmed=decision["unconfirmed"])
     unlisted = db.scalar(text("""SELECT count(*) FROM (SELECT id FROM public.lab_cases UNION ALL SELECT id FROM public.exams) c
         WHERE NOT EXISTS (SELECT FROM restore_gate.receipts r WHERE r.id = c.id)"""))
     if (unlisted or counts["closable"] + counts["blocked"] != len(decision["closable"])
@@ -109,24 +113,63 @@ def install(db: Connection, decision: dict) -> dict:
     return counts
 
 
+def gate_faults(db: Connection, counts: dict) -> list[str]:
+    """관문이 저장된 그대로 켜져 있는지 카탈로그에서 다시 본다."""
+    triggers = {f"{name} {definition}": enabled for name, definition, enabled in db.execute(text("""
+        SELECT tgrelid::regclass::text, pg_get_triggerdef(oid), tgenabled::text FROM pg_trigger WHERE tgname = 'restore_gate'"""))}
+    wanted = {f"{table} CREATE TRIGGER restore_gate BEFORE {when} ON public.{table} FOR EACH ROW EXECUTE FUNCTION "
+              f"restore_gate.{function}()" for table, when, function in (
+                  ("lab_cases", "INSERT OR UPDATE", "check_case"), ("exams", "INSERT", "no_intake"),
+                  ("exam_results", "INSERT OR UPDATE", "check_result"))}
+    bodies = db.scalars(text("SELECT prosrc FROM pg_proc WHERE pronamespace = to_regnamespace('restore_gate')")).all()
+    checks = {
+        "GATE_TRIGGER": set(triggers) != wanted or set(triggers.values()) != {"O"},
+        "GATE_FUNCTION": len(bodies) != 3 or not all(f"$${body}$$" in GATE for body in bodies),
+        "GATE_LIST": _counts(db) != {name: counts[name] for name in ("closable", "blocked", "supplement")},
+        # 트리거를 건너뛰게 하거나 읽기 전용을 덮는 설정이 남아 있으면 안 된다.
+        "GATE_SETTING": db.scalar(text("SELECT EXISTS (SELECT FROM pg_db_role_setting WHERE setrole <> 0 "
+                                       "OR setconfig <> ARRAY['default_transaction_read_only=on'])")),
+    }
+    return [code for code, failed in checks.items() if failed]
+
+
+def _protected(db: Connection, counts: dict, *, closed: bool) -> None:
+    require_target(db, "w")
+    check_copy(db, closed=closed)
+    if faults := gate_faults(db, counts):
+        raise RestoreStop("GATE_NOT_PROTECTED: " + ",".join(faults))
+
+
 def gate(admin: Engine, raw: str) -> dict:
+    """W는 만들 때부터 닫혀 있다. 어느 단계에서 멈추거나 끊겨도 마지막 커밋 전에는 닫힌 상태가 그대로다.
+
+    1) 닫힌 채로 관문을 저장하고 2) 새 연결에서 저장된 보호를 확인한 거래만 닫힘을 푼다. 실패를 되돌리는 명령은 없다."""
     with admin.connect() as db:
         require_target(db, "w")
-        version = check_copy(db)
+        version = check_copy(db, closed=True)
+        if db.scalar(text("SHOW default_transaction_read_only")) != "on":
+            raise RestoreStop("WORK_COPY_NOT_CLOSED")  # 역할 설정이 DB 설정을 덮었다.
         if db.scalar(text("SELECT to_regnamespace('restore_gate') IS NOT NULL")):
             raise RestoreStop("GATE_PRESENT")
-    try:
-        value = json.loads(raw)
-        with transaction(admin) as db:
-            db.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            _, found = compare(db, value["evidence"])
-            counts = install(db, decide(value["evidence"], value["report"], found))
-    except Exception:
-        # 관문 없이 열리지 않게 닫는다. 이름과 무관하게 관리 계정으로 뜨는 main도 저장하지 못한다.
-        with admin.begin() as db:
-            db.exec_driver_sql(f"ALTER DATABASE {DATABASE} SET default_transaction_read_only = on")
-        raise
-    return dict(status="GATED", version=version, **counts)
+    value = json.loads(raw)
+    validate(value["evidence"])
+    with transaction(admin) as db:
+        db.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ WRITE")
+        require_target(db, "w")
+        _, found = compare(db, value["evidence"])
+        counts = install(db, decide(value["evidence"], value["report"], found))
+    unlock(admin, counts)
+    # 열렸어도 확인하지 못한 범위는 그대로다. 재개 근거가 아니다.
+    return dict(status="GATED", version=version, limits=found["coverage"]["gaps"], **counts)
+
+
+def unlock(admin: Engine, counts: dict) -> None:
+    with transaction(admin) as db:
+        db.exec_driver_sql("SET TRANSACTION READ WRITE")
+        _protected(db, counts, closed=True)
+        db.exec_driver_sql(f"ALTER DATABASE {DATABASE} RESET default_transaction_read_only")
+    with admin.connect() as db:
+        _protected(db, counts, closed=False)
 
 
 def main() -> None:

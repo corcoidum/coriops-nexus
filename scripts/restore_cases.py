@@ -42,8 +42,9 @@ LINKS = {"HOLD_ONLY": 4, "UNLINKED": 4}
 LEGACY = {"L1": "T-4B01", "L2": "T-4B02", "L3": "T-4B02", "L4": "T-4B02", "L5": "T-4B05", "L6": "T-4B06", "L7": "T-4B07"}
 LEGACY_LOST, LEGACY_HELD, LEGACY_NO_ORDER = ("L5", "L6", "L7"), ("L2", "L3"), ("L6", "L7")
 # 관문에 저장돼야 하는 건수. 0010은 PENDING_LATER와 LATER에서 미결·차이가 없는 여덟 회차만 종결할 수 있다.
-GATE_COUNTS = dict(closable=8, blocked=12, supplement=2, unconfirmed=0)
-LEGACY_COUNTS = dict(closable=2, blocked=5, supplement=2, unconfirmed=1)
+GATE_COUNTS = dict(limits=["AUDIT_TAIL_UNEXPLAINED"], closable=8, blocked=12, supplement=2, unconfirmed=0)
+LEGACY_LIMITS = ["AUDIT_TAIL_UNEXPLAINED", "NOT_RECORDED_IN_VERSION", "STOP_LEDGER_UNCORROBORATED"]
+LEGACY_COUNTS = dict(limits=LEGACY_LIMITS, closable=2, blocked=5, supplement=2, unconfirmed=1)
 
 S, I, O, L, A = "STATE_BASELINE", "INTAKE", "ORDER", "STOP_LEDGER", "AUDIT_ANCHOR"
 # 시점별 기대 판정: 0 복원점, 1 R6만 보류한 뒤, 2 나머지 변화까지. 감사의 유실 행 수는 원본에서 따로 센다.

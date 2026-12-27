@@ -26,8 +26,14 @@ VERSIONS = {"main": "800ba1661bf7e5ca43aa470a2a1649673cf1b789",  # 0005_lab_case
             "pr36": "631d7d7546fb8a407887f324db46f1bd1912242a",  # 0011_lab_hold_guard
             "now": None}
 COPIES = ("e", "e-layers", "e-omitted", "w-open", "w-supplement", "w-now", "w-refused")
-LEGACY = ("e-legacy", "w-legacy", "w-old", "w-closed")
+LEGACY = ("e-legacy", "w-legacy", "w-old", "w-closed", "w-early", "w-raise", "w-exit", "w-halt", "w-fault",
+          "w-wait")
+# 관문 없는 위험 재현용 대조군 셋만 열린 채로 만든다. 나머지 작업본은 네트워크를 열기 전의 초기화 단계에서 닫는다.
+CONTROLS = ("w-open", "w-now", "w-legacy")
+CLOSED = tuple(name for name in (*COPIES, *LEGACY) if name.startswith("w-") and name not in CONTROLS)
+CLOSE = "ALTER DATABASE coriops_restore_test SET default_transaction_read_only = on;\n"
 CLUSTERS = ("source", "source-legacy", *COPIES, *LEGACY)
+NAME = "테스트혈액"  # 근거와 앱에 쓰는 합성 이름. 도구의 출력과 DB 로그에 나오면 실패다.
 SEALED_DB, OPEN_DB = "coriops_restore_test", "coriops"
 REFUSED = "pg_hba.conf rejects connection"
 # prepare_db는 구버전에서 원인을 ValueError로만 출력한다. 원인 코드는 같은 이미지에서 함수를 직접 불러 확인한다.
@@ -42,7 +48,7 @@ with create_engine('postgresql+psycopg://').begin() as db:
 """
 
 
-def stack(project, passwords, archives, keys, nets):
+def stack(project, passwords, archives, keys, nets, close):
     """클러스터마다 내부 전용 망과 암호가 다르다. 읽기 컨테이너에는 관리자·앱 암호를 주지 않는다."""
     services = {}
     for name in CLUSTERS:
@@ -59,6 +65,7 @@ def stack(project, passwords, archives, keys, nets):
         services["db-" + name] = dict(
             image="postgres:16.14-alpine", networks=net, tmpfs=["/var/lib/postgresql/data"],
             command=["postgres", "-c", f"cluster_name={project}-{name}"],
+            volumes=[f"{close}:/docker-entrypoint-initdb.d/close.sql:ro"] if name in CLOSED else [],
             environment=dict(POSTGRES_DB=OPEN_DB if name.startswith("source") else SEALED_DB, POSTGRES_USER="rehearsal",
                              POSTGRES_PASSWORD=secret["admin"]),
             healthcheck=dict(test=["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "rehearsal"],
@@ -87,12 +94,12 @@ def stack(project, passwords, archives, keys, nets):
 
 
 def subnets():
-    """앱의 허용 대역(172.16.0.0/12) 안에서 비어 있는 /24를 골라 나눈다. Docker 기본 배정은 망이 많으면 대역 밖으로
+    """앱의 허용 대역(172.16.0.0/12) 안에서 비어 있는 /23을 골라 나눈다. Docker 기본 배정은 망이 많으면 대역 밖으로
     나가고, 그러면 앱이 업무 요청에 닿기 전에 접속부터 거부해 차단 시험과 대조군이 모두 무의미해진다."""
     ids = subprocess.check_output(["docker", "network", "ls", "-q"], text=True).split()
     found = json.loads(subprocess.check_output(["docker", "network", "inspect", *ids], text=True))
     used = [ip_network(c["Subnet"]) for n in found for c in n["IPAM"].get("Config") or [] if ":" not in c.get("Subnet", ":")]
-    free = [net for net in ip_network("172.16.0.0/12").subnets(new_prefix=24) if not any(net.overlaps(u) for u in used)]
+    free = [net for net in ip_network("172.16.0.0/12").subnets(new_prefix=23) if not any(net.overlaps(u) for u in used)]
     if not free:
         raise SystemExit("NO_FREE_TEST_NETWORK")
     return list(secrets.choice(free).subnets(new_prefix=28))
@@ -179,8 +186,10 @@ class Rehearsal:
         return done["version"]
 
     def gate(self, name, value):
-        return json.loads(self.run("admin-" + name, "python", "-m", "scripts.restore_gate", database=SEALED_DB,
-                                   stdin=json.dumps(value)).stdout)
+        done = self.run("admin-" + name, "python", "-m", "scripts.restore_gate", database=SEALED_DB, stdin=json.dumps(value))
+        assert NAME not in done.stdout + done.stderr and not self.database_log(name, NAME), "NAME_LOGGED"
+        assert self.local(name, "SHOW default_transaction_read_only", SEALED_DB) == "off", "GATE_NOT_OPEN"
+        return json.loads(done.stdout)
 
     def open_name(self, name):
         """작업본만 여는 단계. 접속 중인 DB는 이름을 바꿀 수 없어 postgres DB에서 실행한다."""
@@ -291,10 +300,15 @@ def check_layers(r, legacy):
 def check_controls(r, context, legacy, reports):
     """막지 않은 같은 복원본. 여기서 정상 동작하지 않으면 앞의 거부는 증거가 아니다."""
     def opened(name):
+        # 닫힌 채로 만들지 않은 사본에는 관문을 두지 않는다. 닫아 주지도 않는다.
+        before = r.probe("admin-" + name, "state", database=SEALED_DB)
+        r.refused("admin-" + name, "RESTORE_STOPPED (WORK_COPY_NOT_CLOSED)", command=("python", "-m", "scripts.restore_gate"),
+                  stdin="{}", database=SEALED_DB)
+        assert r.probe("admin-" + name, "state", database=SEALED_DB) == before, "REFUSED_COPY_CHANGED"
         r.refused("prepare-now-" + name, "DB_PREPARATION_FAILED (DEDICATED_DATABASE_REQUIRED)", database=SEALED_DB)
         r.open_name(name)
 
-    together(*((opened, name) for name in ("w-open", "w-now", "w-legacy")))
+    together(*((opened, name) for name in CONTROLS))
     r.refused("admin-w-open", "DEDICATED_RESTORE_REQUIRED", command=("python", "-m", "scripts.restore_gate"), stdin="{}")
 
     def previous():
@@ -344,25 +358,52 @@ def check_controls(r, context, legacy, reports):
         assert sum(r.database_log("w-old", "ERROR:  " + code) for code in (
             "RESTORE_INTAKE_BLOCKED", "RESTORE_CLOSE_BLOCKED")) == found["blocked"], "GATE_CAUSE_MISMATCH"
 
+    def stays_closed(name):
+        """거부되거나 끊긴 작업본을 새 연결과 main 서버로 확인한다. 업무 행도 성공 감사도 늘지 않아야 한다."""
+        r.open_name(name)
+        before = r.probe("admin-" + name, "state")
+        assert before["rows"] == legacy["rows"], "REFUSED_COPY_CHANGED"
+        r.refused("prepare-now-" + name, "DB_PREPARATION_FAILED (RESTORE_COPY_SEALED)")
+        r.up("app-main-" + name)
+        found = r.probe("admin-" + name, "main_writes", dict(legacy, host="app-main-" + name))
+        r.stop("app-main-" + name)
+        assert found["unchanged"] and not found["closed"] and set(found["statuses"]) <= {500, 0}, "REFUSED_COPY_WROTE"
+        assert r.probe("admin-" + name, "state") == before, "REFUSED_COPY_CHANGED"
+
     def refused_gate():
-        """미해결 회차 하나를 뺀 결과와 빈 근거. 관문이 거부하면 이어서 앱을 열어도 저장되지 않아야 한다."""
+        """미해결 회차 하나를 뺀 결과."""
         value = json.loads(json.dumps(reports["e"]))
         value["report"]["receipts"].pop(context["keys"]["R6"])
-        for name, raw, cause in (("w-refused", json.dumps(value), "RESTORE_REPORT_MISMATCH"), ("w-closed", "{}", "INVALID_EVIDENCE")):
-            r.refused("admin-" + name, f"RESTORE_STOPPED ({cause})", command=("python", "-m", "scripts.restore_gate"),
-                      stdin=raw, database=SEALED_DB)
-            r.open_name(name)
-        before = states(r, "admin-", "w-refused", "w-closed")
+        r.refused("admin-w-refused", "RESTORE_STOPPED (RESTORE_REPORT_MISMATCH)", command=("python", "-m", "scripts.restore_gate"),
+                  stdin=json.dumps(value), database=SEALED_DB)
+        r.open_name("w-refused")
+        before = r.probe("admin-w-refused", "state")
         for version, cause in (("pr35", "DB_PREPARATION_FAILED"), ("pr36", "DB_PREPARATION_FAILED"),
                                ("now", "DB_PREPARATION_FAILED (RESTORE_COPY_SEALED)")):
             r.refused(f"prepare-{version}-w-refused", cause)
         r.refused("app-pr35-w-refused", "OperationalError")
-        r.up("app-main-w-closed")
-        found = r.probe("admin-w-closed", "main_writes", dict(legacy, host="app-main-w-closed"))
-        assert found["unchanged"] and not found["closed"] and set(found["statuses"]) <= {500, 0}, "REFUSED_COPY_WROTE"
-        assert states(r, "admin-", *before) == before, "REFUSED_COPY_CHANGED"
+        assert r.probe("admin-w-refused", "state") == before, "REFUSED_COPY_CHANGED"
 
-    together((previous,), (current,), (oldest,), (gated,), (gated_legacy,), (refused_gate,))
+    def refused_input():
+        r.probe("admin-w-closed", "bad_inputs", dict(value=reports["e-legacy"]), database=SEALED_DB)
+        assert not r.database_log("w-closed", NAME), "NAME_LOGGED"
+        stays_closed("w-closed")
+
+    def refused_early():
+        """대상은 맞지만 사본 검사에서 멈춘다. 바른 근거를 내도 관문까지 가지 않는다."""
+        r.local("w-early", "CREATE ROLE synthetic_login LOGIN")
+        r.refused("admin-w-early", "RESTORE_STOPPED (RESTORE_ROLES_PRESENT)", command=("python", "-m", "scripts.restore_gate"),
+                  stdin=json.dumps(reports["e-legacy"]), database=SEALED_DB)
+        stays_closed("w-early")
+
+    def stopped(name, stage):
+        r.probe("admin-" + name, "stopped_gate", dict(stage=stage, value=reports["e-legacy"]), database=SEALED_DB)
+        assert not r.database_log(name, NAME), "NAME_LOGGED"
+        stays_closed(name)
+
+    together((previous,), (current,), (oldest,), (gated,), (gated_legacy,), (refused_gate,), (refused_input,), (refused_early,),
+             (stopped, "w-raise", "raise"), (stopped, "w-exit", "exit"), (stopped, "w-halt", "halt"), (stopped, "w-fault", "unprotected"),
+             (stopped, "w-wait", "wait"))
 
 
 def main():
@@ -385,8 +426,10 @@ def main():
     archives.mkdir()
     keys.mkdir()
     passwords = {name: {kind: secrets.token_hex(24) for kind in ("admin", "app", "reader")} for name in CLUSTERS}
+    close = work / "close.sql"
+    close.write_text(CLOSE, encoding="utf-8")
     config.touch(mode=0o600)
-    config.write_text(stack(project, passwords, archives, keys, nets), encoding="utf-8")
+    config.write_text(stack(project, passwords, archives, keys, nets, close), encoding="utf-8")
     r = Rehearsal(project, config, passwords)
     try:
         build(project)
@@ -401,8 +444,15 @@ def main():
 
         def restore(name):
             r.up("db-" + name)
+            # 닫힌 작업본에는 이 복원 명령의 연결만 명시적으로 쓴다. 복원 전후 모두 새 연결은 읽기 전용이다.
+            shown = "on" if name in CLOSED else "off"
+            assert r.local(name, "SHOW default_transaction_read_only", SEALED_DB) == shown, "WORK_COPY_NOT_CLOSED"
+            if name == "w-open":  # 닫히지 않은 사본에는 쓰기 예외를 주지 않는다.
+                r.refused("archive-" + name, "WORK_COPY_NOT_CLOSED", command=("restore-test", files["source"]),
+                          database=SEALED_DB, env=["CORIOPS_RESTORE_CLOSED_COPY=1"])
             r.run("archive-" + name, "restore-test", files["legacy" if name in LEGACY else "source"],
-                  database=SEALED_DB)
+                  database=SEALED_DB, env=["CORIOPS_RESTORE_CLOSED_COPY=1"] if name in CLOSED else ())
+            assert r.local(name, "SHOW default_transaction_read_only", SEALED_DB) == shown, "WORK_COPY_NOT_CLOSED"
 
         with ThreadPoolExecutor(4) as pool:
             list(pool.map(restore, (*COPIES, *LEGACY)))
@@ -440,7 +490,7 @@ def main():
             tracks = pool.submit(sealed_track), pool.submit(check_controls, r, context, legacy, reports)
             kept = tracks[0].result()
             tracks[1].result()
-        print("W: 관문 없는 대조군은 main·#35·#36 정상 업무와 두 위험 재현. 관문은 E의 대조와 건수가 같고 미해결 종결 0건, 거부된 관문 뒤 저장 0건", flush=True)
+        print("W: 관문 없는 대조군은 main·#35·#36 정상 업무와 두 위험 재현. 관문은 E의 대조와 건수가 같고 미해결 종결 0건, 거부·중단된 관문 여덟 사본은 닫힌 채 저장 0건", flush=True)
 
         # 작업본에 쓴 뒤에도 원본·E·암호문은 처음과 같다.
         assert r.probe("reader-e", "state") == kept["e"], "SEALED_COPY_CHANGED"

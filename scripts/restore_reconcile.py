@@ -6,7 +6,7 @@ UUID가 없으면 후보만 보이고 잇지 않는다. 출력은 분류·출처
 """
 
 from collections import Counter
-from datetime import datetime
+from datetime import date, datetime
 import hashlib
 import json
 import re
@@ -125,17 +125,45 @@ def anchored(db: Connection, baseline: dict) -> bool:
 
 # ---------- 근거 확인
 
+def _text(value, *, empty=False) -> bool:
+    return isinstance(value, str) and value.isprintable() and (empty or value != "")
+
+
 def _row(row: dict, *, seq=False) -> dict:
     """원접수에는 이름을 붙일 수 있다. 작업본의 보충 대상을 확인하는 데만 쓰고 비교 결과에는 내지 않는다."""
     known = {"id", *FIELDS} | ({"seq", "at"} if seq else set())
     if seq and "patient_name" in row:
         known.add("patient_name")
-        if not re.match("테스트|합성", row["patient_name"]):
+        if not _text(row["patient_name"]) or not re.match("테스트|합성", row["patient_name"]):
             raise RestoreStop("INVALID_EVIDENCE")
-    if set(row) != known or row["kind"] not in KINDS or not re.fullmatch("T-[A-Za-z0-9-]+", row["chart_no"]):
+    if (set(row) != known or row["kind"] not in KINDS or not _text(row["report_ref"], empty=True)
+            or not re.fullmatch("T-[A-Za-z0-9-]+", row["chart_no"]) or not isinstance(row["exam_kinds"], list)
+            or not all(map(_text, row["exam_kinds"])) or date.fromisoformat(row["date"]).isoformat() != row["date"]):
         raise RestoreStop("INVALID_EVIDENCE")
-    datetime.strptime(row["date"], "%Y-%m-%d")
     return dict(row, id=None if row["id"] is None else str(UUID(row["id"])), exam_kinds=sorted(row["exam_kinds"]))
+
+
+def validate(evidence: dict) -> None:
+    """DB를 읽거나 쓰기 전에 형식을 끝까지 본다. 제약 오류의 DETAIL로 근거의 값이 DB 로그에 남지 않게 한다."""
+    if (not isinstance(evidence, dict) or not set(evidence) <= {"orders", "intakes", "stops", "state", "audit", "window"}
+            or type(evidence["window"]["final_sequence"]) is not int):
+        raise RestoreStop("INVALID_EVIDENCE")
+    for name in ("orders", "intakes", "stops"):
+        rows = evidence.get(name)
+        if rows is None:
+            continue
+        for row in rows:
+            if name == "stops":
+                if set(row) != {"id", "reason", "seq", "at"} or not _text(row["reason"]):
+                    raise RestoreStop("INVALID_EVIDENCE")
+                UUID(row["id"])
+            else:
+                _row(row, seq=name == "intakes")
+            if name != "orders":
+                _time(row["at"])
+                if type(row["seq"]) is not int:
+                    raise RestoreStop("INVALID_EVIDENCE")
+    _baseline(evidence.get("state"))
 
 
 def _baseline(state: dict | None) -> None:
@@ -218,12 +246,17 @@ def _states(found, key, wanted, actual):
         found.add("CLOSE_MISSING" if wanted["closed"] else "CLOSE_EXTRA", key, source)
     if wanted["unreported"] != actual["unreported"]:
         found.add("CRITICAL_CONFLICT" if wanted["unreported"] else "CRITICAL_BEHIND", key, source)
-    if wanted["review"] != actual["review"]:
+    # 어느 한쪽 버전이 적을 수 없던 상태는 같다고도 다르다고도 하지 않는다. 기준표에 미결이 있을 때만 회차에 남긴다.
+    unknown = {name for name in ("review", "hold", "correction") if UNKNOWN in (wanted[name], actual[name])}
+    for name, value in (("review", wanted["review"] == "STARTED"), ("hold", wanted["hold"]), ("correction", wanted["correction"])):
+        if name in unknown and value and wanted[name] != UNKNOWN:
+            found.add(name.upper() + "_NOT_RECORDED", key, source)
+    if "review" not in unknown and wanted["review"] != actual["review"]:
         found.add("REVIEW_MISMATCH", key, source)
-    if wanted["hold"] != actual["hold"]:
+    if "hold" not in unknown and wanted["hold"] != actual["hold"]:
         found.add("HOLD_MISSING" if actual["hold"] is None else "HOLD_EXTRA" if wanted["hold"] is None
                   else "HOLD_MISMATCH", key, source)
-    if wanted["correction"] != actual["correction"]:
+    if "correction" not in unknown and wanted["correction"] != actual["correction"]:
         before, after = ((row["correction"] or [0]) for row in (actual, wanted))
         found.add("CORRECTION_BEHIND" if before[0] < after[0] else "CORRECTION_AHEAD" if before[0] > after[0]
                   else "CORRECTION_MISMATCH", key, source)
@@ -261,7 +294,7 @@ def _documents(found, name, rows, actual):
 
 
 def reconcile(evidence: dict, copy: dict, anchor_ok: bool) -> dict:
-    _baseline(evidence.get("state"))
+    validate(evidence)
     gaps, found = coverage(evidence), Findings()
     actual, state = copy["receipts"], evidence.get("state")
     orders = intakes = None
@@ -347,8 +380,14 @@ def reconcile(evidence: dict, copy: dict, anchor_ok: bool) -> dict:
         gaps.append("AUDIT_TAIL_UNEXPLAINED")
     if any(code == "SOURCE_CONFLICT" for code, _ in found.rows):
         gaps.append("SOURCE_CONFLICT")
-    if copy["orders"] is None or any(UNKNOWN in (row["hold"], row["review"], row["correction"]) for row in actual.values()):
+    if copy["orders"] is None or any(UNKNOWN in (row["hold"], row["review"], row["correction"])
+                                     for rows in (actual, state["receipts"] if state else {}) for row in rows.values()):
         gaps.append(UNKNOWN)
+
+    if state is not None and evidence.get("stops") is not None and any(
+            row["hold"] == UNKNOWN for row in state["receipts"].values()):
+        # 기준표가 보류를 적지 못하는 버전이면 중지대장의 누락을 맞춰 볼 다른 자료가 없다. 순번까지 다시 매기면 모른다.
+        gaps.append("STOP_LEDGER_UNCORROBORATED")
 
     receipts = {}
     known = state["receipts"] if state else {}
@@ -362,7 +401,7 @@ def reconcile(evidence: dict, copy: dict, anchor_ok: bool) -> dict:
     gaps = sorted(set(gaps))
     reasons = sorted({code for code, _ in found.rows} | ({"COVERAGE_UNKNOWN"} if gaps else set())
                      | ({"RECEIPTS_PENDING"} if any(row["pending"] for row in receipts.values()) else set()))
-    # 작업본의 관문이 같은 사본·같은 근거의 결과인지 확인하는 지문이다. 값은 되돌릴 수 없다.
+    # 작업본의 관문이 같은 결과인지 확인하는 지문이다. copy는 비교에 쓰는 항목의 지문이며 사본 전체의 지문이 아니다.
     source = dict(version=copy["schema"], copy=_digest(copy), evidence=_digest(evidence))
     return dict(decision="HOLD_EXCEL", source=source, reasons=[*reasons, "RESUME_POLICY_UNDECIDED"],
                 coverage=dict(complete=not gaps, gaps=gaps), audit=audit, audit_links=dict(sorted(links.items())),
@@ -400,6 +439,7 @@ def _audit(found, baseline, copy, anchor_ok):
 
 def compare(db: Connection, evidence: dict) -> tuple[dict, dict]:
     """(사본, 판정). 봉인본과 작업본이 같은 계산을 쓴다."""
+    validate(evidence)
     baseline = evidence.get("audit")
     if baseline is not None:
         parse(json.dumps({"count": baseline["count"], "last_hash": baseline["last_hash"]}))

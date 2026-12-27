@@ -9,9 +9,11 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
+import time
 import traceback
 from uuid import uuid4
 
@@ -734,7 +736,7 @@ def compare_legacy(context):
     """0005에는 보류·정정·원의뢰가 없다. 0건으로 보고하지 않고, 수기 중지대장의 회차는 하나씩 미결로 남긴다."""
     value = legacy_evidence(context)
     found = judge(value)
-    receipts = verify(found, cases.LEGACY_FINDINGS, ["AUDIT_TAIL_UNEXPLAINED", "NOT_RECORDED_IN_VERSION"], value,
+    receipts = verify(found, cases.LEGACY_FINDINGS, cases.LEGACY_LIMITS, value,
                       dict(context, staff={}))
     assert {tail: (row["pending"], row["hold_sources"], row["in_copy"]) for tail, row in receipts.items()} == {
         tail: (["HOLD"], [cases.L], True) if tail in cases.LEGACY_HELD else ([], [], tail not in cases.LEGACY_LOST)
@@ -756,6 +758,93 @@ def gate_rows(context):
         lost = db.scalars(text("SELECT id::text FROM restore_gate.lost")).all()
     return dict(closable=sorted(names[key] for key, on in rows if on), blocked=sorted(names[key] for key, on in rows if not on),
                 supplement=sorted(names[key] for key in lost))
+
+
+def stopped_gate(context):
+    """새 사본마다 한 단계에서 멈춘다. 별도 프로세스가 스스로 끝나며 남의 프로세스나 연결을 끊지 않는다."""
+    code = f"""
+import os, sys
+from scripts import restore_gate as g
+stage = {context["stage"]!r}
+install, transaction = g.install, g.transaction
+def failing(db, decision):
+    counts = install(db, decision)
+    if stage == "raise":
+        raise RuntimeError
+    if stage == "exit":
+        os._exit(9)  # 커밋 전에 프로세스가 사라진다.
+    if stage == "unprotected":
+        db.exec_driver_sql("ALTER TABLE public.lab_cases DISABLE TRIGGER restore_gate")
+    return counts
+g.install = failing
+if stage == "halt":
+    g.unlock = lambda *_: os._exit(9)  # 관문은 저장됐지만 열기 전에 사라진다.
+sys.argv = ["restore_gate"]
+g.main()
+"""
+    owner = engine()
+    before = state(source=owner)
+    if context["stage"] == "wait":
+        done = terminated_while_waiting(owner, context["value"])
+    else:
+        done = subprocess.run([sys.executable, "-c", code], input=json.dumps(context["value"]), text=True,
+                              capture_output=True, timeout=60)
+    wanted = dict(wait=(-signal.SIGTERM, ""), raise_=(1, "RESTORE_STOPPED (RuntimeError)"), exit=(9, ""), halt=(9, ""),
+                  unprotected=(1, "RESTORE_STOPPED (GATE_NOT_PROTECTED: GATE_TRIGGER)"))
+    assert (done.returncode, done.stderr.strip()) == wanted[context["stage"].replace("raise", "raise_")] and not done.stdout
+    after = state(source=owner)
+    kept = context["stage"] in ("halt", "unprotected")
+    assert after["rows"] == before["rows"] and after["tail"] == before["tail"] and (after == before) is not kept
+    assert read(owner, "SHOW default_transaction_read_only") == "on"
+    assert refuses(["scripts.restore_gate"], input="{}") == "RESTORE_STOPPED (%s)" % ("GATE_PRESENT" if kept else "INVALID_EVIDENCE")
+    return {}
+
+
+def terminated_while_waiting(owner, value):
+    """관문 설치가 표 잠금을 기다리는 동안, 여기서 띄운 자식 프로세스에만 종료 신호를 보낸다."""
+    waiting = "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%restore_gate%' AND pid <> pg_backend_pid()"
+    others = "SELECT count(*) FROM pg_stat_activity WHERE backend_type='client backend' AND pid <> pg_backend_pid()"
+
+    def until(sql, wanted):
+        for _ in range(150):
+            if read(owner, sql) == wanted:
+                return
+            time.sleep(0.1)
+        raise AssertionError
+
+    with owner.connect() as db:
+        db.exec_driver_sql("SET TRANSACTION READ WRITE")
+        db.exec_driver_sql("LOCK TABLE lab_cases IN ROW EXCLUSIVE MODE")
+        child = subprocess.Popen([sys.executable, "-m", "scripts.restore_gate"], text=True, stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        child.stdin.write(json.dumps(value))
+        child.stdin.close()
+        child.stdin = None
+        until(waiting, 1)
+        child.send_signal(signal.SIGTERM)
+        out, error = child.communicate(timeout=30)
+        assert read(owner, "SHOW default_transaction_read_only") == "on"
+        db.rollback()
+    until(others, 0)  # 남은 서버 쪽 거래까지 끝난 뒤에 본다.
+    return subprocess.CompletedProcess(child.args, child.returncode, out, error)
+
+
+def bad_inputs(context):
+    """근거의 형식 오류는 DB에 넘기기 전에 값 없이 거부한다."""
+    owner = engine()
+    before = state(source=owner)
+    changes = [("intakes", dict(report_ref=value)) for value in (None, 7, ["x"], {"x": 1}, True, "x\n")]
+    changes += [("intakes", dict(patient_name=value)) for value in (None, 7, ["테스트혈액"])]
+    changes += [("intakes", dict(exam_kinds=value)) for value in (None, "일반검진6종", [None])]
+    changes += [("intakes", dict(date="2026-11-5")), ("intakes", dict(seq="1")), ("intakes", dict(note="테스트혈액")),
+                ("orders", dict(report_ref=None)), ("stops", dict(patient_name="테스트혈액")), ("stops", dict(reason=None))]
+    for section, change in changes:
+        value = deepcopy(context["value"])
+        value["evidence"][section][-1].update(change)
+        assert refuses(["scripts.restore_gate"], input=json.dumps(value)) == "RESTORE_STOPPED (INVALID_EVIDENCE)", (section, list(change))
+    assert refuses(["scripts.restore_gate"], input="{}") == "RESTORE_STOPPED (INVALID_EVIDENCE)"
+    assert state(source=owner) == before
+    return {}
 
 
 def supplement_legacy(context):
@@ -830,7 +919,8 @@ def wrong_target(context):
 MODES = {name: globals()[name] for name in (
     "seed", "change_one", "change_rest", "capture", "seed_legacy", "state", "sealed", "tcp_refused", "unreachable",
     "default_is_not_enough", "main_writes", "open_copy", "supplement", "omit_audit", "compare", "invalid_keys", "compare_copy",
-    "compare_legacy", "wrong_target", "change_legacy", "handoff", "supplement_legacy")}
+    "compare_legacy", "wrong_target", "change_legacy", "handoff", "supplement_legacy", "stopped_gate",
+    "bad_inputs")}
 
 
 def main(mode):

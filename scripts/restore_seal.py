@@ -41,10 +41,10 @@ def require_target(db: Connection, role: str) -> None:
         raise RestoreStop("DEDICATED_RESTORE_REQUIRED")
 
 
-def check_copy(db: Connection) -> str:
-    """아직 열지 않은 복원본인지 쓰기 전에 본다. 이관하거나 고치지 않고 버전만 돌려준다."""
-    if sealed(db):
-        raise RestoreStop("RESTORE_COPY_SEALED")
+def check_copy(db: Connection, *, closed=False) -> str:
+    """아직 열지 않은 복원본인지 쓰기 전에 본다. 이관하거나 고치지 않고 버전만 돌려준다. 작업본은 닫힌 채로 와야 한다."""
+    if sealed(db) is not closed:
+        raise RestoreStop("WORK_COPY_NOT_CLOSED" if closed else "RESTORE_COPY_SEALED")
     if db.scalar(text("SELECT EXISTS (SELECT FROM pg_roles WHERE rolname LIKE 'nexus%' "
                       "OR rolcanlogin AND rolname <> session_user)")):
         raise RestoreStop("RESTORE_ROLES_PRESENT")
