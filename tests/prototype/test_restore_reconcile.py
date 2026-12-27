@@ -1,0 +1,339 @@
+"""4A: 복원본 대조의 판정 이유와 봉인·준비의 거부. 실제 접속 규칙과 구버전은 restore_rehearsal이 확인한다."""
+
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+
+import pytest
+from sqlalchemy import text
+
+from app.kernel.access_log import AccessLogger
+from app.kernel.database import transaction
+from scripts import restore_reconcile
+from scripts.prepare_db import SchemaStop, prepare
+from scripts.restore_reconcile import NOT_COMPARED, UNKNOWN, read_copy, reconcile, review_state
+from scripts.restore_seal import RestoreStop, access_rules, check_copy, require_target, seal_faults
+import test_auth_access_log as auth
+import test_intake_handoff as intake
+import test_lab_hold_guard as guard
+
+
+engine, clean, clock, parts, logged = auth.engine, auth.clean, auth.clock, auth.parts, intake.logged
+A, B = "00000000-0000-4000-8000-00000000000a", "00000000-0000-4000-8000-00000000000b"
+UNDECIDED = ["RESUME_POLICY_UNDECIDED"]
+
+
+def at(hour):
+    return f"2026-11-05T{hour:02}:00:00+09:00"
+
+
+def case(**changes):
+    return dict(dict(kind="LAB", chart_no="T-4A01", date="2026-11-05", report_ref="", exam_kinds=["일반검진6종"], version=3,
+                     closed=False, hold=None, unreported=False, review="CONFIRMED", correction=None), **changes)
+
+
+def copy_of(**receipts):
+    """같은 차트·같은 날의 두 회차. 접수번호만 다르다."""
+    rows = {A: case(report_ref="TEST-LAB-A", **receipts.get("a", {})), B: case(report_ref="TEST-LAB-B", **receipts.get("b", {}))}
+    held = [row for row in rows.values() if row["hold"]]
+    return dict(receipts=rows, accounts={}, sessions={}, tasks="-", sequence=9, chain_ok=True,
+                orders={key: dict({name: row[name] for name in restore_reconcile.FIELDS}, id=key) for key, row in rows.items()},
+                audited=dict(lab_entry=2, lab_check=sum(row["closed"] for row in rows.values()), lab_hold=len(held)),
+                links=[["EXACT", key] for key, row in rows.items() if row["hold"]])
+
+
+def evidence_for(copy):
+    """사본과 어긋나지 않는 근거. 시험마다 한 곳만 바꾼다. 업무 8~9시, 복원점 10시, 장애 12시, 마감 14시다."""
+    documents = [dict({name: row[name] for name in restore_reconcile.FIELDS}, id=key) for key, row in copy["receipts"].items()]
+    held = [(key, row["hold"][0]) for key, row in copy["receipts"].items() if row["hold"]]
+    return deepcopy(dict(
+        orders=documents, intakes=[dict(row, seq=n, at=at(8)) for n, row in enumerate(documents, 1)],
+        stops=[dict(id=key, reason=reason, seq=n, at=at(9)) for n, (key, reason) in enumerate(held, len(documents) + 1)],
+        state=dict(copy, at=at(13)), audit=dict(count=copy["sequence"], last_hash="0" * 64, at=at(13)),
+        window=dict(register_opened_at=at(7), restored_at=at(10), confirmed_at=at(11), outage_at=at(12), cutover_at=at(14),
+                    final_sequence=len(documents) + len(held))))
+
+
+def judge(value, copy):
+    return reconcile(value, copy, True)
+
+
+def codes(found):
+    return {(row["code"], row["id"]) for row in found["findings"]}
+
+
+def test_nothing_pending_and_full_coverage_still_holds_for_the_policy_alone():
+    copy = copy_of(b=dict(closed=True, version=4))
+    found = judge(evidence_for(copy), copy)
+    # 문구 하나가 아니라 비어 있는 이유까지 본다. 남은 이유는 정하지 않은 재개 기준뿐이다.
+    assert found["reasons"] == UNDECIDED and found["findings"] == []
+    assert found["coverage"] == dict(complete=True, gaps=[]) and found["audit"]["status"] == "MATCH"
+    assert found["receipts"] == {key: dict(pending=[], findings=[]) for key in (A, B)}
+    assert found["decision"] == "HOLD_EXCEL" and found["not_compared"] == list(NOT_COMPARED)
+
+
+@pytest.mark.parametrize("state,pending", [
+    (dict(hold=["CORRECTION", 4]), ["HOLD"]),
+    (dict(unreported=True), ["CRITICAL_UNREPORTED"]),
+    (dict(review="STARTED"), ["REVIEW_INTERRUPTED"]),
+    (dict(correction=[1, "CANCEL"]), ["CORRECTION"]),
+    (dict(hold=["CORRECTION", 4], unreported=True), ["CRITICAL_UNREPORTED", "HOLD"]),
+    (dict(hold=["REVIEW_UNKNOWN", 4], unreported=True, review="STARTED", correction=[2, "TAKEOVER"]),
+     ["CORRECTION", "CRITICAL_UNREPORTED", "HOLD", "REVIEW_INTERRUPTED"]),
+])
+def test_matching_pending_state_is_listed_without_a_false_difference(state, pending):
+    copy = copy_of(a=state)
+    found = judge(evidence_for(copy), copy)
+    assert found["findings"] == [] and found["coverage"]["complete"]
+    assert found["reasons"] == ["RECEIPTS_PENDING", *UNDECIDED]
+    assert found["receipts"] == {A: dict(pending=pending, findings=[]), B: dict(pending=[], findings=[])}
+
+
+@pytest.mark.parametrize("field,wanted,expected", [
+    ("hold", ["CORRECTION", 4], "HOLD_MISSING"), ("unreported", True, "CRITICAL_CONFLICT"),
+    ("review", "STARTED", "REVIEW_MISMATCH"), ("correction", [1, "CANCEL"], "CORRECTION_BEHIND"),
+    ("closed", True, "CLOSE_MISSING"), ("version", 4, "VERSION_BEHIND"),
+])
+def test_each_lost_state_has_its_own_code_and_stays_on_its_receipt(field, wanted, expected):
+    copy = copy_of()
+    value = evidence_for(copy)
+    value["state"]["receipts"][A][field] = wanted
+    found = judge(value, copy)
+    assert (expected, A) in codes(found) and found["receipts"][B] == dict(pending=[], findings=[])
+    # 보류가 기준표에만 있으면 중지대장과의 충돌도 함께 알린다. 어느 쪽이 맞는지 고르지 않는다.
+    assert found["receipts"][A]["findings"] == [expected, *(["SOURCE_CONFLICT"] if field == "hold" else [])]
+
+
+def test_hold_lost_after_the_restore_point_is_found_from_the_stop_ledger_alone():
+    copy = copy_of()
+    value = evidence_for(copy)
+    value["stops"] = [dict(id=A, reason="CORRECTION", seq=3, at=at(11))]
+    value["window"]["final_sequence"] = 3
+    value["state"] = value["audit"] = None
+    found = judge(value, copy)
+    assert codes(found) == {("HOLD_MISSING", A)}
+    # 하나를 찾았다고 나머지 구간을 확인한 것은 아니다.
+    assert found["coverage"]["gaps"] == ["AUDIT_BASELINE_MISSING", "STATE_BASELINE_MISSING"]
+    assert found["reasons"] == ["COVERAGE_UNKNOWN", "HOLD_MISSING", *UNDECIDED]
+
+
+@pytest.mark.parametrize("change,gap", [
+    (lambda v: v.update(orders=None), "ORDERS_MISSING"),
+    (lambda v: v.update(stops=None), "REGISTER_MISSING"),
+    (lambda v: v["window"].update(final_sequence=3), "REGISTER_SEQUENCE_GAP"),
+    (lambda v: v["window"].update(register_opened_at=at(11)), "REGISTER_PERIOD_GAP"),
+    (lambda v: v["intakes"][1].update(at=at(15)), "REGISTER_PERIOD_GAP"),
+    (lambda v: v["window"].update(cutover_at=at(9)), "WINDOW_INVALID"),
+    (lambda v: v["state"].update(at=at(11)), "STATE_BASELINE_NOT_AT_OUTAGE"),
+    (lambda v: v["audit"].update(at=at(11)), "AUDIT_BASELINE_NOT_AT_OUTAGE"),
+    (lambda v: v["state"].update(sequence=8), "BASELINE_SEQUENCE_MISMATCH"),
+    (lambda v: v["audit"].update(count=12), "AUDIT_TAIL_UNEXPLAINED"),
+])
+def test_unproven_coverage_is_never_reported_as_no_difference(change, gap):
+    copy = copy_of()
+    value = evidence_for(copy)
+    change(value)
+    found = judge(value, copy)
+    assert gap in found["coverage"]["gaps"] and not found["coverage"]["complete"]
+    assert "COVERAGE_UNKNOWN" in found["reasons"]
+
+
+def test_missing_uuid_lists_candidates_and_never_links():
+    copy = copy_of()
+    value = evidence_for(copy)
+    value["intakes"][0].update(id=None, report_ref="")
+    [row] = judge(value, copy)["findings"]
+    assert row == dict(code="AMBIGUOUS_MATCH", id="INTAKE#1", sources=["INTAKE"], candidates=[A, B])
+
+
+def test_same_chart_and_day_with_different_uuid_is_not_a_duplicate_but_a_reused_uuid_is_reported():
+    copy = copy_of()
+    value = evidence_for(copy)
+    assert judge(value, copy)["findings"] == []
+    copy["receipts"][A]["chart_no"] = "T-4A99"
+    assert ("UUID_OTHER_TARGET", A) in codes(judge(value, copy))
+
+
+def test_version_without_the_tables_is_unknown_not_zero():
+    copy = copy_of(a=dict(hold=UNKNOWN, correction=UNKNOWN), b=dict(hold=UNKNOWN, correction=UNKNOWN))
+    copy.update(orders=None, links=[], audited=dict(lab_entry=2))
+    value = evidence_for(copy_of())
+    value["state"] = None
+    found = judge(value, copy)
+    assert UNKNOWN in found["coverage"]["gaps"] and found["findings"] == []
+
+
+@pytest.mark.parametrize("change", [
+    lambda row: row.update(chart_no="4A01"), lambda row: row.update(kind="OTHER"), lambda row: row.pop("report_ref"),
+    lambda row: row.update(patient_name="합성이름"), lambda row: row.update(id="not-a-uuid"), lambda row: row.update(date="11-05"),
+])
+def test_unusable_evidence_stops_instead_of_being_skipped(change):
+    copy = copy_of()
+    value = evidence_for(copy)
+    change(value["intakes"][0])
+    with pytest.raises((RestoreStop, ValueError)):
+        judge(value, copy)
+
+
+@pytest.mark.parametrize("critical,history,reviewed,reported,expected", [
+    ([], [], False, False, (False, "UNCONFIRMED")),
+    (["AST"], [], True, False, (True, "CONFIRMED")),
+    (["AST"], [("REPORT", ["AST"])], True, True, (False, "CONFIRMED")),
+    (["AST", "GGT"], [("REPORT", ["AST"])], True, True, (True, "CONFIRMED")),
+    (["AST"], [("REPORT", ["AST"]), ("REVIEW_STARTED", ["AST"])], False, False, (False, "STARTED")),
+    (["AST"], [("CONFIRMED", ["AST"]), ("REVIEW_STARTED", ["AST"]), ("REVIEW_STARTED", ["AST"])], False, False, (True, "STARTED")),
+])
+def test_critical_and_interrupted_review_are_read_from_rows(critical, history, reviewed, reported, expected):
+    items = [dict(name=name, critical=name in critical) for name in ("AST", "GGT")]
+    events = [dict(action=action, items=names) for action, names in history]
+    assert review_state(True, items, events, reviewed, reported) == expected
+
+
+# ---------- 실제 PostgreSQL
+
+def read(service):
+    with transaction(service.engine) as db:
+        return read_copy(db)
+
+
+def test_rows_and_audit_chain_come_from_one_snapshot(logged):
+    client, service = logged
+    first, _ = guard.pair(client, service)
+    before = read(service)
+    with transaction(service.engine) as db, ThreadPoolExecutor(1) as pool:
+        db.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        db.exec_driver_sql("SELECT 1 FROM lab_cases")
+        # 읽는 도중 다른 연결이 보류와 감사를 저장한다.
+        assert pool.submit(guard.hold, client, first).result().status_code == 303
+        assert read_copy(db) == before
+    after = read(service)
+    assert after["sequence"] > before["sequence"] and after["receipts"][str(first)]["hold"]
+
+
+def test_saved_rows_give_the_same_independent_states(logged):
+    client, service = logged
+    first, second = guard.pair(client, service, critical=True)
+    before = read(service)
+    assert {(row["unreported"], row["review"], row["hold"]) for row in before["receipts"].values()} == {(True, "CONFIRMED", None)}
+    assert guard.hold(client, first).status_code == 303
+    after = read(service)
+    # 보류해도 위급 미보고는 남고, 같은 차트의 다른 회차는 그대로다.
+    assert after["receipts"][str(first)] == dict(before["receipts"][str(first)], hold=["CORRECTION", 4], version=4)
+    assert after["receipts"][str(second)] == before["receipts"][str(second)]
+    assert after["links"] == [["EXACT", str(first)]] and after["sequence"] > before["sequence"] and after["chain_ok"]
+
+    value = evidence_for(after)
+    value["audit"]["last_hash"] = AccessLogger(service.engine).verify()["last"].hash
+    found = judge(value, after)
+    assert found["findings"] == [] and found["coverage"]["complete"]
+    assert found["receipts"][str(first)]["pending"] == ["CRITICAL_UNREPORTED", "HOLD"]
+    # 보류 전에 뜬 사본: 이번 사고의 회차와 감사 유실만 나온다. 줄어든 감사 행 수도 함께 센다.
+    found = judge(value, before)
+    assert codes(found) == {("HOLD_MISSING", str(first)), ("VERSION_BEHIND", str(first)), ("AUDIT_TAIL_MISSING", None)}
+    assert found["audit"]["lost"] == after["sequence"] - before["sequence"]
+
+
+def test_omitted_success_audit_is_counted_apart_from_the_external_anchor(logged):
+    client, service = logged
+    first, _ = guard.pair(client, service)
+    with auth.insert_fault(service.engine, "access_logs", "RETURN NULL;", "WHEN (NEW.target_type='lab_check')"):
+        assert guard.check(client, first, 3).status_code == 303
+    copy = read(service)
+    [row] = judge(evidence_for(copy), copy)["findings"][:1]
+    assert row["code"] == "AUDIT_OMITTED" and row["id"] == "lab_check" and row["count"] == 1
+    # 체인과 외부 순번은 맞는다. 그것만으로 업무 감사가 온전하다고 하지 않는다.
+    assert judge(evidence_for(copy), copy)["audit"]["status"] == "MATCH"
+
+
+@pytest.mark.parametrize("link", ["MISMATCH", "AUDIT_ONLY"])
+def test_wrong_hold_audit_is_reported_on_its_receipt(logged, link):
+    client, service = logged
+    first, second = guard.pair(client, service)
+    if link == "MISMATCH":
+        assert guard.hold(client, first).status_code == 303
+        # 앱은 어긋난 감사를 만들지 않는다. 보류 행만 바꾼 사본을 트랜잭션 안에서 읽는다.
+        with service.engine.connect() as db, db.begin() as undo:
+            db.exec_driver_sql("SET LOCAL session_replication_role = replica")
+            db.exec_driver_sql("UPDATE lab_holds SET case_version = 9")
+            copy = read_copy(db)
+            undo.rollback()
+        wanted = str(first)
+    else:
+        with service.engine.connect() as db, db.begin() as undo:
+            db.exec_driver_sql("SET LOCAL session_replication_role = replica")
+            wanted = str(db.execute(text("""UPDATE access_logs SET target_type='lab_hold', outcome=:outcome
+                WHERE id = (SELECT id FROM access_logs WHERE target_type='lab_entry' ORDER BY sequence_no LIMIT 1)
+                RETURNING id"""), {"outcome": f"OK:{second}:4"}).scalar_one())
+            copy = read_copy(db)
+            undo.rollback()
+    rows = [row for row in judge(evidence_for(copy), copy)["findings"] if row["code"] == "AUDIT_LINK_MISMATCH"]
+    assert [(row["id"], row["link"]) for row in rows] == [(wanted, link)]
+
+
+def everything(db):
+    return db.execute(text("""SELECT (SELECT array_agg(row(relname, relowner, relacl::text)::text ORDER BY oid) FROM pg_class
+        WHERE relnamespace='public'::regnamespace), (SELECT array_agg(rolname::text ORDER BY oid) FROM pg_roles),
+        (SELECT array_agg(version_num::text) FROM alembic_version)""")).one()
+
+
+def test_unmarked_database_is_refused_before_anything_is_written(clean, monkeypatch):
+    for project in ("", "nx-restore-000000000000", "coriops"):
+        monkeypatch.setenv("SYNTHETIC_RESTORE_PROJECT", project)
+        with clean.connect() as db:
+            before = everything(db)
+            for role in ("e", "w"):
+                with pytest.raises(RestoreStop, match="^SYNTHETIC_RESTORE_REQUIRED$"):
+                    require_target(db, role)
+            assert everything(db) == before
+
+
+@pytest.mark.parametrize("ddl,stop", [
+    ("SELECT 1", None),
+    ("INSERT INTO alembic_version VALUES ('0010_corrections')", "MULTIPLE_MIGRATION_VERSIONS"),
+    ("DELETE FROM alembic_version", "MIGRATION_VERSION_MISSING"),
+    ("DROP TABLE alembic_version", "UNSUPPORTED_LEDGER_SCHEMA"),
+    ("UPDATE alembic_version SET version_num='0099_future'", "UNSUPPORTED_LEDGER_SCHEMA"),
+    ("CREATE TABLE extra (id int)", "UNSUPPORTED_LEDGER_SCHEMA"),
+    ("ALTER TABLE lab_cases DISABLE TRIGGER lab_cases_held_no_close", "LAB_HOLD_TRIGGER_DISABLED"),
+    ("CREATE ROLE nexus_app NOLOGIN", "RESTORE_ROLES_PRESENT"),
+    ("CREATE ROLE synthetic_login LOGIN", "RESTORE_ROLES_PRESENT"),
+    ("INSERT INTO patients SELECT gen_random_uuid(), '4A01', '테스트혈액', now(), now()", "SYNTHETIC_DATA_REQUIRED"),
+    ("INSERT INTO patients SELECT gen_random_uuid(), 'T-4A01', '이름', now(), now()", "SYNTHETIC_DATA_REQUIRED"),
+])
+def test_copy_is_checked_before_it_is_sealed_or_gated(clean, ddl, stop):
+    with clean.connect() as db, db.begin() as undo:
+        db.exec_driver_sql(ddl)
+        if stop is None:
+            assert check_copy(db) == "0011_lab_hold_guard"
+        else:
+            with pytest.raises(RestoreStop, match=f"^{stop}$"):
+                check_copy(db)
+        undo.rollback()
+
+
+def test_prepare_names_a_sealed_copy_and_a_wrong_database_before_writing(clean):
+    with clean.connect() as db, db.begin() as undo:
+        before = everything(db)
+        with pytest.raises(SchemaStop, match="^DEDICATED_DATABASE_REQUIRED$"):
+            prepare(db)
+        name = db.scalar(text("SELECT quote_ident(current_database())"))
+        db.exec_driver_sql(f"ALTER DATABASE {name} SET default_transaction_read_only = on")
+        # 세션에서 읽기 전용을 풀어도 봉인된 DB로 본다.
+        db.exec_driver_sql("SET LOCAL default_transaction_read_only = off")
+        for stop, call in ((SchemaStop, prepare), (RestoreStop, check_copy)):
+            with pytest.raises(stop, match="^RESTORE_COPY_SEALED$"):
+                call(db)
+        assert everything(db) == before
+        undo.rollback()
+
+
+def test_default_read_only_alone_is_not_a_seal(clean):
+    with clean.connect() as db, db.begin() as undo:
+        db.exec_driver_sql("CREATE ROLE nexus_backup LOGIN; CREATE ROLE nexus_app LOGIN")
+        name = db.scalar(text("SELECT quote_ident(current_database())"))
+        db.exec_driver_sql(f"ALTER DATABASE {name} SET default_transaction_read_only = on")
+        faults = seal_faults(db)
+        assert {"CONNECTION_RULES_OPEN", "APP_ROLE_PRESENT", "UNEXPECTED_LOGIN_ROLE", "READER_CAN_WRITE"} <= set(faults)
+        undo.rollback()
+    # 마지막 두 줄이 나머지 접속을 계정과 무관하게 거부한다.
+    assert access_rules("owner")[-2:] == ["local all all reject", "host all all all reject"]
+    assert sum("nexus" in rule for rule in access_rules("owner")) == 1
