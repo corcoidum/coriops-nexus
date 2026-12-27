@@ -152,3 +152,38 @@ def test_pdf_expired_preview_and_lost_session_go_back_to_the_ledger(logged, cloc
     ended = client.post(pages[0].replace("/preview/", "/commit/"), data=dict(csrf_token="x", acknowledged="1"))
     assert ended.status_code == 401 and str(case_id) not in ended.text and 'href="/lab"' in ended.text
     assert saved(service) == before
+
+
+def reported(service, kind, *charts):
+    keys = [service.register(kind, chart, "합성일괄", excel.DAY) for chart in charts]
+    for key in keys:
+        service.receive(key, "", "Negative 1", "")
+    return keys
+
+
+@pytest.mark.parametrize("partly", [False, True])
+def test_bulk_resend_does_not_claim_completion(logged, loopback_listener, partly):
+    client, service = logged
+    auth.make_staff(client.app.state.auth, "bulkdoctor", ["DOCTOR"])
+    keys = reported(service, "STOOL", "T-9821", "T-9822")
+    sent = keys[:1] if partly else keys
+    with (loopback_server(client.app, {}, loopback_listener) as url,
+          loopback_client(url, "bulkdoctor", auth.PASSWORD) as doctor):
+        form = dict(entry_ids=[str(k) for k in sent], reason="합성 지시", ledger="fobt", csrf_token=auth.csrf(doctor))
+        abandon(service, doctor, BULK, form)
+        before = wait_saved(service, "ledger_decision_bulk", len(sent))
+        assert len(before[1]) == len(sent)
+        resent = doctor.post(BULK, data={**form, "entry_ids": [str(k) for k in keys]})
+        assert resent.status_code == 400 and resent.headers["cache-control"] == "no-store"
+        assert BULK_GUIDE in resent.text and "처리됐을 수 있으니" in resent.text and "결과 입력 후" not in resent.text
+        assert 'href="/fobt?stage=ALL"' in resent.text and "<form" not in resent.text
+        assert not any(word in resent.text for word in (*map(str, keys), "T-9821", "합성일괄", "합성 지시"))
+        ledger = doctor.get("/fobt?stage=ALL").text
+        assert "T-9821" in ledger and "T-9822" in ledger
+        # 정해지지 않은 장부 이름은 주소로 쓰지 않는다.
+        assert 'href="/dashboard?stage=ALL"' in doctor.post(BULK, data={**form, "ledger": "//evil"}).text
+        assert saved(service, "ledger_decision_bulk") == before
+    auth.make_staff(client.app.state.auth, "bulknurse", ["NURSE"])
+    assert auth.login(client, "bulknurse").status_code == 303
+    denied = client.post(BULK, data={**form, "csrf_token": auth.csrf(client)})
+    assert denied.status_code == 403 and saved(service, "ledger_decision_bulk")[1] == before[1]

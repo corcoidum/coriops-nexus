@@ -822,8 +822,14 @@ class ManualDashboardService:
             if any(i not in stored for i in unique):
                 raise DashboardError("장부 항목을 찾을 수 없습니다.", 404)
             now = self._clock.now()
-            changes = [self._decision(stored[i], "not_required" if self._config.has_followup(stored[i].kind)
-                                      else "confirmed", None, reason, now, actor) for i in unique]
+            changes = []
+            for entry in (stored[i] for i in unique):
+                if self._stage(entry) != "DOCTOR_PENDING":
+                    # 응답을 놓친 뒤의 재전송일 수 있다. 완료로 단정하지 않고 선택 건 전체를 다시 보게 한다.
+                    raise DashboardError("지시 대기가 아닌 건이 있어 이번 요청은 저장하지 않았습니다. 앞서 보낸 지시가 처리됐을 수 "
+                                         "있으니 다시 보내지 말고 원래 장부에서 선택한 건을 모두 재조회하세요.")
+                changes.append(self._decision(entry, "not_required" if self._config.has_followup(entry.kind)
+                                              else "confirmed", None, reason, now, actor))
             self._write(updated=changes)
             return len(changes)
 

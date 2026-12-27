@@ -15,7 +15,8 @@ from fastapi.responses import RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from app.kernel.form_requests import conflict, digest, submitted_fields
-from app.kernel.web import SESSION_COOKIE, UserError, audit, current_actor, check_csrf, client_ip, render, require
+from app.kernel.web import (SESSION_COOKIE, UserError, audit, current_actor, check_csrf, client_ip,
+                            render, require)
 
 from .excel_io import PAPER_FORMS
 from .output_control import REASONS
@@ -267,6 +268,8 @@ def decide(request: Request, entry_id: UUID, service: Service, mode: Annotated[s
 def bulk_decide(request: Request, service: Service, entry_ids: Annotated[list[UUID], Form()] = (),
                 reason: Annotated[str, Form()] = "", ledger: Annotated[str, Form()] = "tissue"):
     actor = require(request, "ledger.decide")
+    # 폼의 장부 이름은 알려진 세 주소로만 바꾼다. 건별 저장 여부는 화면에 말하지 않는다.
+    request.state.ledger_path = f"{service.ledger_path(ledger)}?stage=ALL"
     with service.edit_transaction(entry_ids):
         count = service.bulk_not_required(list(entry_ids), reason, actor=actor.label)
         audit(request, "UPDATE", "ledger_decision_bulk", subjects=service.subjects_of(list(entry_ids)), count=count)
