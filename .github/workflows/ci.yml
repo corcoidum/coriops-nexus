@@ -65,6 +65,17 @@ jobs:
       - name: 격리 PostgreSQL 16 세 장부 복원·소유권·추가 전용 트리거·외부 감사·보충 대조
         run: python scripts/verify_backup.py
 
+  # 구버전의 실제 서버로 복원본의 쓰기 차단을 확인한다. 고정 커밋이 필요해 전체 이력을 받는다.
+  restore-isolation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 격리 복원본 봉인·구버전 기동 거부·외부 근거 대조·작업본 대조군
+        run: python3 scripts/restore_rehearsal.py
+
   # 원내 서버는 Windows다. DB 없이 도는 PDF 추출과 호스트 경로 시험을 Windows에서 돌린다(PostgreSQL 서비스 컨테이너 미지원).
   pdf-windows:
     runs-on: windows-latest
