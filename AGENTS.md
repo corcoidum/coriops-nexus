@@ -46,7 +46,7 @@ CORIOPS_TEST_DATABASE_URL=postgresql+psycopg://coriops_test@127.0.0.1:5432/corio
 
 GitHub Actions(`.github/workflows/ci.yml`)가 PR마다 위 검사와 다음 합성 시험을 실행한다.
 
-- `python scripts/ledger_smoke.py`는 루프백 장부에서 로그인·접수·엑셀 출력·접속기록을 확인한다.
+- `python scripts/ledger_smoke.py`는 루프백 장부에서 로그인·접수·엑셀 출력·접속기록을 확인한다. 이어서 큰 화면이 끝까지 도착하는지와 발신 차단 유지([큰 응답](docs/large-response.md))도 확인한다.
 - `python scripts/https_smoke.py`는 호스트 포트를 게시하지 않는 `docker-compose.https-test.yml`에서 Caddy 내부 TLS·HSTS, 허용·거부 PC와 실제 IP 기록을 확인한다. [격리 리허설](docs/https-rehearsal.md)은 TECH 검증에 한정한다. 원내 HTTPS 배포는 미구현이며 현장 OPS 확인이 필요하다.
 - `python scripts/verify_backup.py`는 합성 DB 암호화 백업·복원을 확인한다. 별도 Windows 작업에서는 PDF 추출과 출력 승인 폴더·junction 거부 시험을 실행한다.
 
