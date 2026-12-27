@@ -76,6 +76,17 @@ jobs:
       - name: 격리 복원본 봉인·구버전 기동 거부·외부 근거 대조·작업본 대조군
         run: python3 scripts/restore_rehearsal.py
 
+  # 이관 전 앱 중지·재접속 통제와 새 앱 기동을 세대별 실제 서버로 확인한다. 고정 커밋이 필요해 전체 이력을 받는다.
+  migration-cutover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 격리 이관 0008→0009→0010→같은 0010→0011·새 DB·중단·경합·복구
+        run: python3 scripts/cutover_rehearsal.py
+
   # 원내 서버는 Windows다. DB 없이 도는 PDF 추출과 호스트 경로 시험을 Windows에서 돌린다(PostgreSQL 서비스 컨테이너 미지원).
   pdf-windows:
     runs-on: windows-latest
