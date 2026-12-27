@@ -17,18 +17,6 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    services:
-      postgres:
-        image: postgres:16.14-alpine
-        env:
-          POSTGRES_DB: coriops_test
-          POSTGRES_USER: coriops_test
-          # 시험 전용 일회용 DB. 운영 비밀번호가 아니다.
-          POSTGRES_PASSWORD: ci-only-synthetic
-        ports: ['5432:5432']
-        options: >-
-          --health-cmd "pg_isready -U coriops_test -d coriops_test"
-          --health-interval 2s --health-timeout 3s --health-retries 30
     env:
       CORIOPS_TEST_DATABASE_URL: postgresql+psycopg://coriops_test@127.0.0.1:5432/coriops_test
       CORIOPS_TEST_ALLOW_RESET: '1'
@@ -56,6 +44,18 @@ jobs:
           docker compose -f docker-compose.prototype.yml config --quiet
           CORIOPS_DB_PASSWORD=ci-only-synthetic CORIOPS_APP_PASSWORD=ci-app CORIOPS_BACKUP_PASSWORD=ci-reader CORIOPS_EXPORT_HOST_DIR=/tmp/coriops-exports \
             docker compose -f docker-compose.ledger.yml config --quiet
+      - name: 시험 전용 PostgreSQL 16 시작
+        # services로 띄우면 작업이 끝날 때 DB 로그 전체가 CI 출력에 찍힌다. 실제 제약 오류의 DETAIL에는 행이 있어 직접 띄운다.
+        # 시험 전용 일회용 DB다. 비밀번호는 운영 값이 아니며 로깅 설정은 기본값 그대로다.
+        run: |
+          docker run -d --name coriops-ci-postgres -p 127.0.0.1:5432:5432 \
+            -e POSTGRES_DB=coriops_test -e POSTGRES_USER=coriops_test -e POSTGRES_PASSWORD=ci-only-synthetic \
+            postgres:16.14-alpine
+          for _ in $(seq 60); do
+            docker exec coriops-ci-postgres pg_isready -h 127.0.0.1 -U coriops_test -d coriops_test && exit 0
+            sleep 1
+          done
+          exit 1
       - name: PostgreSQL 시험 (출력 감사 INSERT·커밋 지연 중 폴더 관찰 포함)
         run: python -m pytest -q
       - name: 합성 장부 컨테이너 스모크 테스트 (게시 결과와 감사 UUID 대조)
