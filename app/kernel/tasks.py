@@ -12,7 +12,6 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
 import json
-import logging
 from pathlib import Path
 from threading import RLock
 from typing import Callable, Iterable, Iterator, Protocol
@@ -25,6 +24,7 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID as PgUUID
 from sqlalchemy.engine import Engine
 import yaml
 
+from .diagnostics import diagnostic, kind
 from .clock import Clock, SystemClock
 from .database import after_commit, connection as database_connection, transaction as database_transaction
 
@@ -35,7 +35,6 @@ STATUSES = ("OPEN", "DONE", "DISMISSED", "AUTO_RESOLVED")
 PRIORITIES = ("NORMAL", "HIGH", "URGENT")
 ROLES = ("DOCTOR", "ADMIN", "NURSE", "PRIVACY_OFFICER")
 RESOLUTION_NOTE_MAX = 120
-logger = logging.getLogger(__name__)
 
 metadata = MetaData()
 
@@ -448,12 +447,14 @@ class TaskEngine:
             # 업무와 함께 롤백할 때는 연결 단절·잠금 시간 초과를 호출자가 구분해야 한다.
             # 같은 트랜잭션의 실패 기록도 취소되므로 여기서 잠금을 다시 기다리지 않는다.
             if atomic:
+                # 원래 DB 예외를 유지한다. HTTP 경계에서 오류번호와 함께 한 번만 기록한다.
+                error._failed_stage = "RULE_ATOMIC"
                 raise
             # 일반 업무는 종전대로 실패를 실행 기록에 남기고 화면은 계속 쓴다.
             # DB 오류 문구에는 입력값이 섞일 수 있어 예외 종류만 남긴다.
-            logger.error("규칙 실행 실패: %s", type(error).__name__)
+            diagnostic("RULE", error)
             run = RuleRun(uuid4(), now, self._clock.now(), scope, "FAILED", self.book.config_hash,
-                          error_code=type(error).__name__)
+                          error_code=kind(error))
             try:
                 with self.store.locked() as tx:
                     tx.record_run(run)
@@ -477,7 +478,7 @@ class TaskEngine:
             raise ValueError("닫기 상태 오류")
         if status == "DISMISSED" and not note:
             raise ValueError("해당 없음 사유를 입력해 주세요.")
-        if len(note) > RESOLUTION_NOTE_MAX:
+        if "\x00" in note or len(note) > RESOLUTION_NOTE_MAX:
             raise ValueError(f"사유는 {RESOLUTION_NOTE_MAX}자 이내로 입력해 주세요.")
         return self.store.close(task_id, status, by, note, self._clock.now())
 

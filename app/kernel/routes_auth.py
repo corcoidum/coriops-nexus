@@ -51,16 +51,23 @@ def login_page(request: Request, notice: str = ""):
 @router.post("/login")
 async def login(request: Request, username: Annotated[str, Form()] = "", password: Annotated[str, Form()] = ""):
     auth = auth_service(request)
+
+    def record_success(actor):
+        request.state.stage = "LOGIN_AUDIT"
+        audit(request, "LOGIN", "login", actor=actor)
+        request.state.stage = "LOGIN_COMMIT"
+
     try:
-        actor, token = await run_in_threadpool(auth.login, username, password)
+        actor, token = await run_in_threadpool(auth.login, username, password, on_success=record_success)
     except AuthError as error:
+        request.state.stage = "LOGIN_FAIL"
         # 입력한 아이디 원문은 남기지 않는다. 등록된 계정이면 그 계정 UUID만 남긴다.
         failure = {"actor_id": error.staff_id, "actor_label": "known-account" if error.staff_id else "unknown",
                    "client_ip": client_ip(request), "action": "LOGIN_FAIL", "target_type": "login",
                    "outcome": error.code}
         await run_in_threadpool(lambda: request.app.state.access_log.record(**failure))
         return render(request, "login.html", {"error": error.message}, status_code=error.status_code)
-    await run_in_threadpool(audit, request, "LOGIN", "login", actor=actor)
+    request.state.stage = "LOGIN_RESPONSE"
     response = see_other("/account/password" if actor.must_change_password else "/")
     response.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="strict", secure=auth.policy.cookie_secure,
                         path="/")

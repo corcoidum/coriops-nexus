@@ -53,8 +53,9 @@ def case_action(request: Request, service: Service, actor: Actor, case_id: UUID 
         if error.status_code in (401, 403, 404, 410):
             raise
         failure = error
-    except Exception:
+    except Exception as cause:
         failure = UserError("저장 여부를 확인하지 못했습니다. " + UNKNOWN_GUIDE, 500)
+        failure.__cause__ = cause
 
     # 검증 전 입력이나 Referer를 링크로 쓰지 않는다. 종결 선점보다 먼저 조회하면 안 된다.
     request.state.lab_failure = failure.status_code
@@ -65,10 +66,11 @@ def case_action(request: Request, service: Service, actor: Actor, case_id: UUID 
                 case_id = request.app.state.pdf_assist.get(preview_token, actor).case_id
             if case_id is not None:
                 request.state.lab_case_id = service.known_id(case_id)
+                request.state.recovery_path = f"/lab?selected_id={request.state.lab_case_id}"
         except Exception:
             # DB 장애가 계속되면 원래 오류와 중지 지침만 보여 준다.
             pass
-    raise failure from None
+    raise failure
 
 
 def case_redirect(case_id: UUID) -> RedirectResponse:

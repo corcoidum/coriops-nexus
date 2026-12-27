@@ -70,8 +70,11 @@ def block_outbound_sockets(allowed_hosts: frozenset[str] = frozenset(), allowed_
 
 
 def main() -> None:
+    from app.kernel.diagnostics import protect_server_logs
+
+    protect_server_logs()
     block_outbound_sockets()
-    uvicorn.run("app.main:app", host="0.0.0.0", port=8000, access_log=False)
+    uvicorn.run("app.main:app", host="0.0.0.0", port=8000, access_log=False, log_config=None)
 
 
 if __name__ == "__main__":

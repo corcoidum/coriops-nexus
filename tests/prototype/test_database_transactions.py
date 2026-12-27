@@ -1,13 +1,14 @@
 """공유 연결·savepoint·요청별 격리와 commit 실패를 실제 시험 DB에서 확인한다."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from threading import Barrier
 
 import pytest
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.exc import DBAPIError
 
-from app.kernel.database import after_commit, connection, on_rollback, transaction
+from app.kernel.database import after_commit, connection, on_rollback, track_outcome, transaction
 from app.modules.endoscopy_pathology.ledger_db import database_url
 
 
@@ -110,3 +111,59 @@ def test_commit_failure_runs_cleanup_and_releases_the_context(engine):
     assert undone == ["cleanup"]
     with connection(engine) as reader:
         assert reader.execute(text("SELECT 1")).scalar_one() == 1
+
+
+@pytest.mark.parametrize("fault,rejected", [
+    ("RAISE EXCEPTION 'SYNTHETIC';", True),
+    ("RAISE unique_violation;", True),
+    ("RAISE serialization_failure;", False),  # 분류하지 않은 거부는 결과 불명으로 남긴다.
+    ("PERFORM pg_terminate_backend(pg_backend_pid()); PERFORM pg_sleep(1); RETURN NEW;", False),
+])
+def test_commit_error_is_cancelled_only_when_postgres_says_so(engine, fault, rejected):
+    with engine.begin() as db:
+        db.exec_driver_sql("CREATE TABLE outcome_probe(id int)")
+        db.exec_driver_sql(f"CREATE FUNCTION outcome_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {fault} END; $$")
+        db.exec_driver_sql("CREATE CONSTRAINT TRIGGER outcome_fail AFTER INSERT ON outcome_probe "
+                           "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION outcome_fail()")
+    try:
+        outcome = track_outcome()
+        with pytest.raises(DBAPIError):
+            with transaction(engine) as db:
+                db.exec_driver_sql("INSERT INTO outcome_probe VALUES (1)")
+        assert outcome.nothing_saved is rejected and outcome.unknown is not rejected
+        with connection(engine) as reader:
+            assert reader.exec_driver_sql("SELECT count(*) FROM outcome_probe").scalar_one() == 0
+    finally:
+        with engine.begin() as db:
+            db.exec_driver_sql("DROP TABLE outcome_probe")
+            db.exec_driver_sql("DROP FUNCTION outcome_fail()")
+
+
+def test_outcome_needs_a_confirmed_rollback_and_no_earlier_commit(engine):
+    def fail():
+        with transaction(engine) as db:
+            db.exec_driver_sql("SELECT 1")
+            raise ValueError("SYNTHETIC")
+
+    outcome = track_outcome()
+    assert not outcome.nothing_saved  # 아무 근거가 없으면 결과 불명
+    with ThreadPoolExecutor(1) as pool:
+        # 스레드풀처럼 복사된 문맥에서도 같은 요청의 결과로 남는다.
+        with pytest.raises(ValueError):
+            pool.submit(copy_context().run, fail).result()
+    assert outcome.nothing_saved
+    with transaction(engine):
+        pass
+    assert not outcome.nothing_saved
+
+    outcome = track_outcome()
+    with pytest.raises(DBAPIError):
+        with transaction(engine) as db:
+            db.exec_driver_sql("SELECT pg_terminate_backend(pg_backend_pid())")
+    assert outcome.unknown and not outcome.nothing_saved
+
+    outcome = track_outcome()
+    with pytest.raises(ValueError):
+        with transaction(engine):
+            after_commit(engine, lambda: int("x"))
+    assert outcome.committed and not outcome.nothing_saved

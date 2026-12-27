@@ -27,7 +27,7 @@ def main(argv: list[str] | None = None, read_password=getpass) -> int:
     create.add_argument("--reason", default="오프라인 초기 계정 생성")
     args = parser.parse_args(argv)
 
-    engine = create_engine(database_url())
+    engine = create_engine(database_url(), hide_parameters=True)
     auth = AuthService(engine)
     password = read_password("임시 비밀번호: ")
     if password != read_password("다시 입력: "):

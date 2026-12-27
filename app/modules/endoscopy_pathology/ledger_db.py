@@ -301,7 +301,7 @@ class PostgresStore:
     persistent = True
 
     def __init__(self, engine: Engine | None = None):
-        self._engine = engine or create_engine(database_url(), pool_pre_ping=True)
+        self._engine = engine or create_engine(database_url(), pool_pre_ping=True, hide_parameters=True)
 
     def entries(self) -> list[LedgerEntry]:
         with database_connection(self._engine) as connection:
@@ -395,7 +395,12 @@ class PostgresStore:
                     if result.rowcount != 1:
                         raise ConcurrentUpdate()
                     _save_children(connection, entry, parts)
-        except (IntegrityError, PatientConflict):
+        except PatientConflict:
+            raise ConcurrentUpdate() from None
+        except IntegrityError as error:
+            # 중복 키만 업무 충돌이다. CHECK 등은 다시 입력해도 풀리지 않으므로 공통 오류 처리로 보낸다.
+            if getattr(error.orig, "sqlstate", None) != "23505":
+                raise
             # 제약 위반 메시지에는 입력값이 들어 있을 수 있어 그대로 보여주지 않는다.
             raise ConcurrentUpdate() from None
 

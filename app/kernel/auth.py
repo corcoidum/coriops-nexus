@@ -14,6 +14,7 @@ from hashlib import sha256
 from pathlib import Path
 import re
 import secrets
+from typing import Callable
 from uuid import UUID, uuid4
 
 from argon2 import PasswordHasher
@@ -203,7 +204,7 @@ class AuthService:
         chosen = self._check_roles(roles)
         reason = self._reason(reason)
         now = self._clock.now()
-        with self._engine.begin() as connection:
+        with transaction(self._engine) as connection:
             row = connection.execute(select(staff).where(staff.c.id == target).with_for_update()).first()
             if row is None:
                 raise AuthError("계정을 찾을 수 없습니다.", "NOT_FOUND", 404)
@@ -224,7 +225,7 @@ class AuthService:
     def set_active(self, target: UUID, active: bool, *, by: Actor, reason: str) -> None:
         reason = self._reason(reason)
         now = self._clock.now()
-        with self._engine.begin() as connection:
+        with transaction(self._engine) as connection:
             row = connection.execute(select(staff).where(staff.c.id == target).with_for_update()).first()
             if row is None:
                 raise AuthError("계정을 찾을 수 없습니다.", "NOT_FOUND", 404)
@@ -240,7 +241,7 @@ class AuthService:
     def reset_password(self, target: UUID, temporary: str, *, by: Actor, reason: str) -> None:
         reason = self._reason(reason)
         now = self._clock.now()
-        with self._engine.begin() as connection:
+        with transaction(self._engine) as connection:
             row = connection.execute(select(staff).where(staff.c.id == target).with_for_update()).first()
             if row is None:
                 raise AuthError("계정을 찾을 수 없습니다.", "NOT_FOUND", 404)
@@ -255,12 +256,15 @@ class AuthService:
 
     # ---------- 로그인·세션
 
-    def login(self, username: str, password: str) -> tuple[Actor, str]:
+    def login(self, username: str, password: str, *,
+              on_success: Callable[[Actor], None] | None = None) -> tuple[Actor, str]:
         """성공하면 (사용자, 세션 토큰). 실패 메시지는 아이디 존재 여부를 드러내지 않는다."""
         now = self._clock.now()
         username = username.strip().lower()[:30]
-        with self._engine.begin() as connection:
-            row = connection.execute(select(staff).where(staff.c.username == username).with_for_update()).first()
+        with transaction(self._engine) as connection:
+            # 같은 계정의 로그인은 직렬화하되, 감사를 기다리는 동안 그 직원의 다른 화면(외래키 확인)은 막지 않는다.
+            row = connection.execute(select(staff).where(staff.c.username == username)
+                                     .with_for_update(key_share=True)).first()
             if row is None:
                 # 없는 아이디도 같은 시간이 걸리게 해시를 한 번 검증한다.
                 try:
@@ -284,24 +288,24 @@ class AuthService:
                                     401, row.id)
             else:
                 failure = None
+                # 검증한 계정 잠금을 유지하고 세션·성공 감사를 같은 연결에서 확정한다.
+                if not row.active:
+                    raise AuthError("사용이 중지된 계정입니다. 개인정보 책임자에게 문의해 주세요.", "INACTIVE", 403, row.id)
+                connection.execute(update(staff).where(staff.c.id == row.id).values(
+                    failed_login_count=0, locked_until=None, updated_at=now))
+                token = secrets.token_urlsafe(32)
+                created = connection.scalar(insert(auth_sessions).returning(auth_sessions.c.id).values(
+                    id=uuid4(), staff_id=row.id, token_hash=_token_hash(token), last_activity_at=now,
+                    expires_at=now + timedelta(hours=self.policy.absolute_hours), revoked_at=None,
+                    created_at=now, updated_at=now))
+                if created is None:
+                    raise RuntimeError("SESSION_INSERT_MISSING")
+                actor = Actor(row.id, row.username, row.display_name, self._roles(connection, row.id), csrf_for(token),
+                              self.policy.permissions, row.must_change_password)
+                if on_success is not None:
+                    on_success(actor)
         if failure:
             raise failure
-        with self._engine.begin() as connection:
-            row = connection.execute(select(staff).where(staff.c.id == row.id).with_for_update()).first()
-            if row.locked_until and row.locked_until > now:  # 두 트랜잭션 사이에 잠긴 경우
-                raise AuthError(f"로그인 실패가 많아 잠겼습니다. {self.policy.lockout_minutes}분 뒤 다시 시도해 주세요.",
-                                "LOCKED", 423, row.id)
-            if not row.active:
-                raise AuthError("사용이 중지된 계정입니다. 개인정보 책임자에게 문의해 주세요.", "INACTIVE", 403, row.id)
-            connection.execute(update(staff).where(staff.c.id == row.id).values(
-                failed_login_count=0, locked_until=None, updated_at=now))
-            token = secrets.token_urlsafe(32)
-            connection.execute(insert(auth_sessions).values(
-                id=uuid4(), staff_id=row.id, token_hash=_token_hash(token), last_activity_at=now,
-                expires_at=now + timedelta(hours=self.policy.absolute_hours), revoked_at=None,
-                created_at=now, updated_at=now))
-            actor = Actor(row.id, row.username, row.display_name, self._roles(connection, row.id), csrf_for(token),
-                          self.policy.permissions, row.must_change_password)
         return actor, token
 
     def resolve(self, token: str) -> Actor | None:
@@ -309,6 +313,7 @@ class AuthService:
         if not token or len(token) > 100:
             return None
         now = self._clock.now()
+        # 요청마다의 활동 시각 갱신이다. 업무 저장 결과(WriteOutcome)에는 넣지 않는다.
         with self._engine.begin() as connection:
             session = connection.execute(select(auth_sessions).where(
                 auth_sessions.c.token_hash == _token_hash(token)).with_for_update()).first()
@@ -342,14 +347,14 @@ class AuthService:
 
     def logout(self, token: str) -> None:
         now = self._clock.now()
-        with self._engine.begin() as connection:
+        with transaction(self._engine) as connection:
             connection.execute(update(auth_sessions).where(auth_sessions.c.token_hash == _token_hash(token),
                                                            auth_sessions.c.revoked_at.is_(None))
                                .values(revoked_at=now, updated_at=now))
 
     def change_password(self, actor: Actor, current: str, new: str, token: str) -> None:
         now = self._clock.now()
-        with self._engine.begin() as connection:
+        with transaction(self._engine) as connection:
             row = connection.execute(select(staff).where(staff.c.id == actor.staff_id).with_for_update()).first()
             try:
                 self._hasher.verify(row.password_hash, current)

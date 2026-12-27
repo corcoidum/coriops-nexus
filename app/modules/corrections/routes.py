@@ -1,6 +1,5 @@
 """DB 장부 전용. 기존 업무 권한으로만 요청·교대 사실을 기록한다."""
 
-import logging
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -27,6 +26,7 @@ def permission(domain):
 def closing(request: Request, start: str = "", end: str = "", prior: UUID | None = None):
     from app.modules.endoscopy_pathology.manual_dashboard import form_date
 
+    request.state.stage = "CLOSE_CHECK"
     actor = require(request, "ledger.view")
     service = request.app.state.corrections
     today = service.forms.clock.now().astimezone(KST).date().isoformat()
@@ -47,8 +47,7 @@ def closing(request: Request, start: str = "", end: str = "", prior: UUID | None
         return render(request, "closing.html", dict(data, kst=KST))
     except UserError:
         raise
-    except Exception as error:
-        logging.getLogger(__name__).error("CLOSE_CHECK %s", type(error).__name__)
+    except Exception:
         raise UserError("마감 대조 기록을 확인할 수 없습니다. 마감 보류를 유지하세요.", 500) from None
 
 
@@ -94,15 +93,16 @@ def submit(request: Request, domain: Domain, key: UUID, fields: Annotated[dict, 
         return RedirectResponse(path, 303)
     except UserError as error:
         failure = error
-    except Exception:
+    except Exception as cause:
         failure = UserError("미결 저장 여부를 확인할 수 없습니다.", 500)
+        failure.__cause__ = cause
     # 쓰기 트랜잭션 종료 후 실제 원접수만 재조회한다. 장애 중에는 수기 인계를 유지한다.
     try:
         prior = UUID(fields["request_id"][0])
         version = service.recovery_version(actor, domain, key, prior)
         if version is not None:
-            request.state.correction_path = f"{path}?prior={prior}"
+            request.state.correction_path = request.state.recovery_path = f"{path}?prior={prior}"
             request.state.correction_ref = (key, version, prior)
     except Exception:
         pass
-    raise failure from None
+    raise failure

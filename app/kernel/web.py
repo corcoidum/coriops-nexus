@@ -55,6 +55,17 @@ def audit(request: Request, action: str, target_type: str, subjects: list[str] |
                   detail_count=count, outcome=outcome, event_id=event_id)
 
 
+def audit_confirmed(request: Request, action: str, target_type: str, subjects: list[str],
+                    count: int | None = None) -> None:
+    """업무 트랜잭션 안에서만 쓴다. 성공 감사가 오류 없이 생략돼도 업무만 확정되지 않게 한다."""
+    logger = request.app.state.access_log
+    if logger is None:
+        return
+    actor = request.state.actor
+    logger.record_confirmed(actor_id=actor.staff_id, actor_label=actor.label, client_ip=client_ip(request),
+                            action=action, target_type=target_type, subjects=subjects, detail_count=count)
+
+
 def require(request: Request, permission: str) -> Actor:
     actor = current_actor(request)
     if not actor.can(permission):
@@ -63,10 +74,14 @@ def require(request: Request, permission: str) -> Actor:
     return actor
 
 
-def check_csrf(request: Request, token: str) -> None:
+def check_csrf(request: Request, token: str, message: str = "화면을 새로 열고 다시 입력해 주세요.") -> None:
     actor = current_actor(request)
     if not secrets.compare_digest(token.encode("utf-8"), actor.csrf_token.encode("utf-8")):
-        raise UserError("화면을 새로 열고 다시 입력해 주세요.", 403)
+        raise UserError(message, 403)
+
+
+# 다시 로그인한 뒤의 옛 탭이다. 앞선 제출이 저장됐을 수 있는 경로에서는 재입력을 권하지 않는다.
+OLD_TAB = "이 화면은 현재 로그인과 맞지 않아 이번 요청은 처리하지 않았습니다."
 
 
 def same_origin(request: Request) -> bool:

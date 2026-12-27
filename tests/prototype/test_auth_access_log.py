@@ -108,6 +108,18 @@ def csrf(client) -> str:
     return page.split('name="csrf_token" value="')[1].split('"')[0]
 
 
+def check_recovery(client, response, destination):
+    assert response.status_code == 500 and response.headers["cache-control"] == "no-store"
+    assert "자동 재전송" in response.text and "csrf_token" not in response.text
+    assert not re.findall(r"[a-f0-9]{8}-[a-f0-9-]{27}", response.text)
+    link = re.search(r'href="(/recovery/[a-f0-9]{24})"', response.text)[1]
+    # 오류번호는 로그를 찾는 데만 쓴다. 복귀 주소와 연결하지 않는다.
+    assert link.split("/")[-1] != re.search(r"오류번호 <strong>([a-f0-9]{24})</strong>", response.text)[1]
+    lookup = client.get(link, follow_redirects=False)
+    assert lookup.status_code == 303 and lookup.headers["location"] == destination
+    return link
+
+
 def logs(engine):
     with engine.connect() as connection:
         return connection.execute(select(access_logs).order_by(access_logs.c.sequence_no)).all()
@@ -136,8 +148,8 @@ def test_task_close_is_audited_atomic_and_role_checked(parts, clock, monkeypatch
         token = csrf(client)
         before = len(logs(service.engine))
         monkeypatch.setattr(logger, "record", fail)
-        with pytest.raises(RuntimeError):
-            client.post(path, data={"status": "DONE", "csrf_token": token})
+        failed = client.post(path, data={"status": "DONE", "csrf_token": token})
+        assert failed.status_code == 500 and "SYNTHETIC_AUDIT_FAILURE" not in failed.text
         assert next(t for t in service.tasks.store.tasks() if t.id == task.id).status == "OPEN"
         assert len(logs(service.engine)) == before
         monkeypatch.setattr(logger, "record", original)
@@ -297,6 +309,134 @@ def test_login_sets_strict_cookie_and_forces_first_password_change(parts):
                               follow_redirects=False)
         assert changed.status_code == 303
         assert client.get("/dashboard").status_code == 200
+
+
+@contextmanager
+def insert_fault(engine, table, action, when="", timing="BEFORE INSERT"):
+    """시험 DB에서만 한 표의 INSERT 또는 COMMIT을 실패·생략·단절시킨다."""
+    with engine.begin() as db:
+        db.exec_driver_sql(f"CREATE FUNCTION insert_fault() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {action} END; $$")
+        kind, tail = ("CONSTRAINT TRIGGER", "DEFERRABLE INITIALLY DEFERRED") if timing == "COMMIT" else ("TRIGGER", "")
+        timing = "AFTER INSERT" if timing == "COMMIT" else timing
+        db.exec_driver_sql(f"CREATE {kind} insert_fault {timing} ON {table} {tail} FOR EACH ROW {when} "
+                           "EXECUTE FUNCTION insert_fault()")
+    try:
+        yield
+    finally:
+        with engine.begin() as db:
+            db.exec_driver_sql(f"DROP TRIGGER insert_fault ON {table}")
+            db.exec_driver_sql("DROP FUNCTION insert_fault()")
+
+
+FAIL = "RAISE EXCEPTION 'PRIVATE_LOGIN_FAILURE';"
+LOGIN_ROW = "WHEN (NEW.action = 'LOGIN')"
+
+
+@pytest.mark.parametrize("table,action,when,timing,saved", [
+    ("access_logs", FAIL, LOGIN_ROW, "BEFORE INSERT", "NOTHING"),
+    ("access_logs", FAIL, LOGIN_ROW, "COMMIT", "NOTHING"),
+    ("access_logs", "RETURN NULL;", LOGIN_ROW, "BEFORE INSERT", "NOTHING"),
+    ("auth_sessions", "RETURN NULL;", "", "BEFORE INSERT", "NOTHING"),
+    # COMMIT 처리 중 연결이 끊기면 실제로는 취소돼도 클라이언트는 결과를 알 수 없다.
+    ("access_logs", "PERFORM pg_terminate_backend(pg_backend_pid()); PERFORM pg_sleep(1); RETURN NEW;", LOGIN_ROW,
+     "COMMIT", "UNKNOWN"),
+], ids=["audit-insert", "commit", "audit-omitted", "session-omitted", "commit-disconnected"])
+def test_login_failure_keeps_session_and_success_audit_together(parts, clean, caplog, table, action, when, timing, saved):
+    app, auth, logger, _ = parts
+    make_staff(auth, "loginatomic", ["NURSE"])
+    with client_for(app) as before, client_for(app) as client:
+        assert login(before, "loginatomic").status_code == 303
+        assert login(client, "loginatomic", "틀린-비밀번호-0000").status_code == 401
+        sessions = "SELECT id, token_hash, revoked_at FROM auth_sessions ORDER BY id"
+        with clean.connect() as db:
+            kept, history = db.exec_driver_sql(sessions).all(), len(logs(clean))
+        caplog.clear()
+        with insert_fault(clean, table, action, when, timing):
+            # 같은 브라우저의 기존 쿠키를 가진 채로도, 새 브라우저에서도 실패한다.
+            for browser in (client, before):
+                failed = login(browser, "loginatomic")
+                assert failed.status_code == 500 and failed.headers["cache-control"] == "no-store"
+                assert "set-cookie" not in failed.headers and "location" not in failed.headers
+                assert ("세션은 발급되지 않았습니다" in failed.text) == (saved == "NOTHING")
+                assert ("미저장으로 단정할 수 없습니다" in failed.text) == (saved == "UNKNOWN")
+                assert "<form" not in failed.text and "재전송 중지" in failed.text
+        surface = failed.text + caplog.text
+        assert all(word not in surface for word in ("PRIVATE_LOGIN", "loginatomic", PASSWORD, "INSERT INTO", "Traceback"))
+        with clean.connect() as db:
+            assert db.exec_driver_sql(sessions).all() == kept and len(logs(clean)) == history
+            # 실패 횟수 초기화도 함께 취소되고 잠금은 남지 않는다.
+            assert db.exec_driver_sql("SELECT failed_login_count FROM staff").scalar_one() == 1
+            assert not db.exec_driver_sql("SELECT 1 FROM pg_locks WHERE locktype='advisory'").first()
+        assert before.get("/tasks", follow_redirects=False).status_code == 200
+        assert login(client, "loginatomic").status_code == 303 and client.get("/tasks").status_code == 200
+        with clean.connect() as db:
+            assert len(db.exec_driver_sql(sessions).all()) == len(kept) + 1
+        assert [r.action for r in logs(clean)].count("LOGIN") == 2 and logger.verify()["ok"]
+
+
+def test_login_response_lost_after_commit_is_reported_as_unknown(parts, clean, monkeypatch):
+    from app.kernel.database import after_commit
+
+    app, auth, logger, _ = parts
+    make_staff(auth, "loginlost", ["NURSE"])
+    original = logger.record
+
+    def lost():
+        raise RuntimeError("PRIVATE_LOST")
+
+    def record(**values):
+        original(**values)
+        after_commit(clean, lost)
+
+    with client_for(app) as client:
+        with monkeypatch.context() as patch:
+            patch.setattr(logger, "record", record)
+            failed = login(client, "loginlost")
+        assert failed.status_code == 500 and "set-cookie" not in failed.headers and "PRIVATE_LOST" not in failed.text
+        assert "미저장으로 단정할 수 없습니다" in failed.text and "세션은 발급되지" not in failed.text
+    with clean.connect() as db:
+        assert db.exec_driver_sql("SELECT count(*) FROM auth_sessions").scalar_one() == 1
+    assert [r.action for r in logs(clean)] == ["LOGIN"]
+
+
+def test_login_waiting_for_audit_does_not_block_same_staff_writes(parts, clean):
+    from app.kernel.access_log import LOCK_KEY
+    from test_excel_safety import wait_for_lock
+
+    app, auth, *_ = parts
+    make_staff(auth, "loginwait", ["ADMIN"])
+    with client_for(app) as working, client_for(app) as other, ThreadPoolExecutor(1) as pool:
+        assert login(working, "loginwait").status_code == 303
+        with clean.begin() as gate:
+            gate.exec_driver_sql("SELECT pg_advisory_xact_lock(%s)", (LOCK_KEY,))
+            job = pool.submit(login, other, "loginwait")
+            wait_for_lock(gate, LOCK_KEY, job)
+            # 폼 발급의 직원 외래키 확인이 로그인 행 잠금 뒤에서 기다리면 여기서 55P03이 난다.
+            with clean.begin() as db:
+                db.exec_driver_sql("SET LOCAL lock_timeout = '1s'")
+                db.exec_driver_sql("SELECT 1 FROM staff FOR KEY SHARE")
+            assert working.get("/ledger/excel").status_code == 200 and not job.done()
+        assert job.result(timeout=10).status_code == 303
+
+
+def test_logout_failure_is_not_reported_as_cancelled(parts, monkeypatch):
+    app, auth, _, _ = parts
+    make_staff(auth, "logoutfail", ["NURSE"])
+    with client_for(app) as client:
+        login(client, "logoutfail")
+
+        def fail(token):
+            raise RuntimeError("PRIVATE_LOGOUT")
+
+        token = csrf(client)
+        resolved = auth.resolve(client.cookies["coriops_session"])
+        with monkeypatch.context() as patch:
+            patch.setattr(auth, "resolve", lambda _: resolved)
+            patch.setattr("app.kernel.auth._token_hash", fail)
+            failed = client.post("/logout", data={"csrf_token": token}, follow_redirects=False)
+        # 감사는 이미 확정됐고 세션 폐기만 취소됐다. 전체 취소로 안내하지 않는다.
+        assert failed.status_code == 500 and "미저장으로 단정할 수 없습니다" in failed.text
+        assert "set-cookie" not in failed.headers and "PRIVATE_LOGOUT" not in failed.text
 
 
 def test_anonymous_requests_are_sent_to_login(parts):
@@ -1017,8 +1157,8 @@ def test_lab_audit_failure_rolls_back_changes(parts, monkeypatch, operation, tar
                 raise RuntimeError("SYNTHETIC_AUDIT_FAILURE")
         monkeypatch.setattr(logger, "record", fail)
         if operation == "register":
-            with pytest.raises(RuntimeError, match="SYNTHETIC_AUDIT_FAILURE"):
-                lab_intake(client, token, **fields)
+            failed = lab_intake(client, token, **fields)
+            assert failed.status_code == 500 and "SYNTHETIC_AUDIT_FAILURE" not in failed.text
         else:
             if operation == "result":
                 response = lab_result(client, token, case.id)
@@ -1028,7 +1168,7 @@ def test_lab_audit_failure_rolls_back_changes(parts, monkeypatch, operation, tar
                                        "critical_items": ["AST"], "reported_items": ["AST"],
                                        "version": 2 if operation == "mark" else 3})
             assert response.status_code == 500 and "SYNTHETIC_AUDIT_FAILURE" not in response.text
-            assert f'href="/lab?selected_id={case.id}"' in response.text and "자동 재전송" in response.text
+            check_recovery(client, response, f"/lab?selected_id={case.id}")
         assert failures == [target] and logs(service.engine) == history
         assert lab.snapshot()["cases"] == before["cases"]
 
@@ -1191,7 +1331,8 @@ def test_pdf_confirmation_audit_failure_rolls_back_and_preserves_preview(parts, 
         history = logs(service.engine)
         failed = client.post(path, data={"csrf_token": token, "acknowledged": "1"})
         assert failed.status_code == 500 and "SYNTHETIC_AUDIT_FAILURE" not in failed.text
-        assert f'href="/lab?selected_id={case.id}"' in failed.text and logs(service.engine) == history
+        check_recovery(client, failed, f"/lab?selected_id={case.id}")
+        assert logs(service.engine) == history
         assert app.state.lab_service.case(case.id) == case
         assert client.get(response.headers["location"]).status_code == 200
         monkeypatch.setattr(logger, "record", original)
@@ -1212,7 +1353,7 @@ def test_outside_network_is_denied_and_logged(parts, clean):
     with client_for(app, client=("10.0.0.5", 50000)) as client:
         response = client.get("/login")
         assert response.status_code == 403
-        assert "10.0.0.5" in response.text and "원내 업무 PC" in response.text
+        assert "10.0.0.5" not in response.text and "원내 업무 PC" in response.text
         # 헤더로 원내 주소를 사칭해도 통과하지 못하고 로그인도 시도할 수 없다.
         spoofed = client.post("/login", data={"username": "admin1", "password": PASSWORD},
                               headers={"X-Forwarded-For": "192.168.0.20"}, follow_redirects=False)
@@ -1791,7 +1932,8 @@ def test_lab_late_order_repeat_manual_dates_and_reference(parts, monkeypatch):
             history = logs(service.engine)
             failed = client.post(base, data=binding)
             assert failed.status_code == 500 and "SYNTHETIC_BIND_FAILURE" not in failed.text
-            assert f'href="/lab?selected_id={first}"' in failed.text and logs(service.engine) == history
+            check_recovery(client, failed, f"/lab?selected_id={first}")
+            assert logs(service.engine) == history
         assert not app.state.lab_service.case(first).record.report_ref
         for case_id, ref in ((first, "TEST-LAB-0101"), (second, "TEST-LAB-0202")):
             path = f"/lab/cases/{case_id}/bind-order"
@@ -2186,7 +2328,9 @@ def test_lab_re_review_commit_race(parts, clock, tmp_path, reported, failure):
                 if failure == "lab_review_start":
                     failed = a.post(path + "mark-critical", data=mark, follow_redirects=False)
                     assert failed.status_code == 500 and "재검토 시작" in failed.text
-                    for phrase in ("미저장으로 단정", "수기 중지대장", "독립 원본", "자동 재전송", "기존 미결"):
+                    # 시작 COMMIT을 PostgreSQL이 거부했다. 결과 불명이 아니라 명시적 취소로 안내한다.
+                    assert "미저장으로 단정" not in failed.text
+                    for phrase in ("이번 제출은 저장되지 않았습니다", "수기 중지대장", "독립 원본", "자동 재전송", "기존 미결"):
                         assert phrase in failed.text
                     assert app2.state.lab_service.case(case.id) == old
                     assert not any(r.target_type == "lab_review_start" for r in logs(other))
@@ -2753,7 +2897,8 @@ def test_lab_hold_commit_race_and_retry(parts, clock, tmp_path, rollback):
                     assert PostgresLabStore(other).cases() == before
                 response = first.result(timeout=10)
             if rollback:
-                assert response.status_code == 500 and "보류 저장 여부" in response.text
+                assert response.status_code == 500 and "이번 제출은 저장되지 않았습니다" in response.text
+                assert "중지·보류가 걸리지 않았습니다" in response.text
                 assert not any(r.target_type == "lab_hold" for r in logs(other))
                 assert PostgresLabStore(other).cases() == before
                 assert a.post(path + "hold", data=form, follow_redirects=False).status_code == 303
@@ -2813,7 +2958,11 @@ def test_lab_hold_keeps_unreported_review_and_cannot_be_cleared_by_reporting(par
 def assert_lab_return(client, response, engine, receipt, expected_status):
     url = f"/lab?selected_id={receipt}"
     assert response.status_code == expected_status
-    assert f'href="{url}"' in response.text and 'href="/dashboard"' not in response.text
+    assert 'href="/dashboard"' not in response.text
+    if expected_status == 500:
+        check_recovery(client, response, url)
+    else:
+        assert f'href="{url}"' in response.text
     assert all(word in response.text for word in ("종결", "중지", "담당자", "대조", "자동 재전송"))
     assert "<form" not in response.text and "example.invalid" not in response.text
     before = PostgresLabStore(engine).cases()

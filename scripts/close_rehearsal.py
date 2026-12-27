@@ -1,5 +1,6 @@
 """CI 장부 시험용. 새 PG16 tmpfs에 준비한 합성 원장을 복제하고 앱과 대조 계정을 분리한다."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,8 @@ from uuid import uuid4
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def main(selection=""):
+@contextmanager
+def isolated_stack(*, server=False):
     endpoint = os.environ.get("DOCKER_HOST") or subprocess.check_output(
         ["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], text=True).strip()
     if not endpoint.startswith(("unix://", "npipe://")) or (
@@ -30,8 +32,13 @@ def main(selection=""):
     services["ledger"]["networks"] = {"database": None}
     settings = services["ledger"]["environment"]
     settings.pop("CORIOPS_NETWORK_MODE")
-    settings.update(PYTHONPATH="/workspace/tests/prototype", CORIOPS_CLOSE_TEST=project,
-                    CORIOPS_BACKUP_PASSWORD=env["CORIOPS_BACKUP_PASSWORD"])
+    if server:
+        # 실제 서버에는 앱 역할만 전달한다. 별도 합성 시험 프로세스에서만 장애를 준비한다.
+        services["prepare"]["tmpfs"] = services["ledger"]["tmpfs"]
+        services["prepare"]["environment"].update(PYTHONPATH="/workspace/tests/prototype", SYNTHETIC_PROBE=project)
+    else:
+        settings.update(PYTHONPATH="/workspace/tests/prototype", CORIOPS_CLOSE_TEST=project,
+                        CORIOPS_BACKUP_PASSWORD=env["CORIOPS_BACKUP_PASSWORD"])
     stack = json.dumps(dict(services=services, networks={"database": {"internal": True}}))
 
     def compose(*args, capture=False):
@@ -42,6 +49,13 @@ def main(selection=""):
         compose("build", "ledger")
         compose("up", "-d", "--wait", "db")
         compose("run", "--rm", "--no-deps", "-T", "prepare")
+        yield compose
+    finally:
+        compose("down", "--timeout", "5")
+
+
+def main(selection=""):
+    with isolated_stack() as compose:
         tests = ["run", "--rm", "--no-deps", "-T", "ledger", "python", "-m", "pytest",
                  "-p", "no:cacheprovider", "-q", "tests/ledger"]
         if selection:
@@ -62,8 +76,6 @@ def main(selection=""):
         compose("exec", "-T", "db", "psql", "-U", "rehearsal", "-d", "rehearsal", "-v", "ON_ERROR_STOP=1",
                 *(arg for statement in sql for arg in ("-c", statement)), capture=True)
         compose(*tests)
-    finally:
-        compose("down", "--timeout", "5")
 
 
 if __name__ == "__main__":

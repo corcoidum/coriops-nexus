@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import DBAPIError
 
 
 @dataclass
@@ -17,6 +18,31 @@ class _Transaction:
 
 
 _current: ContextVar[_Transaction | None] = ContextVar("database_transaction", default=None)
+# PostgreSQL이 COMMIT을 거부해 전부 취소했다고 볼 수 있는 응답만 둔다. 2B 엑셀 확정 판정과 같다.
+COMMIT_REJECTED = frozenset({"P0001", "23503", "23505", "23514"})
+
+
+@dataclass
+class WriteOutcome:
+    """요청 하나의 최상위 트랜잭션 결과. 증명하지 못하면 모두 결과 불명으로 둔다."""
+
+    committed: bool = False
+    unknown: bool = False
+    rolled_back: bool = False
+
+    @property
+    def nothing_saved(self) -> bool:
+        return self.rolled_back and not self.committed and not self.unknown
+
+
+_outcome: ContextVar[WriteOutcome | None] = ContextVar("write_outcome", default=None)
+
+
+def track_outcome() -> WriteOutcome:
+    """요청 시작에서 한 번 부른다. 스레드풀에는 문맥이 복사되므로 같은 객체에 기록된다."""
+    outcome = WriteOutcome()
+    _outcome.set(outcome)
+    return outcome
 
 
 def _bound(engine: Engine) -> _Transaction | None:
@@ -64,18 +90,34 @@ def transaction(engine: Engine) -> Iterator[Connection]:
             raise
         return
     current = None
+    body_error, connected, committing = None, False, False
+    outcome = _outcome.get() or WriteOutcome()
     try:
         with engine.begin() as connection:
             current = _Transaction(engine, connection)
             token = _current.set(current)
             try:
                 yield connection
+                committing = True
+            except BaseException as error:
+                body_error, connected = error, not connection.invalidated
+                raise
             finally:
                 _current.reset(token)
-    except BaseException:
+    except BaseException as error:
+        if committing:
+            # 연결 단절·서버 종료·분류 밖 오류는 COMMIT이 끝났는지 알 수 없다.
+            rejected = (isinstance(error, DBAPIError) and not error.connection_invalidated
+                        and getattr(error.orig, "sqlstate", None) in COMMIT_REJECTED)
+        else:
+            # COMMIT을 보내기 전이고 ROLLBACK까지 오류 없이 끝난 경우다. ROLLBACK이 실패하면 다른 예외로 바뀐다.
+            rejected = current is None or (error is body_error and connected)
+        outcome.rolled_back |= rejected
+        outcome.unknown |= not rejected
         if current is not None:
             _undo(current)
         raise
+    outcome.committed = True
     # 연결·ContextVar를 반환한 뒤 실행한다. 여기서 실패해도 확정된 업무를 되돌리지 않는다.
     for action in current.commit_actions:
         action()

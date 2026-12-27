@@ -15,7 +15,8 @@ from fastapi.responses import RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from app.kernel.form_requests import conflict, digest, submitted_fields
-from app.kernel.web import SESSION_COOKIE, UserError, audit, current_actor, check_csrf, client_ip, render, require
+from app.kernel.web import (OLD_TAB, SESSION_COOKIE, UserError, audit, audit_confirmed, current_actor, check_csrf, client_ip,
+                            render, require)
 
 from .excel_io import PAPER_FORMS
 from .output_control import REASONS
@@ -75,8 +76,9 @@ def edit_case(request: Request, service: ManualDashboardService, entry_id: UUID)
         if error.status_code not in (400, 409, 422, 500):
             raise
         failure = error
-    except Exception:
+    except Exception as cause:
         failure = DashboardError("저장 여부를 확인할 수 없습니다.", 500)
+        failure.__cause__ = cause
     # 쓰기 종료 뒤 서버의 원접수로만 복귀한다. 제출된 종류·검색 조건·이동 주소를 쓰지 않는다.
     actor = current_actor(request)
     if actor.can("ledger.view"):
@@ -84,10 +86,10 @@ def edit_case(request: Request, service: ManualDashboardService, entry_id: UUID)
             path = service.ledger_path_of(entry_id)
             auth = request.app.state.auth
             if not auth or auth.still_authorized(request.cookies.get(SESSION_COOKIE, ""), actor, "ledger.view"):
-                request.state.entry_path = f"{path}?selected_id={entry_id}"
+                request.state.entry_path = request.state.recovery_path = f"{path}?selected_id={entry_id}"
         except Exception:
             pass
-    raise failure from None
+    raise failure
 
 
 def _export_forms(context: dict, actor, service: ManualDashboardService) -> None:
@@ -262,13 +264,21 @@ def decide(request: Request, entry_id: UUID, service: Service, mode: Annotated[s
         return case_redirect(service, entry_id, return_stage, return_kind)
 
 
-@router.post("/ledger/bulk-decide", dependencies=[Csrf])
+def bulk_csrf(request: Request, service: Service, csrf_token: Annotated[str, Form()] = "",
+              ledger: Annotated[str, Form()] = "tissue") -> None:
+    # 폼·권한 거부도 원래 장부로 돌려보내도록 검사보다 먼저 정한다. 설정에 있는 고정 주소만 쓴다.
+    request.state.ledger_path = service.known_ledger_path(ledger)
+    check_csrf(request, csrf_token, OLD_TAB)
+
+
+@router.post("/ledger/bulk-decide", dependencies=[Depends(bulk_csrf)])
 def bulk_decide(request: Request, service: Service, entry_ids: Annotated[list[UUID], Form()] = (),
                 reason: Annotated[str, Form()] = "", ledger: Annotated[str, Form()] = "tissue"):
     actor = require(request, "ledger.decide")
     with service.edit_transaction(entry_ids):
         count = service.bulk_not_required(list(entry_ids), reason, actor=actor.label)
-        audit(request, "UPDATE", "ledger_decision_bulk", subjects=service.subjects_of(list(entry_ids)), count=count)
+        audit_confirmed(request, "UPDATE", "ledger_decision_bulk", subjects=service.subjects_of(list(entry_ids)),
+                        count=count)
         return redirect(service.ledger_path(ledger), stage="DOCTOR_PENDING", notice="bulk")
 
 

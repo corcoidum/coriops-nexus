@@ -358,7 +358,7 @@ def test_revoked_session_while_waiting_for_intake_lock_rolls_back(logged):
     assert state(service) == before and not service._confirming
 
 
-def test_task_failure_cannot_leave_an_import_batch_or_success_log(logged, monkeypatch):
+def test_task_failure_cannot_leave_an_import_batch_or_success_log(logged, monkeypatch, caplog):
     client, service = logged
     form = issue(client)
     before = state(service)
@@ -369,7 +369,9 @@ def test_task_failure_cannot_leave_an_import_batch_or_success_log(logged, monkey
     with monkeypatch.context() as patch:
         patch.setattr(service.tasks, "_evaluate", fail)
         failed = client.post(COMMIT, data=form)
-    assert failed.status_code == 500 and "SYNTHETIC_RULE_ERROR" not in failed.text
+    assert failed.status_code == 500 and "SYNTHETIC_RULE_ERROR" not in failed.text + caplog.text
+    [event] = [r for r in caplog.records if r.name == "app.kernel.diagnostics"]
+    assert "RULE_ATOMIC RuntimeError" in event.message and event.message.split()[-1] in failed.text
     assert state(service) == before
     assert import_token(client.post(REVIEW, data=form)) == form["token"]
     assert client.post(COMMIT, data=form, follow_redirects=False).status_code == 200

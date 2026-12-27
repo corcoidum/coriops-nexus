@@ -27,6 +27,8 @@ from app.kernel.recall import RecallRegistry
 from app.routes_recall import router as recall_router
 from app.kernel.access_log import AccessLogger
 from app.kernel.auth import AuthService
+from app.kernel.database import track_outcome
+from app.kernel.failures import Recovery, failure_page
 from app.kernel.form_requests import FormJournal
 from app.kernel.network import NetworkPolicy
 from app.kernel.routes_auth import router as auth_router
@@ -59,6 +61,8 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
                *, synthetic_imports: bool = False) -> FastAPI:
     app = FastAPI(title="CoriOps Nexus · 조직검체 장부", docs_url=None, redoc_url=None, openapi_url=None)
     service = service or default_service()
+    app.state.recovery = Recovery()
+    app.add_api_route("/recovery/{key}", app.state.recovery.lookup, methods=["GET"])
     app.state.forms = FormJournal(service.engine if service.persistent else None, service.clock)
     app.state.dashboard_service = service
     # 기본 기동·운영 설정에서는 저장용 엑셀 발급과 확정을 모두 닫는다. 격리 합성 시험만 명시적으로 연다.
@@ -111,8 +115,7 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
                                         outcome="DENIED")
                 if network.https_host:
                     return error_page(request, "업무 PC 또는 HTTPS 요청 출처를 확인할 수 없습니다.", 403)
-                return error_page(request, f"허용된 원내 업무 PC에서만 접속할 수 있습니다. 이 PC의 주소({address})를 "
-                                  "개인정보 책임자에게 알려 주세요.", 403)
+                return error_page(request, "허용된 원내 업무 PC에서만 접속할 수 있습니다. 개인정보 책임자에게 문의하세요.", 403)
             if network.https_host:
                 # 신뢰한 Caddy의 단일 HTTPS 요청임을 확인한 뒤에만 URL과 리다이렉트에 반영한다.
                 request.scope["scheme"] = "https"
@@ -154,7 +157,12 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
 
     @app.middleware("http")
     async def local_headers(request: Request, call_next):
-        response = await call_next(request)
+        request.state.outcome = track_outcome()
+        # ServerErrorMiddleware는 응답 후 예외를 다시 올린다. 그 안에서 인증·감사 실패까지 닫는다.
+        try:
+            response = await call_next(request)
+        except Exception as error:
+            response = failure_page(request, error)
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "same-origin"  # no-referrer면 같은 사이트 POST의 Origin이 null이 된다
@@ -162,13 +170,15 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
             "default-src 'none'; style-src 'self'; img-src 'self' data:; "
             "form-action 'self'; base-uri 'none'; frame-ancestors 'none'; connect-src 'none'"
         )
-        if request.url.path == "/lab":
+        if request.scope["path"] == "/lab":
             # 혈액 입력란 추가·삭제용 로컬 스크립트만 허용한다. 외부 통신은 계속 막는다.
             response.headers["Content-Security-Policy"] += "; script-src 'self'"
         return response
 
     @app.exception_handler(UserError)
     async def user_error(request: Request, error: UserError):
+        if error.status_code >= 500:
+            return failure_page(request, error, error.status_code)
         return error_page(request, error.message, error.status_code)
 
     @app.exception_handler(RequestValidationError)

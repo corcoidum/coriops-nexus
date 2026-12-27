@@ -133,6 +133,11 @@ def extract_pdf(data: bytes, limits: dict) -> str:
         raise UserError("PDF를 안전하게 읽지 못했습니다. 암호·스캔·페이지 수·배치를 확인하거나 직접 입력해 주세요.", 422) from None
 
 
+# 확정 응답을 놓친 직원도 같은 안내를 본다. 소유자를 확인하지 못한 토큰의 회차나 저장 여부는 알리지 않는다.
+RECHECK = ("앞서 확정을 눌렀다면 저장됐을 수 있으니 다시 제출하지 말고 혈액 장부에서 같은 회차를 재조회하세요. "
+           "결과 대기로 남아 있을 때만 원본을 대조해 새로 올리세요.")
+
+
 @dataclass(frozen=True, repr=False)
 class Preview:
     case_id: UUID
@@ -215,17 +220,17 @@ class PdfAssist:
         # 호출자가 공용 잠금 안에서 소유자·유효 시간과 예약 상태만 대조한다.
         preview = self._previews.get(token)
         if preview is None or preview.owner != self._owner(actor):
-            raise UserError("이 세션의 미리보기를 찾을 수 없습니다. 다시 올려 주세요.", 404)
+            raise UserError("이 로그인에서 미리보기를 확인할 수 없습니다. " + RECHECK, 404)
         if preview.expires_at <= self.lab.now():
             self._previews.pop(token)
-            raise UserError("미리보기 시간이 지났습니다. 다시 올려 주세요.", 410)
+            raise UserError("미리보기 시간이 지났습니다. " + RECHECK, 410)
         return preview
 
     def _checked(self, preview: Preview) -> Preview:
         case = self.lab.case(preview.case_id)
         issues = preview.issues or self._issues(case, preview.parsed)
         if case.version != preview.version:
-            issues = (*issues, "미리보기 이후 접수가 바뀌었습니다. 다시 올려 주세요.")
+            issues = (*issues, "미리보기 이후 접수가 바뀌었습니다. " + RECHECK)
         return replace(preview, issues=issues)
 
     def get(self, token: str, actor: Actor) -> Preview:
@@ -244,7 +249,9 @@ class PdfAssist:
         try:
             preview = self._checked(preview)
             if preview.issues:
-                raise UserError("저장할 수 없습니다. 원의뢰와 접수일·분류·회차·번호를 다시 대조해 주세요.", 422)
+                changed = self.lab.case(preview.case_id).version != preview.version
+                raise UserError("저장할 수 없습니다. 원의뢰와 접수일·분류·회차·번호를 다시 대조해 주세요."
+                                + (" " + RECHECK if changed else ""), 422)
             if not confirmed or (not preview.parsed.rows and not no_flagged):
                 raise UserError("원본 대조와 H/L 표시 없음 여부를 확인해 주세요.", 422)
             yield preview

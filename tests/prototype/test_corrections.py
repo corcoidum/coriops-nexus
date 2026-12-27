@@ -118,7 +118,8 @@ def test_late_mismatch_detected_without_submit_and_rollback_recovery(logged):
     try:
         failed = send(a, path, data)
         assert failed.status_code == 500 and "SYNTHETIC_STOP_FAIL" not in failed.text
-        assert "수기 중지대장" in failed.text and f'href="{path}?prior={data["request_id"]}"' in failed.text
+        assert "수기 중지대장" in failed.text
+        auth.check_recovery(a, failed, f'{path}?prior={data["request_id"]}')
         assert "요청 미등록" in a.get(path).text and str(key) in a.get("/corrections").text
         assert not events(service) and intake.state(service) == before
     finally:
@@ -185,7 +186,7 @@ def test_missing_response_after_real_commit_returns_to_saved_event(logged, monke
     with monkeypatch.context() as patch:
         patch.setattr(corrections, "submit", lose_response)
         failed = send(a, path, data)
-    assert failed.status_code == 500 and f'href="{path}?prior={data["request_id"]}"' in failed.text
+    auth.check_recovery(a, failed, f'{path}?prior={data["request_id"]}')
     assert data["request_id"] in a.get(path).text
     saved = intake.state(service)
     assert send(a, path, data).status_code == 303
@@ -526,7 +527,10 @@ def test_recovery_without_source_flags_disambiguates_old_and_new_numbers(logged,
     with monkeypatch.context() as patch:
         patch.setattr(parts[2], "record", lambda **kwargs: None)
         failed = send(a, path, original)
-        assert failed.status_code == 500 and f'href="{link}"' in failed.text
+        recovery = auth.check_recovery(a, failed, link)
+        with auth.client_for(a.app) as other:
+            assert auth.login(other, "firstshift").status_code == 303
+            assert other.get(recovery).status_code == 410
     assert saved == intake.state(service) and not events(service)
     page = a.get(link).text
     assert prior in page and "미저장으로 단정하지" in page and 'name="request_id"' not in page
