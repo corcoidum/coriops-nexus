@@ -128,14 +128,22 @@ def _configure_owners(db: Connection, database: str, actual: set[str]) -> None:
         db.exec_driver_sql(f"ALTER DEFAULT PRIVILEGES REVOKE ALL ON {kind} FROM PUBLIC, nexus_app, nexus_backup")
 
 
-def _grant_permissions(db: Connection) -> None:
+def app_grants(version: str) -> dict[str, set[str]]:
+    """그 버전에 있는 표에만 적용하는 앱 권한표. 이관 도구가 닫기 전의 실제 권한과도 대조한다."""
+    def names(*lists: str) -> set[str]:
+        return set(", ".join(lists).split(", ")) & set(VERSION_TABLES[version].split(", "))
+
+    return {"SELECT": names(TABLES), "INSERT": names(APPEND, INSERT, "staff_roles", EDIT, CHILDREN),
+            "UPDATE": names(EDIT, CHILDREN), "DELETE": names("staff_roles", CHILDREN)}
+
+
+def _grant_permissions(db: Connection, version: str = HEAD) -> None:
     for kind in ("TABLES", "SEQUENCES", "FUNCTIONS"):
         db.exec_driver_sql(f"REVOKE ALL ON ALL {kind} IN SCHEMA public FROM PUBLIC, nexus_app, nexus_backup")
-    db.exec_driver_sql(f"GRANT SELECT ON {TABLES} TO nexus_backup, nexus_app")
+    db.exec_driver_sql(f"GRANT SELECT ON {VERSION_TABLES[version]} TO nexus_backup")
     db.exec_driver_sql("GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO nexus_backup")
-    db.exec_driver_sql(f"GRANT INSERT ON {APPEND}, {INSERT}, staff_roles TO nexus_app")
-    db.exec_driver_sql(f"GRANT INSERT, UPDATE ON {EDIT}, {CHILDREN} TO nexus_app")
-    db.exec_driver_sql(f"GRANT DELETE ON staff_roles, {CHILDREN} TO nexus_app")
+    for privilege, tables in app_grants(version).items():
+        db.exec_driver_sql(f"GRANT {privilege} ON {', '.join(sorted(tables))} TO nexus_app")
 
 
 def main() -> None:
