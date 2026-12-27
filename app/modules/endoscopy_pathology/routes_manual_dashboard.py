@@ -75,8 +75,9 @@ def edit_case(request: Request, service: ManualDashboardService, entry_id: UUID)
         if error.status_code not in (400, 409, 422, 500):
             raise
         failure = error
-    except Exception:
+    except Exception as cause:
         failure = DashboardError("저장 여부를 확인할 수 없습니다.", 500)
+        failure.__cause__ = cause
     # 쓰기 종료 뒤 서버의 원접수로만 복귀한다. 제출된 종류·검색 조건·이동 주소를 쓰지 않는다.
     actor = current_actor(request)
     if actor.can("ledger.view"):
@@ -84,10 +85,10 @@ def edit_case(request: Request, service: ManualDashboardService, entry_id: UUID)
             path = service.ledger_path_of(entry_id)
             auth = request.app.state.auth
             if not auth or auth.still_authorized(request.cookies.get(SESSION_COOKIE, ""), actor, "ledger.view"):
-                request.state.entry_path = f"{path}?selected_id={entry_id}"
+                request.state.entry_path = request.state.recovery_path = f"{path}?selected_id={entry_id}"
         except Exception:
             pass
-    raise failure from None
+    raise failure
 
 
 def _export_forms(context: dict, actor, service: ManualDashboardService) -> None:

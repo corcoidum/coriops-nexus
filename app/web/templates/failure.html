@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="ko">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>처리 결과 확인 · CoriOps Nexus</title><link rel="stylesheet" href="/static/dashboard.css"></head>
+<body><main class="error-page">
+{# 입력값·원인 문구·식별자를 넣지 않는다. nothing_saved는 DB가 전체 취소를 확인한 경우에만 참이다. #}
+{% set path = request.url.path %}
+{# POST라도 대조·미리보기·조회는 업무를 저장하지 않는다. 저장 여부 불명으로 안내하지 않는다. #}
+{% set reading = request.method in ('GET', 'HEAD') or path.startswith('/lab/pdf/preview/') or path in (
+  '/ledger/preview', '/ledger/reconcile', '/ledger/output-check',
+  '/ledger/import/preview', '/ledger/import/review', '/ledger/import/lookup') %}
+<span class="eyebrow">CORIOPS NEXUS</span>
+{% if reading %}
+<h1>조회·대조를 마치지 못했습니다 · 재조회 필요</h1>
+{% elif nothing_saved %}
+<h1>{{ '로그인되지 않았습니다' if path == '/login' else '이번 제출은 저장되지 않았습니다' }} · 재전송 중지</h1>
+{% else %}
+<h1>처리 결과를 확인할 수 없습니다 · 재전송 중지</h1>
+{% endif %}
+<p>오류번호 <strong>{{ number }}</strong></p>
+<p>오류번호는 원인을 찾는 번호입니다. 이 번호로 저장 여부를 알 수 없습니다. 담당자에게 시각과 함께 알리세요.</p>
+{% if reading %}
+<p>자동 재전송 없이 화면을 다시 조회하세요. 앞서 제출한 업무의 저장 여부는 이 오류로 판단하지 말고 원기록과 대조하세요.
+계속되면 업무를 중지하고 수기로 인계하세요.</p>
+{% elif nothing_saved %}
+<p>DB가 이번 변경을 모두 취소했습니다. 앞서 같은 내용을 제출했다면 그 저장 여부는 따로 대조하세요.
+자동 재전송하지 않습니다. 새로고침하거나 뒤로 가서 재제출하지 마세요.
+{% if path == '/login' %}로그인 화면을 재조회한 뒤 본인이 직접 다시 로그인하세요.{% else %}원기록을 재조회해 그대로인지 담당자와 확인한 뒤 새 화면에서 본인이 한 번만 제출하세요.{% endif %}
+다시 실패하면 중지하고 수기로 인계하세요.</p>
+{% if path.startswith('/corrections/') or path.endswith('/hold') %}
+<p><strong>앱의 중지·보류가 걸리지 않았습니다.</strong> 수기 중지를 먼저 담당자와 공유하세요.</p>
+{% endif %}
+{% else %}
+{% if message %}<p>{{ message }}</p>{% endif %}
+<p>미저장으로 단정할 수 없습니다. 자동 재전송하지 마세요. 새로고침하거나 뒤로 가서 재제출하지 마세요.
+원기록과 성공 감사를 재조회하고, 확인되지 않으면 수기로 다음 담당자에게 인계하세요.</p>
+{% endif %}
+{% if path == '/login' %}
+<p>{% if nothing_saved %}세션은 발급되지 않았습니다.{% else %}세션 발급 여부는 담당자가 접속기록과 대조하세요.{% endif %}
+이 브라우저에서 쓰던 기존 로그인은 바꾸지 않았습니다.</p>
+<a class="button primary" href="/login">로그인 화면으로</a>
+{% elif path == '/ledger/closing' %}
+<p>마감 보류를 유지하고 원접수와 버전을 대조하세요. 위급 보고는 계속하세요.</p>
+<a class="button primary" href="/ledger/closing">마감 대조 다시 조회</a>
+{% elif path.startswith('/corrections/') %}
+{% include "correction_recovery.html" %}
+{% if not recovery %}<a class="button primary" href="/corrections">미결 목록 조회</a>{% endif %}
+{% elif path.startswith('/lab') or path == '/critical' %}
+{% if not reading %}
+<p>종결을 중지하고 수기 중지대장에 인수를 확인하세요. 최신 회차·버전·이력, 독립 원본과 권한자의 감사 기록을 대조하세요.
+재검토 시작과 확정은 따로 저장됩니다. 시작만 저장됐다면 기존 미결에서 재개하세요.</p>
+{% endif %}
+<p>위급 보고는 계속하세요.</p>
+{% if not recovery %}<a class="button primary" href="/lab">혈액 장부 조회</a>{% endif %}
+{% elif path.startswith('/ledger/import/') or path in ('/ledger/excel','/ledger/preview','/ledger/reconcile') %}
+{% include "excel_recovery.html" %}
+<a class="button primary" href="/ledger/excel">엑셀 대조 화면으로</a>
+{% elif path.startswith('/ledger/export') or path in ('/ledger/paper/export', '/ledger/output-check') %}
+<p>재출력 중지 · 요청 번호, 원회차 버전, 준비·게시 감사와 실제 파일을 각각 대조하세요.</p>
+<a class="button primary" href="/ledger/excel">출력 이력 확인</a>
+<a class="button secondary" href="/ledger/closing">마감 보류 근거 조회</a>
+{% elif path.startswith('/ledger/handoff') %}
+<p>검체를 다시 보내지 마세요. 실물 위치와 수령 여부는 인계 대기 전체와 따로 대조하세요.</p>
+<a class="button primary" href="/dashboard">인계 대기 조회</a>
+{% elif path.startswith('/tasks') %}
+<p>처리됨 목록에서 상태·처리자·시각을 확인하세요. 사유가 목록에 없는 것은 정상입니다.</p>
+<a class="button primary" href="/tasks">할 일 목록 조회</a>
+{% elif not recovery %}
+<p>원접수·현재 단계와 수기 중지대장을 대조하세요.</p>
+<a class="button primary" href="/">첫 화면으로</a>
+{% endif %}
+{% if recovery %}<a class="button primary" href="/recovery/{{ recovery }}">같은 원접수의 최신 상태와 이력 조회</a>{% endif %}
+</main></body></html>

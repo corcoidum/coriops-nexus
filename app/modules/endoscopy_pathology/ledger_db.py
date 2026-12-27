@@ -301,7 +301,7 @@ class PostgresStore:
     persistent = True
 
     def __init__(self, engine: Engine | None = None):
-        self._engine = engine or create_engine(database_url(), pool_pre_ping=True)
+        self._engine = engine or create_engine(database_url(), pool_pre_ping=True, hide_parameters=True)
 
     def entries(self) -> list[LedgerEntry]:
         with database_connection(self._engine) as connection:

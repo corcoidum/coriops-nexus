@@ -8,12 +8,13 @@ from sqlalchemy.engine import make_url
 import uvicorn
 
 from app.demo_server import block_outbound_sockets
+from app.kernel.diagnostics import diagnostic, protect_server_logs
 from app.kernel.network import NetworkPolicy
 from app.modules.endoscopy_pathology.ledger_db import database_url
 
 
 def check_runtime() -> None:
-    engine = create_engine(database_url())
+    engine = create_engine(database_url(), hide_parameters=True)
     try:
         with engine.connect() as db:
             allowed = db.scalar(text("""
@@ -62,8 +63,13 @@ def main() -> None:
     block_outbound_sockets(hosts, port)
     check_runtime()
     # Uvicorn이 전달 헤더로 TCP 상대 주소를 먼저 바꾸지 않도록 앱 한 곳에서만 판정한다.
-    uvicorn.run("app.main:app", host="0.0.0.0", port=8000, access_log=False, proxy_headers=False)
+    uvicorn.run("app.main:app", host="0.0.0.0", port=8000, access_log=False, proxy_headers=False, log_config=None)
 
 
 if __name__ == "__main__":
-    main()
+    protect_server_logs()
+    try:
+        main()
+    except Exception as error:
+        diagnostic("STARTUP", error)
+        raise SystemExit(1) from None
