@@ -15,7 +15,7 @@ from fastapi.responses import RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from app.kernel.form_requests import conflict, digest, submitted_fields
-from app.kernel.web import (SESSION_COOKIE, UserError, audit, current_actor, check_csrf, client_ip,
+from app.kernel.web import (SESSION_COOKIE, UserError, audit, audit_confirmed, current_actor, check_csrf, client_ip,
                             render, require)
 
 from .excel_io import PAPER_FORMS
@@ -272,7 +272,8 @@ def bulk_decide(request: Request, service: Service, entry_ids: Annotated[list[UU
     request.state.ledger_path = f"{service.ledger_path(ledger)}?stage=ALL"
     with service.edit_transaction(entry_ids):
         count = service.bulk_not_required(list(entry_ids), reason, actor=actor.label)
-        audit(request, "UPDATE", "ledger_decision_bulk", subjects=service.subjects_of(list(entry_ids)), count=count)
+        audit_confirmed(request, "UPDATE", "ledger_decision_bulk", subjects=service.subjects_of(list(entry_ids)),
+                        count=count)
         return redirect(service.ledger_path(ledger), stage="DOCTOR_PENDING", notice="bulk")
 
 

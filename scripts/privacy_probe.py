@@ -12,6 +12,7 @@ from sqlalchemy import create_engine
 from app.kernel.access_log import AccessLogger
 from app.kernel.auth import AuthService
 from ledger_helpers import request_fields
+from pdf_helpers import pdf_bytes
 import test_auth_access_log as auth
 import test_corrections as corrections
 import test_excel_safety as excel
@@ -207,6 +208,45 @@ def exercise(owner, read):
         fail("MARK_CRITICAL", lambda: intake.send(a, path + "mark-critical",
              dict(version=3, critical_items=["AST"])), "lab_review_start", deferred=True)
         assert read("SELECT version,checked_at FROM lab_cases") == [(3, None)]
+
+        # 성공 감사가 오류 없이 생략되면 업무도 취소한다. 확정된 뒤의 재전송은 저장 없이 원장부로 돌려보낸다.
+        def resent(result, status, guide, back):
+            assert result.status_code == status and result.headers["cache-control"] == "no-store"
+            assert guide in result.text and f'href="{back}"' in result.text and "<form" not in result.text
+            assert not any(word in result.text for word in MARKERS)
+
+        exam, = read("SELECT id FROM exams WHERE kind='STOOL'")[0]
+        assert intake.send(a, f"/ledger/cases/{exam}/receive", dict(result_notation="Negative 1")).status_code == 303
+        MARKERS.append("합성일괄지시")
+        form = dict(entry_ids=[str(exam)], reason="합성일괄지시", ledger="fobt")
+        fail("BULK_DECIDE", lambda: intake.send(a, "/ledger/bulk-decide", form), "ledger_decision_bulk",
+             action="skip", state="-")
+        assert intake.send(a, "/ledger/bulk-decide", form).status_code == 303
+        before = business()
+        resent(intake.send(a, "/ledger/bulk-decide", form), 400, "모두 재조회하세요", "/fobt?stage=ALL")
+        assert business() == before
+
+        MARKERS.extend(("T-PDF0001", "테스트PDF", "TEST-PDF-0001"))
+        case, kinds = uuid4(), ("일반검진6종", "추가b형간염", "추가c형간염")
+        auth.source_order(owner, case, "TEST-PDF-0001", chart="T-PDF0001", name="테스트PDF", kinds=kinds)
+        assert auth.lab_intake(a, token, intake_id=str(case), report_ref="TEST-PDF-0001", chart_no="T-PDF0001",
+                               patient_name="테스트PDF", exam_kinds=list(kinds),
+                               **request_fields(a, "/lab/cases")).status_code == 303
+        page = a.post(f"/lab/pdf/preview/{case}", data=dict(csrf_token=token),
+                      files={"file": ("합성.pdf", pdf_bytes())}).headers["location"]
+        MARKERS.append(page.rsplit("/", 1)[1])
+        path = page.replace("/preview/", "/commit/")
+        fail("COMMIT", lambda: intake.send(a, path, dict(acknowledged="1")), "lab_pdf_commit", action="skip", state="-")
+        assert intake.send(a, path, dict(acknowledged="1")).status_code == 303
+        assert read("""SELECT (SELECT count(*) FROM doctor_reviews), (SELECT count(*) FROM lab_cases WHERE result_received
+            AND report_ref='TEST-PDF-0001'), (SELECT count(*) FROM access_logs WHERE target_type='ledger_decision_bulk'),
+            (SELECT count(*) FROM access_logs WHERE target_type='lab_pdf_commit')""") == [(1, 1, 1, 1)]
+        with client() as other:
+            sign_in(other, ADMIN)
+            before = business()
+            for browser in (a, other):  # 확정에 쓴 세션과 다른 세션 모두 회차를 알리지 않는다.
+                resent(intake.send(browser, path, dict(acknowledged="1")), 404, "같은 회차를 재조회하세요", "/lab")
+            assert business() == before
 
         # 일반 규칙 실패는 업무를 막지 않는다. 접수·감사는 남고 서버에는 예외 종류만 기록된다.
         MARKERS.append("T-8714")

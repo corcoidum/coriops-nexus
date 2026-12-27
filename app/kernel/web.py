@@ -55,6 +55,17 @@ def audit(request: Request, action: str, target_type: str, subjects: list[str] |
                   detail_count=count, outcome=outcome, event_id=event_id)
 
 
+def audit_confirmed(request: Request, action: str, target_type: str, subjects: list[str],
+                    count: int | None = None) -> None:
+    """업무 트랜잭션 안에서만 쓴다. 성공 감사가 오류 없이 생략돼도 업무만 확정되지 않게 한다."""
+    logger = request.app.state.access_log
+    if logger is None:
+        return
+    actor = request.state.actor
+    logger.record_confirmed(actor_id=actor.staff_id, actor_label=actor.label, client_ip=client_ip(request),
+                            action=action, target_type=target_type, subjects=subjects, detail_count=count)
+
+
 def require(request: Request, permission: str) -> Actor:
     actor = current_actor(request)
     if not actor.can(permission):

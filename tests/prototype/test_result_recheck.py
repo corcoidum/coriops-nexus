@@ -187,3 +187,34 @@ def test_bulk_resend_does_not_claim_completion(logged, loopback_listener, partly
     assert auth.login(client, "bulknurse").status_code == 303
     denied = client.post(BULK, data={**form, "csrf_token": auth.csrf(client)})
     assert denied.status_code == 403 and saved(service, "ledger_decision_bulk")[1] == before[1]
+
+
+@pytest.mark.parametrize("operation", ["bulk", "bulk-one", "pdf"])
+def test_omitted_success_audit_cancels_the_business_change(logged, operation):
+    client, service = logged
+    if operation == "pdf":
+        target, case_id = "lab_pdf_commit", lab_case(client, service)
+        page = preview(client, case_id)
+
+        def send():
+            return commit(client, page)
+    else:
+        target = "ledger_decision_bulk"
+        auth.make_staff(client.app.state.auth, "bulkdoctor", ["DOCTOR"])
+        keys = reported(service, "STOOL", "T-9831", "T-9832")
+        assert auth.login(client, "bulkdoctor").status_code == 303
+        form = dict(entry_ids=[str(k) for k in keys], reason="합성 지시", ledger="fobt", csrf_token=auth.csrf(client))
+
+        def send():
+            return client.post(BULK, data=form, follow_redirects=False)
+    before = saved(service, target)
+    assert before == [[], [], []]
+    when = f"NEW.target_type='{target}'" + (" AND NEW.subject_ref='T-9832'" if operation == "bulk-one" else "")
+    with auth.insert_fault(service.engine, "access_logs", "RETURN NULL;", f"WHEN ({when})"):
+        failed = send()
+    assert failed.status_code == 500 and "이번 제출은 저장되지 않았습니다" in failed.text
+    assert "SUCCESS_AUDIT_MISSING" not in failed.text and saved(service, target) == before
+    if operation != "pdf":
+        assert 'href="/fobt?stage=ALL"' in failed.text and "모두 재조회" in failed.text
+    assert send().status_code == 303
+    assert [len(part) for part in saved(service, target)] == ([1, 0, 1] if operation == "pdf" else [0, 2, 2])

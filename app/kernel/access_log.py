@@ -124,6 +124,21 @@ class AccessLogger:
                 else:
                     connection.execute(statement)
 
+    def record_confirmed(self, **values) -> None:
+        """record와 같게 남긴 뒤 실제 저장된 행을 다시 센다. 오류 없이 생략되면 호출한 업무까지 함께 취소한다."""
+        with database_transaction(self._engine) as connection:
+            # record가 잡을 잠금을 먼저 잡아, 기준 순번 뒤에는 이 트랜잭션의 행만 생기게 한다.
+            connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": LOCK_KEY})
+            log = access_logs.c
+            last = connection.scalar(select(func.coalesce(func.max(log.sequence_no), 0)))
+            self.record(**values)
+            saved = connection.scalars(select(log.subject_ref).where(
+                log.sequence_no > last, log.action == values["action"], log.target_type == values["target_type"],
+                log.actor_id == values["actor_id"], log.outcome == "OK")).all()
+            expected = {s for s in values.get("subjects") or [] if s} or {None}
+            if len(saved) != len(expected) or set(saved) != expected:
+                raise RuntimeError("SUCCESS_AUDIT_MISSING")
+
     def _rows(self, connection, query) -> list[LogRow]:
         columns = [access_logs.c[name] for name in LogRow.__dataclass_fields__]
         return [LogRow(*row) for row in connection.execute(query.with_only_columns(*columns))]
