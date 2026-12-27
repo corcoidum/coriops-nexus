@@ -1,5 +1,6 @@
 """시연 서버의 발신 제한은 별도 프로세스에서 시험한다."""
 
+import importlib
 import subprocess
 import sys
 
@@ -167,3 +168,74 @@ def test_ledger_profile_keeps_db_internal_and_mounts_only_the_export_folder():
     assert not any(key in str(ledger) for key in ("CORIOPS_DB_PASSWORD", "CORIOPS_BACKUP_PASSWORD"))
     # 비밀번호는 .env에서만 받고 compose 파일에 값을 쓰지 않는다.
     assert ledger["environment"]["PGPASSWORD"].startswith("${CORIOPS_APP_PASSWORD:?")
+
+
+RESPONSE_GUARD = """
+import socket
+from app.demo_server import block_outbound_sockets
+
+def denied(operation):
+    try:
+        operation()
+    except PermissionError as error:
+        assert str(error) == 'DEMO_OUTBOUND_NETWORK_DISABLED'
+    else:
+        raise AssertionError('발신 API가 거부되지 않았습니다')
+
+listener, other = socket.create_server(('127.0.0.1', 0)), socket.create_server(('127.0.0.1', 0))
+port = listener.getsockname()[1]
+# 훅을 걸기 전에 만든 연결로 수신 쪽과 발신 쪽을 나눠 본다.
+outgoing = socket.create_connection(('127.0.0.1', port))
+accepted = listener.accept()[0]
+elsewhere = socket.create_connection(other.getsockname())
+other_accepted = other.accept()[0]
+"""
+
+
+def test_only_a_received_connection_on_the_server_port_may_continue_its_response():
+    script = RESPONSE_GUARD + """
+block_outbound_sockets(response_port=port)
+assert accepted.sendmsg([b'synthetic', b'-response']) == 18
+assert outgoing.recv(100) == b'synthetic-response'
+# 서버가 건 연결, 다른 포트에서 받은 연결, 목적지를 적은 전송은 그대로 거부한다.
+for sock in (outgoing, elsewhere, other_accepted):
+    denied(lambda: sock.sendmsg([b'x']))
+for target in (('192.0.2.1', 9), ('127.0.0.1', port), accepted.getpeername()):
+    denied(lambda: accepted.sendmsg([b'x'], [], 0, target))
+    denied(lambda: socket.socket().sendmsg([b'x'], [], 0, target))
+    denied(lambda: accepted.connect(target))
+# 같은 번호의 UDP와 내부 socketpair는 수신한 TCP 응답이 아니다.
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagram:
+    datagram.bind(('127.0.0.1', port))
+    denied(lambda: datagram.sendmsg([b'x']))
+    denied(lambda: datagram.sendmsg([b'x'], [], 0, ('192.0.2.1', 9)))
+    denied(lambda: datagram.sendto(b'x', ('192.0.2.1', 9)))
+denied(lambda: socket.socketpair()[0].sendmsg([b'x']))
+denied(lambda: socket.socket().sendmsg([b'x']))
+denied(lambda: socket.socket().connect(('192.0.2.1', 9)))
+denied(lambda: socket.getaddrinfo('example.invalid', port))
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_sendmsg_stays_refused_where_no_server_port_is_given():
+    # PDF 작업 프로세스처럼 응답을 보낼 일이 없는 곳은 종전과 같다.
+    script = RESPONSE_GUARD + "block_outbound_sockets()\nfor sock in (accepted, outgoing):\n    denied(lambda: sock.sendmsg([b'x']))\n"
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("name", ["demo_server", "ledger_server"])
+def test_servers_allow_responses_only_on_the_port_they_listen_on(name, monkeypatch):
+    server, seen = importlib.import_module(f"app.{name}"), {}
+    monkeypatch.setenv("CORIOPS_DATABASE_URL", "postgresql+psycopg://")
+    monkeypatch.setattr("app.kernel.diagnostics.protect_server_logs", lambda: None)
+    monkeypatch.setattr(server, "block_outbound_sockets", lambda *args, **options: seen.update(guard=(args, options)))
+    monkeypatch.setattr(server.uvicorn, "run", lambda *args, **options: seen.update(port=options["port"]))
+    if name == "ledger_server":
+        monkeypatch.setattr(server, "database_address", lambda: (frozenset({"db"}), 5432))
+        monkeypatch.setattr(server, "check_runtime", lambda: None)
+    server.main()
+    assert seen["guard"] == (((frozenset({"db"}), 5432) if name == "ledger_server" else ()),
+                             {"response_port": seen["port"]})

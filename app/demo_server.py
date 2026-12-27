@@ -9,6 +9,7 @@ import threading
 import uvicorn
 
 
+SERVER_PORT = 8000
 _SOCKETPAIR = threading.local()
 
 
@@ -45,10 +46,26 @@ def is_socketpair_loopback(address: object) -> bool:
         return False
 
 
-def block_outbound_sockets(allowed_hosts: frozenset[str] = frozenset(), allowed_port: int | None = None) -> None:
+def is_response(sock: socket.socket, address: object, port: int) -> bool:
+    """서버 포트로 수신해 이미 연결된 TCP에 이어 쓰는 응답인지 확인한다.
+
+    asyncio는 한 번에 나가지 못한 응답의 나머지를 sendmsg로 보낸다. 목적지를 적은 전송은 응답이 아니다.
+    서버가 건 연결은 임시 포트를 쓰므로 DB 연결도 여기에 해당하지 않는다.
+    """
+    if address is not None or sock.type != socket.SOCK_STREAM or sock.family not in (socket.AF_INET, socket.AF_INET6):
+        return False
+    try:
+        return sock.getsockname()[1] == port
+    except OSError:
+        return False
+
+
+def block_outbound_sockets(allowed_hosts: frozenset[str] = frozenset(), allowed_port: int | None = None,
+                           *, response_port: int | None = None) -> None:
     """수신 HTTP는 허용하고 DNS 조회·발신 연결·UDP 전송은 막는다.
 
     allowed_hosts·allowed_port를 주면 그 DB 주소로 가는 TCP 연결과 이름 조회만 예외로 둔다.
+    response_port를 주면 그 포트로 수신한 TCP 연결의 응답만 sendmsg로 이어 보낼 수 있다.
     """
     socket.socketpair = scoped_socketpair(socket.socketpair)
 
@@ -63,6 +80,8 @@ def block_outbound_sockets(allowed_hosts: frozenset[str] = frozenset(), allowed_
                 return
             if is_socketpair_loopback(address):
                 return
+        if event == "socket.sendmsg" and response_port is not None and is_response(args[0], args[1], response_port):
+            return
         if event in {"socket.connect", "socket.getaddrinfo", "socket.sendto", "socket.sendmsg"}:
             raise PermissionError("DEMO_OUTBOUND_NETWORK_DISABLED")
 
@@ -73,8 +92,8 @@ def main() -> None:
     from app.kernel.diagnostics import protect_server_logs
 
     protect_server_logs()
-    block_outbound_sockets()
-    uvicorn.run("app.main:app", host="0.0.0.0", port=8000, access_log=False, log_config=None)
+    block_outbound_sockets(response_port=SERVER_PORT)
+    uvicorn.run("app.main:app", host="0.0.0.0", port=SERVER_PORT, access_log=False, log_config=None)
 
 
 if __name__ == "__main__":
