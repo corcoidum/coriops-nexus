@@ -4,7 +4,6 @@ main·#35·#36은 고정 커밋으로 만든 실제 서버와 준비 작업이�
 """
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
 from hashlib import sha256
 from ipaddress import ip_network
 import json
@@ -203,7 +202,8 @@ def prepare_source(r):
     r.run("keys", "age-keygen", "-o", "/keys/identity.key")
     recipient = r.run("keys", "age-keygen", "-y", "/keys/identity.key").stdout.strip()
     context["phases"] = [r.probe("admin-source", "capture", dict(context, phase=0))]
-    context["restored_at"] = datetime.now(timezone.utc).isoformat()
+    # 쓰기를 멈춘 시점까지 담은 백업이다. 호스트와 컨테이너의 시계를 섞지 않는다.
+    context["restored_at"] = context["phases"][0]["outage"]
     files = dict(zip(("source", "legacy"), together((backup, "source", recipient), (backup, "source-legacy", recipient))))
     for phase, mode in ((1, "change_one"), (2, "change_rest")):
         context = r.probe("admin-source", mode, context)
@@ -392,9 +392,11 @@ def main():
             assert r.probe("reader-e-legacy", "state") == kept["e-legacy"], "SEALED_COPY_CHANGED"
             with ThreadPoolExecutor(3) as pool:
                 compared = pool.submit(r.probe, "reader-e", "compare", context)
-                others = [pool.submit(r.probe, "reader-e-omitted", "compare_copy", context), pool.submit(check_layers, r, legacy)]
+                marker = "MARKER-" + secrets.token_hex(8)
+                others = [pool.submit(r.probe, "reader-e", "invalid_keys", dict(context, marker=marker)), pool.submit(r.probe, "reader-e-omitted", "compare_copy", context), pool.submit(check_layers, r, legacy)]
                 print("대조:", json.dumps(compared.result()), flush=True)
                 [job.result() for job in others]
+            assert not r.database_log("e", marker), "MARKER_LOGGED"
             print("겹별: 기본 읽기 전용은 관리 계정이 풀 수 있음. 남은 겹에서 #35·#36 준비와 네 앱의 쓰기 0건", flush=True)
             return kept
 

@@ -28,7 +28,9 @@ UNKNOWN = "NOT_RECORDED_IN_VERSION"
 KINDS = ("LAB", "BIOPSY", "CLO", "STOOL")
 FIELDS = ("kind", "chart_no", "date", "report_ref", "exam_kinds")
 # 비교하지 못하는 자료. 할 일은 행 전체의 요약값이 달라진 사실까지만 알린다.
-NOT_COMPARED = ("tasks", "ledger_exports", "ledger_handoffs", "retention")
+# 결과값, 기준표가 스스로 담은 원의뢰·체인 판정, 기준표에 없는 사본의 세션도 보지 않는다.
+NOT_COMPARED = ("tasks", "ledger_exports", "ledger_handoffs", "retention", "result_values", "baseline_orders",
+                "baseline_chain", "unlisted_sessions")
 
 
 # ---------- 사본 읽기
@@ -127,7 +129,15 @@ def _row(row: dict, *, seq=False) -> dict:
     if set(row) != known or row["kind"] not in KINDS or not re.fullmatch("T-[A-Za-z0-9-]+", row["chart_no"]):
         raise RestoreStop("INVALID_EVIDENCE")
     datetime.strptime(row["date"], "%Y-%m-%d")
-    return dict(row, id=row["id"] and str(UUID(row["id"])), exam_kinds=sorted(row["exam_kinds"]))
+    return dict(row, id=None if row["id"] is None else str(UUID(row["id"])), exam_kinds=sorted(row["exam_kinds"]))
+
+
+def _baseline(state: dict | None) -> None:
+    """기준표의 키는 판정에 그대로 출력된다. 앱이 쓰는 표준 UUID 표기가 아니면 고치지 않고 멈춘다."""
+    for name in ("receipts", "accounts", "sessions") if state is not None else ():
+        for key in state[name]:
+            if str(UUID(key)) != key:
+                raise RestoreStop("INVALID_EVIDENCE")
 
 
 def _time(value: str) -> datetime:
@@ -138,11 +148,12 @@ def _time(value: str) -> datetime:
 
 
 def coverage(evidence: dict) -> list[str]:
-    """구간을 덮지 못한 이유. 자료가 스스로 '전체'라고 적은 것은 근거로 쓰지 않는다."""
+    """구간을 덮지 못한 이유. 자료가 스스로 '전체'라고 적은 것은 근거로 쓰지 않는다. 시각은 시간대를 맞춰 비교한다."""
     window = {name: _time(evidence["window"][name]) for name in ("restored_at", "confirmed_at", "outage_at", "cutover_at")}
     start, end = min(window["restored_at"], window["confirmed_at"]), window["cutover_at"]
     found = []
-    if max(window.values()) != end:
+    # 장애가 복원점이나 마지막 확인점보다 앞이면 옛 기준표가 장애 시점의 것으로 통과한다. 같은 시각은 받는다.
+    if not max(window["restored_at"], window["confirmed_at"]) <= window["outage_at"] <= end:
         found.append("WINDOW_INVALID")
     if evidence.get("orders") is None:
         found.append("ORDERS_MISSING")
@@ -244,9 +255,11 @@ def _documents(found, name, rows, actual):
 
 
 def reconcile(evidence: dict, copy: dict, anchor_ok: bool) -> dict:
+    _baseline(evidence.get("state"))
     gaps, found = coverage(evidence), Findings()
     actual, state = copy["receipts"], evidence.get("state")
     orders = intakes = None
+    stopped = {}
     if evidence.get("orders") is not None and copy["orders"] is not None:
         orders, _ = _documents(found, "ORDER", evidence["orders"], copy["orders"])
     if evidence.get("intakes") is not None:
@@ -314,7 +327,8 @@ def reconcile(evidence: dict, copy: dict, anchor_ok: bool) -> dict:
         if link in ("MISMATCH", "AUDIT_ONLY"):
             found.add("AUDIT_LINK_MISMATCH", key, "COPY", link=link)
     audit = _audit(found, evidence.get("audit"), copy, anchor_ok)
-    if audit.get("lost") and not any(code != "AUDIT_TAIL_MISSING" for code, _ in found.rows):
+    if audit.get("lost"):
+        # 사라진 감사 행의 내용을 직접 증명하는 근거는 없다. 다른 차이가 있어도 그것으로 설명된 셈 치지 않는다.
         gaps.append("AUDIT_TAIL_UNEXPLAINED")
     if any(code == "SOURCE_CONFLICT" for code, _ in found.rows):
         gaps.append("SOURCE_CONFLICT")
@@ -323,11 +337,13 @@ def reconcile(evidence: dict, copy: dict, anchor_ok: bool) -> dict:
 
     receipts = {}
     known = state["receipts"] if state else {}
-    for key in sorted(actual.keys() | known.keys() | (intakes or {}).keys()):
+    for key in sorted(actual.keys() | known.keys() | (intakes or {}).keys() | stopped.keys()):
         # 어느 한쪽이라도 미결이면 미결이다. 사본에 없다고 끝난 것으로 보지 않는다.
-        sides = [rows[key] for rows in (actual, known) if key in rows]
-        pending = {name for row in sides for name in _pending(row)}
-        receipts[key] = dict(pending=sorted(pending), findings=found.codes(key))
+        sides = {source: _pending(rows[key]) for source, rows in (("COPY", actual), ("STATE_BASELINE", known)) if key in rows}
+        if key in stopped:
+            sides["STOP_LEDGER"] = ["HOLD"]
+        receipts[key] = dict(pending=sorted({name for names in sides.values() for name in names}), findings=found.codes(key),
+                             in_copy=key in actual, hold_sources=sorted(s for s, names in sides.items() if "HOLD" in names))
     gaps = sorted(set(gaps))
     reasons = sorted({code for code, _ in found.rows} | ({"COVERAGE_UNKNOWN"} if gaps else set())
                      | ({"RECEIPTS_PENDING"} if any(row["pending"] for row in receipts.values()) else set()))

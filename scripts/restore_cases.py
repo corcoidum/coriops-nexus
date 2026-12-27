@@ -50,6 +50,8 @@ LATER = R6 | {
     ("ACCOUNT_REVERTED", "leaver", (S,)), ("ACCOUNT_REVERTED", "mover", (S,)), ("ACCOUNT_REVERTED", "logout", (S,)),
 }
 PHASES = (set(), R6, LATER)
+# 유실된 감사 행의 내용을 직접 증명하는 근거는 없다. 다른 차이를 모두 찾아도 구간을 덮은 것이 아니다.
+PHASE_GAPS = ([], ["AUDIT_TAIL_UNEXPLAINED"], ["AUDIT_TAIL_UNEXPLAINED"])
 ACCOUNT_FIELDS = {"leaver": ["active", "changes", "sessions"], "mover": ["changes", "roles", "sessions"],
                   "logout": ["sessions"]}
 
@@ -57,11 +59,17 @@ ACCOUNT_FIELDS = {"leaver": ["active", "changes", "sessions"], "mover": ["change
 VARIANTS = (
     # 보류 근거의 유실: 어느 자료에서 빠졌는지에 따라 다르게 멈춘다.
     ("stop-line-lost", 1, {("HOLD_MISSING", "R6", (S,)), ("SOURCE_CONFLICT", "R6", (S, L))},
-     {("HOLD_MISSING", "R6", (S, L))}, ["REGISTER_SEQUENCE_GAP", "SOURCE_CONFLICT"]),
+     {("HOLD_MISSING", "R6", (S, L))}, ["AUDIT_TAIL_UNEXPLAINED", "REGISTER_SEQUENCE_GAP", "SOURCE_CONFLICT"]),
     ("hold-hidden-in-both", 1, {("SOURCE_CONFLICT", "lab_hold", (S,))}, {("HOLD_MISSING", "R6", (S, L))},
-     ["SOURCE_CONFLICT"]),
+     ["AUDIT_TAIL_UNEXPLAINED", "SOURCE_CONFLICT"]),
     ("hold-erased-but-audit-longer", 1, set(), R6 - {TAIL}, ["AUDIT_TAIL_UNEXPLAINED"]),
+    ("hold-erased-with-other-account", 1, {("ACCOUNT_REVERTED", "mover", (S,))}, R6 - {TAIL}, ["AUDIT_TAIL_UNEXPLAINED"]),
+    ("hold-erased-with-other-order", 1, {("MISSING_IN_COPY", "X1", (O,))}, R6 - {TAIL}, ["AUDIT_TAIL_UNEXPLAINED"]),
     ("stop-ledger-only", 1, {("HOLD_MISSING", "R6", (L,))}, R6, ["AUDIT_BASELINE_MISSING", "STATE_BASELINE_MISSING"]),
+    ("stop-ledger-only-later", 2, {("HOLD_MISSING", "R6", (L,)), ("HOLD_MISSING", "N2", (L,)),
+                                   ("MISSING_IN_COPY", "N1", (I,)), ("MISSING_IN_COPY", "N2", (I, O))},
+     LATER, ["AUDIT_BASELINE_MISSING", "STATE_BASELINE_MISSING"]),
+    ("outage-before-restore", 0, set(), set(), ["WINDOW_INVALID"]),
     ("all-older-than-outage", 0, set(), set(), ["AUDIT_BASELINE_NOT_AT_OUTAGE", "STATE_BASELINE_NOT_AT_OUTAGE"]),
     ("register-opened-late", 0, set(), set(), ["REGISTER_PERIOD_GAP"]),
     ("no-register", 0, set(), set(), ["REGISTER_MISSING"]),

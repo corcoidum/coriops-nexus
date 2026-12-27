@@ -21,6 +21,7 @@ import test_lab_hold_guard as guard
 
 engine, clean, clock, parts, logged = auth.engine, auth.clean, auth.clock, auth.parts, intake.logged
 A, B = "00000000-0000-4000-8000-00000000000a", "00000000-0000-4000-8000-00000000000b"
+C = "00000000-0000-4000-8000-00000000000c"
 UNDECIDED = ["RESUME_POLICY_UNDECIDED"]
 
 
@@ -59,6 +60,10 @@ def judge(value, copy):
     return reconcile(value, copy, True)
 
 
+def row(*pending, findings=(), in_copy=True, held=()):
+    return dict(pending=sorted(pending), findings=list(findings), in_copy=in_copy, hold_sources=list(held))
+
+
 def codes(found):
     return {(row["code"], row["id"]) for row in found["findings"]}
 
@@ -69,7 +74,7 @@ def test_nothing_pending_and_full_coverage_still_holds_for_the_policy_alone():
     # 문구 하나가 아니라 비어 있는 이유까지 본다. 남은 이유는 정하지 않은 재개 기준뿐이다.
     assert found["reasons"] == UNDECIDED and found["findings"] == []
     assert found["coverage"] == dict(complete=True, gaps=[]) and found["audit"]["status"] == "MATCH"
-    assert found["receipts"] == {key: dict(pending=[], findings=[]) for key in (A, B)}
+    assert found["receipts"] == {key: row() for key in (A, B)}
     assert found["decision"] == "HOLD_EXCEL" and found["not_compared"] == list(NOT_COMPARED)
 
 
@@ -87,7 +92,7 @@ def test_matching_pending_state_is_listed_without_a_false_difference(state, pend
     found = judge(evidence_for(copy), copy)
     assert found["findings"] == [] and found["coverage"]["complete"]
     assert found["reasons"] == ["RECEIPTS_PENDING", *UNDECIDED]
-    assert found["receipts"] == {A: dict(pending=pending, findings=[]), B: dict(pending=[], findings=[])}
+    assert found["receipts"] == {A: row(*pending, held=["COPY", "STATE_BASELINE", "STOP_LEDGER"] if "HOLD" in pending else []), B: row()}
 
 
 @pytest.mark.parametrize("field,wanted,expected", [
@@ -100,7 +105,7 @@ def test_each_lost_state_has_its_own_code_and_stays_on_its_receipt(field, wanted
     value = evidence_for(copy)
     value["state"]["receipts"][A][field] = wanted
     found = judge(value, copy)
-    assert (expected, A) in codes(found) and found["receipts"][B] == dict(pending=[], findings=[])
+    assert (expected, A) in codes(found) and found["receipts"][B] == row()
     # 보류가 기준표에만 있으면 중지대장과의 충돌도 함께 알린다. 어느 쪽이 맞는지 고르지 않는다.
     assert found["receipts"][A]["findings"] == [expected, *(["SOURCE_CONFLICT"] if field == "hold" else [])]
 
@@ -115,7 +120,101 @@ def test_hold_lost_after_the_restore_point_is_found_from_the_stop_ledger_alone()
     assert codes(found) == {("HOLD_MISSING", A)}
     # 하나를 찾았다고 나머지 구간을 확인한 것은 아니다.
     assert found["coverage"]["gaps"] == ["AUDIT_BASELINE_MISSING", "STATE_BASELINE_MISSING"]
-    assert found["reasons"] == ["COVERAGE_UNKNOWN", "HOLD_MISSING", *UNDECIDED]
+    assert found["reasons"] == ["COVERAGE_UNKNOWN", "HOLD_MISSING", "RECEIPTS_PENDING", *UNDECIDED]
+    assert found["receipts"] == {A: row("HOLD", findings=["HOLD_MISSING"], held=["STOP_LEDGER"]), B: row()}
+
+
+@pytest.mark.parametrize("known", [False, True], ids=["ledger-only", "with-baselines"])
+def test_held_receipt_lost_from_the_copy_stays_pending_once_and_is_marked_absent(known):
+    """사본에 있는 회차는 위급 미보고·정정을 그대로 둔 채 보류를 더하고, 사라진 회차는 없다고 표시한다."""
+    copy = copy_of(a=dict(unreported=True, correction=[1, "CANCEL"]))
+    value = evidence_for(copy)
+    # 같은 날 같은 차트의 세 번째 회차. 중지대장에만 있어 접수 내용은 모른다.
+    value["stops"] = [dict(id=key, reason="CORRECTION", seq=seq, at=at(11)) for seq, key in enumerate((A, C), 3)]
+    value["window"]["final_sequence"] = 4
+    if not known:
+        value["state"] = value["audit"] = None
+    found = judge(value, copy)
+    extra = ["SOURCE_CONFLICT"] if known else []
+    assert found["receipts"] == {
+        A: row("CORRECTION", "CRITICAL_UNREPORTED", "HOLD", findings=["HOLD_MISSING", *extra], held=["STOP_LEDGER"]), B: row(),
+        C: row("HOLD", findings=["HOLD_MISSING", *extra], held=["STOP_LEDGER"], in_copy=False)}
+    assert not found["coverage"]["complete"] and found["decision"] == "HOLD_EXCEL"
+    # 사본은 읽기만 한다. 없는 회차를 만들어 넣지 않는다.
+    assert set(copy["receipts"]) == {A, B}
+
+
+def test_same_hold_in_every_source_is_counted_once():
+    copy = copy_of(a=dict(hold=["CORRECTION", 4]))
+    value = evidence_for(copy)
+    value["stops"].append(dict(value["stops"][0], seq=4))
+    value["window"]["final_sequence"] = 4
+    found = judge(value, copy)
+    assert codes(found) == {("DUPLICATE_KEY", None)} and list(found["receipts"]) == [A, B]
+    assert found["receipts"][A] == row("HOLD", held=["COPY", "STATE_BASELINE", "STOP_LEDGER"])
+
+
+@pytest.mark.parametrize("window,valid", [
+    (dict(), True),
+    (dict(restored_at=at(12)), True),  # 복원점 = 장애
+    (dict(restored_at=at(13), confirmed_at=at(13), outage_at=at(13), cutover_at=at(13)), True),
+    (dict(outage_at="2026-11-05T01:00:00+00:00", confirmed_at=at(10)), True),  # 다른 시간대의 같은 10시
+    (dict(outage_at="2026-11-05T00:59:59+00:00", confirmed_at=at(9)), False),  # 숫자가 아니라 시각으로 1초 앞
+    (dict(outage_at=at(9), confirmed_at=at(9)), False),
+    (dict(outage_at=at(10)), False),  # 복원점과 같아도 마지막 확인점보다 앞
+    (dict(outage_at=at(15)), False), (dict(restored_at=at(15)), False), (dict(confirmed_at=at(15)), False),
+])
+def test_window_order_is_checked_in_one_time_base(window, valid):
+    copy = copy_of()
+    value = evidence_for(copy)
+    value["window"].update(window)
+    found = judge(value, copy)
+    assert found["coverage"]["complete"] is valid and ("WINDOW_INVALID" in found["coverage"]["gaps"]) is not valid
+
+
+@pytest.mark.parametrize("outage,gap", [(12, "STATE_BASELINE_NOT_AT_OUTAGE"), (9, "WINDOW_INVALID")])
+def test_old_baseline_never_passes_by_moving_the_outage(outage, gap):
+    """복원점 뒤의 종결이 사라졌는데 기준표도 복원점의 것이다. 차이는 0건이어도 덮은 구간이 아니다."""
+    copy = copy_of()
+    value = evidence_for(copy)
+    value["state"]["at"] = value["audit"]["at"] = at(10)
+    value["window"]["outage_at"] = at(outage)
+    found = judge(value, copy)
+    assert found["findings"] == [] and gap in found["coverage"]["gaps"] and not found["coverage"]["complete"]
+
+
+@pytest.mark.parametrize("other", ["none", "account", "order", "both"])
+def test_unrelated_difference_never_explains_lost_audit_rows(other):
+    copy = copy_of()
+    copy.update(sequence=177, accounts={C: dict(active=True, roles=["NURSE"], reset=False, changes=1)})
+    value = evidence_for(copy)
+    value["audit"]["count"] = value["state"]["sequence"] = 268
+    expected = {("AUDIT_TAIL_MISSING", None)}
+    if other in ("account", "both"):
+        value["state"]["accounts"][C]["roles"] = ["ADMIN"]
+        expected.add(("ACCOUNT_REVERTED", C))
+    if other in ("order", "both"):
+        value["orders"].append(dict(value["orders"][0], id=C, report_ref="TEST-LAB-C"))
+        expected.add(("MISSING_IN_COPY", C))
+    found = judge(value, copy)
+    assert codes(found) == expected and found["audit"]["lost"] == 91
+    assert found["coverage"] == dict(complete=False, gaps=["AUDIT_TAIL_UNEXPLAINED"])
+
+
+@pytest.mark.parametrize("section", ["receipts", "accounts", "sessions"])
+@pytest.mark.parametrize("key", ["MARKER-T-4A01", "", A.upper(), "{" + A + "}", "urn:uuid:" + A, A.replace("-", "")])
+def test_baseline_key_that_is_not_a_plain_uuid_is_refused_without_echo(section, key, monkeypatch, capsys):
+    copy = copy_of()
+    value = evidence_for(copy)
+    monkeypatch.setattr(restore_reconcile, "run", lambda _, evidence: judge(evidence, copy))
+    for bad in (False, True):
+        if bad:
+            value["state"][section][key] = case() if section == "receipts" else {}
+        monkeypatch.setattr("sys.stdin", StringIO(json.dumps(value)))
+        assert restore_reconcile.main() == (1 if bad else 3)
+        printed = capsys.readouterr()
+        if bad:
+            assert (printed.out, printed.err) == ("", "HOLD_EXCEL: INVALID_EVIDENCE\n")
 
 
 @pytest.mark.parametrize("change,gap", [
@@ -129,6 +228,7 @@ def test_hold_lost_after_the_restore_point_is_found_from_the_stop_ledger_alone()
     (lambda v: v["audit"].update(at=at(11)), "AUDIT_BASELINE_NOT_AT_OUTAGE"),
     (lambda v: v["state"].update(sequence=8), "BASELINE_SEQUENCE_MISMATCH"),
     (lambda v: v["audit"].update(count=12), "AUDIT_TAIL_UNEXPLAINED"),
+    (lambda v: (v["audit"].update(count=12), v["state"].update(sequence=12)), "AUDIT_TAIL_UNEXPLAINED"),
 ])
 def test_unproven_coverage_is_never_reported_as_no_difference(change, gap):
     copy = copy_of()

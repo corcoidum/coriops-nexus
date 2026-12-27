@@ -483,7 +483,7 @@ def evidence(context, phase):
     value = dict(orders=[document(tail) for tail in dict.fromkeys([*tails, "N1"])], intakes=[], stops=[],
                  state=dict(deepcopy(snap["state"]), at=snap["at"]), audit=dict(snap["audit"], at=snap["at"]),
                  window=dict(register_opened_at=context["opened_at"], restored_at=context["restored_at"],
-                             confirmed_at=snap["at"], outage_at=snap["outage"], cutover_at=now(), final_sequence=0))
+                             confirmed_at=snap["outage"], outage_at=snap["outage"], cutover_at=now(), final_sequence=0))
     for at, name, row in lines:
         value[name].append(dict(row, at=at))
     return number(value)
@@ -511,12 +511,20 @@ def vary(name, value, context):
     if name == "stop-line-lost":
         drop("stops", "R6")  # 순번은 고치지 않는다.
         return value
-    if name in ("hold-hidden-in-both", "hold-erased-but-audit-longer"):
+    if name == "hold-hidden-in-both" or name.startswith("hold-erased"):
         drop("stops", "R6")
         state_rows[keys["R6"]]["hold"] = None
         if name == "hold-erased-but-audit-longer":
             value["state"].update(deepcopy(first["state"]), sequence=value["audit"]["count"])
-    elif name == "stop-ledger-only":
+        if name == "hold-erased-with-other-account":
+            value["state"].update(deepcopy(first["state"]), sequence=value["audit"]["count"])
+            value["state"]["accounts"][context["staff"]["mover"]]["roles"] = []
+        if name == "hold-erased-with-other-order":
+            value["state"].update(deepcopy(first["state"]), sequence=value["audit"]["count"])
+            value["orders"].append(dict(line("orders", "P1"), id=keys["X1"], chart_no="T-4A31", report_ref=ref("X1")))
+    elif name == "outage-before-restore":
+        window["outage_at"] = (datetime.fromisoformat(window["restored_at"]) - timedelta(milliseconds=1)).isoformat()
+    elif name in ("stop-ledger-only", "stop-ledger-only-later"):
         value["state"] = value["audit"] = None
     elif name == "all-older-than-outage":
         window["outage_at"] = window["cutover_at"] = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
@@ -609,7 +617,7 @@ def compare(context):
     for phase, expected in enumerate(cases.PHASES):
         value = evidence(context, phase)
         found = judge(value)
-        receipts = verify(found, expected, [], value, context)
+        receipts = verify(found, expected, cases.PHASE_GAPS[phase], value, context)
         assert found["audit"].get("lost", 0) == lost[phase]
         assert found["audit"]["status"] == ("TAIL_MISSING" if phase else "MATCH")
         assert found["audit_links"] == cases.LINKS and "tasks" in found["not_compared"]
@@ -627,6 +635,11 @@ def compare(context):
         try:
             found = judge(value)
             verify(found, (cases.PHASES[phase] - removed) | added, gaps, value, context)
+            if name.startswith("stop-ledger-only"):
+                # 중지대장에만 있어도 회차마다 미결로 남고, 사본에 없는 회차는 없다고 표시한다.
+                receipts = {tail: found["receipts"][context["keys"][tail]] for tail in ("R6", *(["N2"] if phase == 2 else []))}
+                assert {tail: (row["pending"], row["hold_sources"], row["in_copy"]) for tail, row in receipts.items()} == {
+                    tail: (["HOLD"], [cases.L], tail == "R6") for tail in receipts}
             if name == "intake-without-uuid":
                 row, = found["findings"]
                 assert row["candidates"] == sorted(context["keys"][tail] for tail in ("P9", "PA"))
@@ -645,6 +658,17 @@ def compare(context):
     assert (done.returncode, done.stdout, done.stderr.strip()) == (1, "", "HOLD_EXCEL: INVALID_EVIDENCE")
     assert state(source=reader) == before
     return dict(phases=len(cases.PHASES), variants=len(names), lost=lost)
+
+
+def invalid_keys(context):
+    """기준표 키에 UUID가 아닌 표식을 넣는다. 도구는 표식을 되풀이하지 않고 코드 1로 거부해야 한다."""
+    for section in ("receipts", "accounts", "sessions"):
+        for key in (context["marker"], "", str(uuid4()).upper(), "{" + str(uuid4()) + "}"):
+            value = evidence(context, 0)
+            rows = value["state"][section]
+            rows[key] = deepcopy(next(iter(rows.values())))
+            assert refuses(["scripts.restore_reconcile"], input=json.dumps(value)) == "HOLD_EXCEL: INVALID_EVIDENCE"
+    return {}
 
 
 def compare_copy(context):
@@ -688,7 +712,7 @@ def wrong_target(context):
 
 MODES = {name: globals()[name] for name in (
     "seed", "change_one", "change_rest", "capture", "seed_legacy", "state", "sealed", "tcp_refused", "unreachable",
-    "default_is_not_enough", "main_writes", "open_copy", "supplement", "omit_audit", "compare", "compare_copy",
+    "default_is_not_enough", "main_writes", "open_copy", "supplement", "omit_audit", "compare", "invalid_keys", "compare_copy",
     "compare_legacy", "wrong_target")}
 
 
