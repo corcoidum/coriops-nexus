@@ -168,3 +168,5 @@ if __name__ == "__main__":
     subprocess.run([sys.executable, "scripts/close_rehearsal.py"], cwd=ROOT, check=True)
     # 기본 장부 서버의 실제 오류 응답·표준 출력·DB 로그와 읽기 전용 SQL을 대조한다.
     subprocess.run([sys.executable, "scripts/privacy_rehearsal.py"], cwd=ROOT, check=True)
+    # 고정 문구가 아닌 실제 고유키·CHECK 오류를 새 DB에서 따로 일으킨다. DB DETAIL의 알려진 노출도 여기서만 본다.
+    subprocess.run([sys.executable, "scripts/constraint_rehearsal.py"], cwd=ROOT, check=True)
