@@ -41,6 +41,12 @@ case "${1:-}" in
     ;;
   restore-test)
     check_empty
+    # 처음부터 닫아 둔 합성 작업본이면 아래 pg_restore 연결 하나에만 쓰기를 허용한다. DB 기본값은 바꾸지 않는다.
+    options=
+    if [ "${CORIOPS_RESTORE_CLOSED_COPY:-}" = 1 ]; then
+        [ "$(psql -XAtq -v ON_ERROR_STOP=1 -c 'SHOW default_transaction_read_only')" = on ] || { echo 'WORK_COPY_NOT_CLOSED' >&2; exit 2; }
+        options='-c default_transaction_read_only=off'
+    fi
     input=${2:-}
     case "$input" in coriops_*.age) ;; *) echo 'BACKUP_NAME_INVALID' >&2; exit 2;; esac
     [ "$input" = "$(basename "$input")" ] && [ -f "/backups/$input" ] && [ ! -L "/backups/$input" ] || exit 2
@@ -54,7 +60,7 @@ case "${1:-}" in
     trap 'exit 1' HUP INT TERM
     cp "/backups/$input" "$sealed"
     age -d -i "$identity" "$sealed" > /dev/null
-    age -d -i "$identity" "$sealed" | pg_restore --dbname="$PGDATABASE" --exit-on-error --single-transaction --no-owner --no-privileges
+    age -d -i "$identity" "$sealed" | PGOPTIONS="$options" pg_restore --dbname="$PGDATABASE" --exit-on-error --single-transaction --no-owner --no-privileges
     echo RESTORE_OK
     ;;
   *) echo 'USE: backup | check-empty | restore-test BACKUP_NAME' >&2; exit 2;;

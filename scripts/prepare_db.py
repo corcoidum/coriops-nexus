@@ -23,6 +23,8 @@ APPEND = f"{LEGACY_APPEND}, lab_holds, form_events, correction_events"
 FORM_TABLES = f"{HOLD_TABLES}, form_events"
 TABLES = f"{FORM_TABLES}, correction_events"
 GUARDS = ("coriops_append_only", "coriops_held_no_close", "coriops_hold_locks_case")
+VERSION_TABLES = {"0005_lab_cases": LEGACY_TABLES, "0006_export_actor": LEGACY_TABLES, "0007_lab_safety": LAB_TABLES,
+                  "0008_lab_holds": HOLD_TABLES, "0009_form_events": FORM_TABLES, "0010_corrections": TABLES, HEAD: TABLES}
 
 
 class SchemaStop(ValueError):
@@ -63,12 +65,23 @@ def roles(db: Connection) -> None:
         db.exec_driver_sql(f"CREATE ROLE {name} LOGIN PASSWORD '{verifier}'")
 
 
+def sealed(db: Connection) -> bool:
+    """복원본 봉인(restore_seal)의 DB 단위 설정이 남아 있는지 본다. 세션에서 풀었어도 봉인된 DB로 본다."""
+    return db.scalar(text("""
+        SELECT EXISTS (SELECT FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase
+            WHERE d.datname = current_database() AND s.setrole = 0
+              AND 'default_transaction_read_only=on' = ANY(s.setconfig))
+    """))
+
+
 def prepare(db: Connection) -> None:
+    if sealed(db):
+        raise SchemaStop("RESTORE_COPY_SEALED")
     database = db.scalar(text("SELECT current_database()"))
     others = db.scalar(text("""SELECT count(*) FROM pg_database
         WHERE datname NOT IN (current_database(), 'postgres', 'template0', 'template1')"""))
     if others or database not in {"coriops", "rehearsal", "coriops_backup_demo"}:
-        raise ValueError("DEDICATED_DATABASE_REQUIRED")
+        raise SchemaStop("DEDICATED_DATABASE_REQUIRED")
     db.exec_driver_sql("SELECT pg_advisory_xact_lock(7340012)")
     db.exec_driver_sql("SET LOCAL search_path = public")
     actual = set(db.execute(text("SELECT tablename FROM pg_tables WHERE schemaname='public'")).scalars())
@@ -78,10 +91,7 @@ def prepare(db: Connection) -> None:
         if fault := version_fault(db):
             raise SchemaStop(fault)
         version = db.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-        expected = {"0005_lab_cases": LEGACY_TABLES, "0006_export_actor": LEGACY_TABLES,
-                    "0007_lab_safety": LAB_TABLES, "0008_lab_holds": HOLD_TABLES,
-                    "0009_form_events": FORM_TABLES, "0010_corrections": TABLES,
-                    HEAD: TABLES}.get(version)
+        expected = VERSION_TABLES.get(version)
         if not expected or actual != set(expected.split(", ")):
             raise SchemaStop("UNSUPPORTED_LEDGER_SCHEMA")
         # 소유자 변경과 이관보다 먼저 본다. 빠진 보호를 자동으로 다시 만들지 않는다.
