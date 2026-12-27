@@ -170,3 +170,5 @@ if __name__ == "__main__":
     subprocess.run([sys.executable, "scripts/privacy_rehearsal.py"], cwd=ROOT, check=True)
     # 고정 문구가 아닌 실제 고유키·CHECK 오류를 새 DB에서 따로 일으킨다. DB DETAIL의 알려진 노출도 여기서만 본다.
     subprocess.run([sys.executable, "scripts/constraint_rehearsal.py"], cwd=ROOT, check=True)
+    # 실제 서버에서 여러 번 나눠 나가는 큰 화면의 길이·끝·회차와 발신 차단 유지를 함께 확인한다.
+    subprocess.run([sys.executable, "scripts/response_rehearsal.py"], cwd=ROOT, check=True)

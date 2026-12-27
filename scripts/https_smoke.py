@@ -18,6 +18,20 @@ ROOT = Path(__file__).resolve().parents[1]
 ORIGIN = "https://nexus.test"
 USERNAME = "https-smoke"
 HSTS = "Strict-Transport-Security"
+RECEIPTS = 600  # Caddy 뒤에서도 한 번에 나가지 못하는 크기의 합성 혈액 목록
+SEED = f"""
+    INSERT INTO patients SELECT n.* FROM patients p, generate_series(1, {RECEIPTS}) i,
+        jsonb_populate_record(p, jsonb_build_object('id', '00000000-0000-4000-9000-' || lpad(i::text, 12, '0'),
+            'chart_no', 'T-HTTPS1' || lpad(i::text, 3, '0'))) n WHERE p.chart_no = 'T-HTTPS0001';
+    INSERT INTO lab_cases SELECT n.* FROM generate_series(1, {RECEIPTS}) i,
+        jsonb_populate_record(NULL::lab_cases, jsonb_build_object(
+            'id', '00000000-0000-4000-8000-' || lpad(i::text, 12, '0'),
+            'patient_id', '00000000-0000-4000-9000-' || lpad(i::text, 12, '0'),
+            'received_date', current_date, 'report_ref', '', 'exam_kinds', '["일반검진6종"]'::jsonb, 'items', '[]'::jsonb,
+            'review_history', '[]'::jsonb, 'result_received', false, 'critical_marked_by', '',
+            'critical_reported_by', '', 'result_entered_by', '', 'checked_by', '', 'registered_by', 'https-smoke',
+            'created_at', now() + i * interval '1 ms', 'updated_at', now(), 'version', 1)) n;
+"""
 
 
 def require(ok: bool, message: str) -> None:
@@ -31,6 +45,20 @@ def check_client(role: str) -> None:
 
     payload = json.load(sys.stdin)
     context = ssl.create_default_context(cadata=payload["root"])
+    if role == "large":
+        with httpx.Client(base_url=ORIGIN, verify=context, trust_env=False, timeout=15,
+                          headers={"Origin": ORIGIN}) as client:
+            login = client.post("/login", data={"username": USERNAME, "password": payload["password"]})
+            require(login.status_code == 303, "큰 목록 확인용 로그인 실패")
+            for _ in range(5):
+                # httpx는 표시된 길이보다 짧은 본문을 오류로 처리한다. 마지막 행과 화면 끝도 따로 본다.
+                page = client.get("/lab")
+                keys = re.findall(r"회차 ([0-9a-f-]{36})</span>", page.text)
+                require(page.status_code == 200 and page.text.rstrip().endswith("</html>")
+                        and keys == [f"00000000-0000-4000-8000-{i:012d}" for i in range(1, RECEIPTS + 1)],
+                        "HTTPS 큰 목록의 회차 또는 끝이 다름")
+        print(f"HTTPS /lab {RECEIPTS}회차 {len(page.content)}바이트 5회 완전")
+        return
     with httpx.Client(base_url=ORIGIN, verify=context, trust_env=False, timeout=5) as client:
         spoof = {"X-Forwarded-For": "192.0.2.20", "X-Forwarded-Proto": "http",
                  "X-Forwarded-Host": "other.test", "Forwarded": "for=192.0.2.20", "X-Real-IP": "192.0.2.20"}
@@ -78,7 +106,7 @@ def check_client(role: str) -> None:
         require(login.status_code == 303 and login.headers["location"] == "/account/password", "첫 로그인 실패")
         cookie = login.headers["set-cookie"].lower()
         require(all(flag in cookie for flag in ("secure", "httponly", "samesite=strict")), "세션 쿠키 속성 오류")
-        new = secrets.token_hex(24)
+        new = payload["new"]
         changed = client.post("/account/password", data={"current": password, "new": new, "confirm": new,
                                                          "csrf_token": csrf("/account/password")})
         require(changed.status_code == 303, "첫 비밀번호 변경 실패")
@@ -129,7 +157,7 @@ def main() -> None:
             for role in ("denied", "allowed"):
                 values = {"root": root}
                 if role == "allowed":
-                    values["password"] = password
+                    values.update(password=password, new=secrets.token_hex(24))
                 compose("exec", "-T", role, "python", "scripts/https_smoke.py", role, stdin=json.dumps(values))
             result = compose("exec", "-T", "db", "psql", "-U", "rehearsal", "-d", "rehearsal", "-At",
                              "-v", "ON_ERROR_STOP=1", "-c", """
@@ -144,6 +172,10 @@ def main() -> None:
                                             "DENIED|192.0.2.42|DENIED|2", "LOGIN|192.0.2.20|OK|1"],
                     "합성 저장 건수 또는 접속기록의 주소·결과 불일치")
             print(result)
+            compose("exec", "-T", "db", "psql", "-q", "-U", "rehearsal", "-d", "rehearsal", "-v", "ON_ERROR_STOP=1",
+                    "-c", SEED)
+            compose("exec", "-T", "allowed", "python", "scripts/https_smoke.py", "large",
+                    stdin=json.dumps({"root": root, "password": values["new"]}))
         finally:
             compose("down", "-v", "--timeout", "5")
             if built:
@@ -154,7 +186,7 @@ def main() -> None:
 if __name__ == "__main__":
     if len(sys.argv) == 1:
         main()
-    elif sys.argv[1:] in (["allowed"], ["denied"]):
+    elif sys.argv[1:] in (["allowed"], ["denied"], ["large"]):
         check_client(sys.argv[1])
     else:
         raise SystemExit("python scripts/https_smoke.py")
