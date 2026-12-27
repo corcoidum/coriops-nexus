@@ -339,6 +339,26 @@ def test_closing_audit_and_evidence_rollback_together(logged, caplog, timing):
         assert not db.exec_driver_sql("SELECT 1 FROM access_logs WHERE target_type='closing'").first()
 
 
+@pytest.mark.parametrize("table,when", [
+    ("form_events", "NEW.operation = 'CLOSE_CHECK'"), ("access_logs", "NEW.target_type = 'closing'")])
+def test_closing_never_keeps_only_evidence_or_only_audit(logged, caplog, table, when):
+    # INSERT가 오류 없이 생략되는 경우다(G22). 근거와 감사를 함께 취소하고 대조 번호를 보여 주지 않는다.
+    a, service = logged
+    service.register("CLO", "T-9723", "합성근거", DAY)
+
+    def count():
+        with service.engine.connect() as db:
+            return db.exec_driver_sql("""SELECT (SELECT count(*) FROM form_events WHERE operation='CLOSE_CHECK'),
+                (SELECT count(*) FROM access_logs WHERE target_type='closing')""").one()
+
+    with auth.insert_fault(service.engine, table, "RETURN NULL;", f"WHEN ({when})"):
+        page = a.get("/ledger/closing")
+        assert page.status_code == 500 and "마감 보류를 유지" in page.text
+        assert "CLOSE_CHECK RuntimeError" in caplog.text and "T-9723" not in page.text + caplog.text
+        assert not re.search(r"[a-f0-9]{8}-[a-f0-9-]{27}", page.text + caplog.text) and count() == (0, 0)
+    assert a.get("/ledger/closing").status_code == 200 and count() == (1, 1)
+
+
 @pytest.mark.parametrize("session", ["logout", "expired", "inactive", "denied", "valid"])
 def test_closing_rechecks_after_real_audit_wait(logged, clock, monkeypatch, session):
     from concurrent.futures import ThreadPoolExecutor

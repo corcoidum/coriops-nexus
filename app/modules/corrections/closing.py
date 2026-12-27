@@ -69,7 +69,12 @@ def snapshot(service, actor, start, end, audit, prior=None):
         item = service.forms.append(key, actor.staff_id, "CLOSE_CHECK", "SNAPSHOT",
                                     targets=dict(period=[start, end], rows=rows))
         audit(subjects, str(key))
-        # 트리거 등으로 일부 INSERT가 생략돼도 대조 근거만 확정하지 않는다.
+        # 트리거 등으로 일부 INSERT가 생략돼도 근거와 감사 중 한쪽만 확정하지 않는다.
+        c = form_events.c
+        saved = db.scalars(select(c.targets).where(c.request_id == key, c.operation == "CLOSE_CHECK",
+                                                   c.phase == "SNAPSHOT", c.actor_id == actor.staff_id)).all()
+        if saved != [item["targets"]]:
+            raise RuntimeError("CLOSING_EVIDENCE_MISMATCH")
         log = access_logs.c
         recorded = db.scalars(select(log.subject_ref).where(
             log.action == "LIST", log.target_type == "closing", log.outcome == str(key), log.actor_id == actor.staff_id
