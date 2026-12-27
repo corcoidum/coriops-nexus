@@ -1,0 +1,154 @@
+"""확정 응답을 놓친 뒤의 PDF 재확정·일괄 지시 재전송. 재제출을 권하지 않고 원장부로 되돌린다."""
+
+from http.client import HTTPConnection
+import time
+from datetime import timedelta
+from urllib.parse import urlencode
+from uuid import uuid4
+
+import pytest
+
+from app.kernel.access_log import LOCK_KEY
+from app.kernel.database import after_commit
+import test_excel_safety as excel
+from pdf_helpers import pdf_bytes
+from uvicorn_helpers import loopback_client, loopback_server
+
+
+engine, clean, clock, parts, logged = excel.engine, excel.clean, excel.clock, excel.parts, excel.logged
+auth = excel.auth
+GUIDE = "앞서 확정을 눌렀다면 저장됐을 수 있으니 다시 제출하지 말고 혈액 장부에서 같은 회차를 재조회하세요."
+BULK, BULK_GUIDE = "/ledger/bulk-decide", "원래 장부에서 선택한 건을 모두 재조회하세요"
+
+
+def lab_case(client, service):
+    case_id, kinds = uuid4(), ("일반검진6종", "추가b형간염", "추가c형간염")
+    auth.source_order(service.engine, case_id, "TEST-PDF-0001", chart="T-PDF0001", name="테스트PDF", kinds=kinds)
+    assert auth.lab_intake(client, auth.csrf(client), intake_id=str(case_id), report_ref="TEST-PDF-0001",
+                           chart_no="T-PDF0001", patient_name="테스트PDF", exam_kinds=list(kinds)).status_code == 303
+    return case_id
+
+
+def preview(client, case_id):
+    result = client.post(f"/lab/pdf/preview/{case_id}", data=dict(csrf_token=auth.csrf(client)),
+                         files={"file": ("synthetic.pdf", pdf_bytes())}, follow_redirects=False)
+    assert result.status_code == 303
+    return result.headers["location"]
+
+
+def commit(client, page):
+    return client.post(page.replace("/preview/", "/commit/"),
+                       data=dict(csrf_token=auth.csrf(client), acknowledged="1"), follow_redirects=False)
+
+
+def saved(service, target="lab_pdf_commit"):
+    """결과가 있는 회차, 원장 지시, 성공 감사의 전체 행. 재시도가 하나라도 바꾸면 달라진다."""
+    with service.engine.connect() as db:
+        return [db.exec_driver_sql(sql).all() for sql in (
+            "SELECT to_jsonb(t) FROM lab_cases t WHERE result_received ORDER BY id",
+            "SELECT to_jsonb(t) FROM doctor_reviews t ORDER BY id",
+            f"SELECT to_jsonb(t) FROM access_logs t WHERE target_type='{target}' ORDER BY sequence_no")]
+
+
+def abandon(service, client, path, data):
+    """서버가 감사 잠금을 기다리는 동안 직원 쪽 연결을 끊는다. 서버는 끝까지 처리하지만 응답은 받지 못한다."""
+    with service.engine.begin() as gate:
+        gate.exec_driver_sql("SELECT pg_advisory_xact_lock(%s)", (LOCK_KEY,))
+        connection = HTTPConnection("127.0.0.1", client.base_url.port, timeout=10)
+        connection.request("POST", path, body=urlencode(data, doseq=True), headers={
+            "Cookie": client.headers["Cookie"], "Content-Type": "application/x-www-form-urlencoded"})
+        deadline = time.monotonic() + 10
+        while not gate.exec_driver_sql("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND objid=%s "
+                                       "AND NOT granted)", (LOCK_KEY,)).scalar_one():
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        connection.close()
+
+
+def wait_saved(service, target, count):
+    deadline = time.monotonic() + 10
+    while len(saved(service, target)[2]) != count:
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    return saved(service, target)
+
+
+def stopped(response, status, *hidden):
+    assert response.status_code == status and response.headers["cache-control"] == "no-store"
+    assert GUIDE in response.text and "다시 올려 주세요" not in response.text and "<form" not in response.text
+    assert not any(str(word) in response.text for word in hidden)
+
+
+def test_pdf_commit_without_response_then_retry_from_every_old_tab(logged, loopback_listener):
+    first, service = logged
+    case_id = lab_case(first, service)
+    with (loopback_server(first.app, {}, loopback_listener) as url,
+          loopback_client(url, "firstshift", auth.PASSWORD) as a, loopback_client(url, "secondshift", auth.PASSWORD) as b):
+        page, other = preview(a, case_id), preview(a, case_id)
+        assert "대조한 결과 저장" in a.get(page).text  # 정상 최초 입력 화면은 그대로다.
+        abandon(service, a, page.replace("/preview/", "/commit/"), dict(csrf_token=auth.csrf(a), acknowledged="1"))
+        before = wait_saved(service, "lab_pdf_commit", 1)
+        assert len(before[0]) == 1
+        # 확정에 쓴 토큰과 다른 직원의 세션에는 회차·환자·저장 여부를 알리지 않고 장부로만 보낸다.
+        for browser in (a, b):
+            for response in (commit(browser, page), browser.get(page)):
+                stopped(response, 404, case_id, "T-PDF0001", "테스트PDF", "이미 결과")
+                assert "재제출 중지" in response.text and 'href="/lab"' in response.text
+        # 같은 직원이 열어 둔 다른 탭은 소유자가 확인되므로 같은 회차로 돌아간다.
+        old = a.get(other)
+        assert old.status_code == 200 and GUIDE in old.text and "대조한 결과 저장" not in old.text
+        assert "다른 파일로" not in old.text and f'href="/lab?selected_id={case_id}"' in old.text
+        retried = commit(a, other)
+        stopped(retried, 422, "T-PDF0001", "테스트PDF")
+        assert f'href="/lab?selected_id={case_id}"' in retried.text
+        upload = a.get(f"/lab/pdf/{case_id}")
+        assert "다시 올리지 말고" in upload.text and 'type="file"' not in upload.text
+        assert a.get(f"/lab?selected_id={case_id}").status_code == 200
+        assert saved(service) == before
+
+
+def test_pdf_unknown_response_keeps_the_same_case_guide(logged, monkeypatch):
+    client, service = logged
+    case_id, logger = lab_case(client, service), client.app.state.access_log
+    page, original = preview(client, case_id), logger.record
+
+    def lost():
+        raise RuntimeError("PRIVATE_LOST")
+
+    def record(**values):
+        original(**values)
+        if values["target_type"] == "lab_pdf_commit":
+            after_commit(service.engine, lost)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(logger, "record", record)
+        failed = commit(client, page)
+    assert failed.status_code == 500 and "미저장으로 단정할 수 없습니다" in failed.text
+    before = saved(service)
+    assert [len(part) for part in before] == [1, 0, 1]
+    old = client.get(page)
+    assert old.status_code == 200 and GUIDE in old.text and "다시 올려 주세요" not in old.text
+    stopped(commit(client, page), 422)
+    assert saved(service) == before
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_pdf_expired_preview_and_lost_session_go_back_to_the_ledger(logged, clock, confirmed):
+    client, service = logged
+    case_id = lab_case(client, service)
+    pages = [preview(client, case_id) for _ in range(3)]
+    if confirmed:
+        assert commit(client, pages.pop()).status_code == 303
+    before = saved(service)
+    assert [len(part) for part in before] == [int(confirmed), 0, int(confirmed)]
+    for minutes in (8, 8):  # 로그인은 유지하고 미리보기만 15분을 넘긴다.
+        clock.moment += timedelta(minutes=minutes)
+        auth.csrf(client)
+    # 저장 전이든 후든 같은 문구다. 만료만으로 저장 여부를 말하지 않는다.
+    for response in (client.get(pages[0]), commit(client, pages[1])):
+        stopped(response, 410, case_id, "T-PDF0001", "이미 결과")
+        assert 'href="/lab"' in response.text
+    client.cookies.clear()
+    ended = client.post(pages[0].replace("/preview/", "/commit/"), data=dict(csrf_token="x", acknowledged="1"))
+    assert ended.status_code == 401 and str(case_id) not in ended.text and 'href="/lab"' in ended.text
+    assert saved(service) == before
