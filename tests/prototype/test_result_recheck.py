@@ -1,6 +1,7 @@
 """확정 응답을 놓친 뒤의 PDF 재확정·일괄 지시 재전송. 재제출을 권하지 않고 원장부로 되돌린다."""
 
 from http.client import HTTPConnection
+import re
 import time
 from datetime import timedelta
 from urllib.parse import urlencode
@@ -180,8 +181,9 @@ def test_bulk_resend_does_not_claim_completion(logged, loopback_listener, partly
         assert not any(word in resent.text for word in (*map(str, keys), "T-9821", "합성일괄", "합성 지시"))
         ledger = doctor.get("/fobt?stage=ALL").text
         assert "T-9821" in ledger and "T-9822" in ledger
-        # 정해지지 않은 장부 이름은 주소로 쓰지 않는다.
-        assert 'href="/dashboard?stage=ALL"' in doctor.post(BULK, data={**form, "ledger": "//evil"}).text
+        # 정해지지 않은 장부 이름은 주소로 쓰지 않고, 다른 장부를 원래 장부라고 하지도 않는다.
+        unknown = doctor.post(BULK, data={**form, "ledger": "//evil"}).text
+        assert "확인할 수 없습니다" in unknown and 'href="/">' in unknown and "evil" not in unknown
         assert saved(service, "ledger_decision_bulk") == before
     auth.make_staff(client.app.state.auth, "bulknurse", ["NURSE"])
     assert auth.login(client, "bulknurse").status_code == 303
@@ -218,3 +220,129 @@ def test_omitted_success_audit_cancels_the_business_change(logged, operation):
         assert 'href="/fobt?stage=ALL"' in failed.text and "모두 재조회" in failed.text
     assert send().status_code == 303
     assert [len(part) for part in saved(service, target)] == ([1, 0, 1] if operation == "pdf" else [0, 2, 2])
+
+
+OLD_BULK = "앞서 지시를 보냈다면 저장됐을 수 있으니 다시 보내지 말고"
+OLD_PDF = "앞서 확정을 눌렀다면 저장됐을 수 있으니 다시 제출하거나 올리지 말고"
+
+
+def pending(service, ledger, *charts):
+    if ledger == "fobt":
+        return reported(service, "STOOL", *charts)
+    keys = [service.register("BIOPSY", chart, "합성일괄", excel.DAY, procedure_type="stomach", specimen_count="1")
+            for chart in charts]
+    service.handoff("합성접수", "합성인계", "합성수령", len(keys))
+    for number, key in enumerate(keys):
+        service.receive(key, f"T971{charts[number][2:]}", "H#1", "합성 위치")
+    return keys
+
+
+def denials(service):
+    with service.engine.connect() as db:
+        return db.exec_driver_sql("SELECT count(*) FROM access_logs WHERE action='DENIED'").scalar_one()
+
+
+def refused(response, guide, address, *hidden):
+    """403과 안내를 확인하고 실제 버튼 주소를 돌려준다. 대상·입력값·저장 여부를 말하지 않는다."""
+    assert response.status_code == 403 and response.headers["cache-control"] == "no-store"
+    assert guide in response.text and "재제출 중지 · 장부 재조회" in response.text
+    assert not any(word in response.text for word in ("다시 입력", "다시 올려", "<form", "이미 저장", *map(str, hidden)))
+    [link] = re.findall(r'<a class="button primary" href="([^"]+)"', response.text)
+    assert link == address
+    return link
+
+
+@pytest.mark.parametrize("ledger,address", [("fobt", "/fobt?stage=ALL"), ("tissue", "/dashboard?stage=ALL")])
+def test_bulk_permission_denial_returns_to_the_same_ledger(logged, ledger, address):
+    client, service = logged
+    keys = pending(service, ledger, "T-9841", "T-9842")
+    auth.make_staff(client.app.state.auth, "bulknurse", ["NURSE"])
+    assert auth.login(client, "bulknurse").status_code == 303
+    path = address.split("?")[0]
+    page = client.get(f"{path}?stage=DOCTOR_PENDING").text
+    assert f'name="ledger" value="{ledger}"' in page  # 권한이 없어도 이 폼이 보인다.
+    form = dict(entry_ids=[str(k) for k in keys], reason="합성 지시", ledger=ledger, csrf_token=auth.csrf(client))
+    before, denied = saved(service, "ledger_decision_bulk"), denials(service)
+    link = refused(client.post(BULK, data=form), OLD_BULK, address, *keys, "T-9841", "합성일괄", "합성 지시")
+    assert saved(service, "ledger_decision_bulk") == before == [[], [], []] and denials(service) == denied + 1
+    arrived = client.get(link)
+    assert arrived.status_code == 200 and "T-9841" in arrived.text and "T-9842" in arrived.text
+    # 폼 확인값이 먼저 거부되면 종전처럼 권한 검사와 그 접속기록까지 가지 않는다.
+    refused(client.post(BULK, data={**form, "csrf_token": "old"}), OLD_BULK, address)
+    assert denials(service) == denied + 1
+
+
+@pytest.mark.parametrize("ledger,address", [("fobt", "/fobt?stage=ALL"), ("tissue", "/dashboard?stage=ALL")])
+def test_bulk_old_tab_after_relogin_is_sent_to_the_ledger(logged, loopback_listener, ledger, address):
+    client, service = logged
+    auth.make_staff(client.app.state.auth, "bulkdoctor", ["DOCTOR"])
+    keys = pending(service, ledger, "T-9851", "T-9852", "T-9853")
+    with loopback_server(client.app, {}, loopback_listener) as url:
+        with loopback_client(url, "bulkdoctor", auth.PASSWORD) as doctor:
+            form = dict(entry_ids=[str(k) for k in keys[:2]], reason="합성 지시", ledger=ledger,
+                        csrf_token=auth.csrf(doctor))
+            abandon(service, doctor, BULK, form)
+            before = wait_saved(service, "ledger_decision_bulk", 2)
+            assert len(before[1]) == 2
+            assert doctor.post("/logout", data=dict(csrf_token=form["csrf_token"])).status_code == 303
+        with loopback_client(url, "bulkdoctor", auth.PASSWORD) as doctor:
+            link = refused(doctor.post(BULK, data=form), OLD_BULK, address, *keys, "T-9851", "합성일괄", "합성 지시")
+            assert saved(service, "ledger_decision_bulk") == before
+            arrived = doctor.get(link)
+            assert arrived.status_code == 200 and all(f"T-985{i}" in arrived.text for i in (1, 2, 3))
+            # 새 화면의 정상 최초 요청은 남은 건만 한 번 저장한다.
+            fresh = doctor.post(BULK, data={**form, "entry_ids": [str(keys[2])], "csrf_token": auth.csrf(doctor)})
+            assert fresh.status_code == 303 and "notice=bulk" in fresh.headers["location"]
+            assert [len(part) for part in saved(service, "ledger_decision_bulk")] == [0, 3, 3]
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_pdf_old_tab_after_relogin_is_sent_to_the_blood_ledger(logged, loopback_listener, confirmed):
+    client, service = logged
+    case_id = lab_case(client, service)
+    with loopback_server(client.app, {}, loopback_listener) as url:
+        with loopback_client(url, "firstshift", auth.PASSWORD) as a:
+            path = preview(a, case_id).replace("/preview/", "/commit/")
+            form = dict(csrf_token=auth.csrf(a), acknowledged="1")
+            if confirmed:
+                abandon(service, a, path, form)
+                wait_saved(service, "lab_pdf_commit", 1)
+            before = saved(service)
+            assert [len(part) for part in before] == [int(confirmed), 0, int(confirmed)]
+            assert a.post("/logout", data=dict(csrf_token=form["csrf_token"])).status_code == 303
+        with loopback_client(url, "firstshift", auth.PASSWORD) as a:
+            # 저장 전이든 후든, 없는 토큰이든 화면이 같아 저장 여부를 알 수 없다.
+            old = a.post(path, data=form)
+            link = refused(old, OLD_PDF, "/lab", case_id, "T-PDF0001", "테스트PDF", path.rsplit("/", 1)[1])
+            assert a.post("/lab/pdf/commit/unknown", data=form).text == old.text
+            assert saved(service) == before
+            arrived = a.get(link)
+            assert arrived.status_code == 200 and str(case_id) in arrived.text and "혈액검체 장부" in arrived.text
+            if not confirmed:
+                assert commit(a, preview(a, case_id)).status_code == 303
+                assert [len(part) for part in saved(service)] == [1, 0, 1]
+    # 권한 거부도 같은 안내와 혈액 장부로 보내고, 거부 접속기록만 남긴다.
+    auth.make_staff(client.app.state.auth, "pdfnurse", ["NURSE"])
+    assert auth.login(client, "pdfnurse").status_code == 303
+    before, denied = saved(service), denials(service)
+    refused(client.post(path, data={**form, "csrf_token": auth.csrf(client)}), OLD_PDF, "/lab", case_id, "T-PDF0001")
+    assert saved(service) == before and denials(service) == denied + 1
+
+
+def test_refusals_before_login_and_other_routes_are_unchanged(logged):
+    client, service = logged
+    form = dict(entry_ids=[str(uuid4())], ledger="fobt", csrf_token="old")
+    for path in (BULK, "/lab/pdf/commit/unknown"):
+        # 출처·로그인 확인 전에는 입력한 장부도 앞선 제출도 언급하지 않는다.
+        foreign = client.post(path, data=form, headers={"origin": "https://other.invalid"})
+        assert foreign.status_code == 403 and "다른 사이트에서 보낸 요청" in foreign.text
+        assert "앞서" not in foreign.text and "/fobt" not in foreign.text
+    # 앞선 저장이 없는 다른 경로의 폼 확인 문구는 그대로다.
+    for path in ("/ledger/register", f"/lab/pdf/preview/{uuid4()}"):
+        kwargs = dict(files={"file": ("synthetic.pdf", b"x")}) if "pdf" in path else {}
+        other = client.post(path, data=dict(csrf_token="old"), **kwargs)
+        assert other.status_code == 403 and "화면을 새로 열고 다시 입력해 주세요." in other.text
+    client.cookies.clear()
+    for path in (BULK, "/lab/pdf/commit/unknown"):
+        ended = client.post(path, data=form)
+        assert ended.status_code == 401 and "앞서" not in ended.text and "/fobt" not in ended.text

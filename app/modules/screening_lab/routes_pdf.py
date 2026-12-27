@@ -3,16 +3,20 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, File, Form, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import RedirectResponse
 
-from app.kernel.web import audit, audit_confirmed, render, require
+from app.kernel.web import OLD_TAB, audit, audit_confirmed, check_csrf, render, require
 
 from .routes_dashboard import Csrf, Service, case_action, case_redirect
 from .dashboard import KST
 
 
 router = APIRouter()
+
+
+def commit_csrf(request: Request, csrf_token: Annotated[str, Form()] = "") -> None:
+    check_csrf(request, csrf_token, OLD_TAB)
 
 
 @router.get("/lab/pdf/{case_id}")
@@ -45,7 +49,7 @@ def show_preview(request: Request, service: Service, token: str):
                                             "today": service.now().astimezone(KST).date()})
 
 
-@router.post("/lab/pdf/commit/{token}", dependencies=[Csrf])
+@router.post("/lab/pdf/commit/{token}", dependencies=[Depends(commit_csrf)])
 def commit(request: Request, service: Service, token: str, acknowledged: Annotated[str, Form()] = "",
            no_flagged: Annotated[str, Form()] = ""):
     actor = require(request, "ledger.result")

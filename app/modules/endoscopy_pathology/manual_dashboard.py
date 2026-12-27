@@ -279,6 +279,10 @@ class ManualDashboardService:
         """폼이 보낸 장부 이름을 알려진 주소로만 바꾼다. 모르는 값이면 조직검체 장부."""
         return self._config.ledgers.get(ledger, self._config.ledgers["tissue"])["path"]
 
+    def known_ledger_path(self, ledger: str) -> str | None:
+        """오류 화면의 복귀 주소. 모르는 이름을 다른 장부로 안내하지 않는다."""
+        return f"{self.ledger_path(ledger)}?stage=ALL" if ledger in self._config.ledgers else None
+
     def _ledger_kinds(self, ledger: str) -> tuple[str, ...]:
         if ledger not in self._config.ledgers:
             raise DashboardError("알 수 없는 장부입니다.", 422)

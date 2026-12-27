@@ -15,7 +15,7 @@ from fastapi.responses import RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from app.kernel.form_requests import conflict, digest, submitted_fields
-from app.kernel.web import (SESSION_COOKIE, UserError, audit, audit_confirmed, current_actor, check_csrf, client_ip,
+from app.kernel.web import (OLD_TAB, SESSION_COOKIE, UserError, audit, audit_confirmed, current_actor, check_csrf, client_ip,
                             render, require)
 
 from .excel_io import PAPER_FORMS
@@ -264,12 +264,17 @@ def decide(request: Request, entry_id: UUID, service: Service, mode: Annotated[s
         return case_redirect(service, entry_id, return_stage, return_kind)
 
 
-@router.post("/ledger/bulk-decide", dependencies=[Csrf])
+def bulk_csrf(request: Request, service: Service, csrf_token: Annotated[str, Form()] = "",
+              ledger: Annotated[str, Form()] = "tissue") -> None:
+    # 폼·권한 거부도 원래 장부로 돌려보내도록 검사보다 먼저 정한다. 설정에 있는 고정 주소만 쓴다.
+    request.state.ledger_path = service.known_ledger_path(ledger)
+    check_csrf(request, csrf_token, OLD_TAB)
+
+
+@router.post("/ledger/bulk-decide", dependencies=[Depends(bulk_csrf)])
 def bulk_decide(request: Request, service: Service, entry_ids: Annotated[list[UUID], Form()] = (),
                 reason: Annotated[str, Form()] = "", ledger: Annotated[str, Form()] = "tissue"):
     actor = require(request, "ledger.decide")
-    # 폼의 장부 이름은 알려진 세 주소로만 바꾼다. 건별 저장 여부는 화면에 말하지 않는다.
-    request.state.ledger_path = f"{service.ledger_path(ledger)}?stage=ALL"
     with service.edit_transaction(entry_ids):
         count = service.bulk_not_required(list(entry_ids), reason, actor=actor.label)
         audit_confirmed(request, "UPDATE", "ledger_decision_bulk", subjects=service.subjects_of(list(entry_ids)),

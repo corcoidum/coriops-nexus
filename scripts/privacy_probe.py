@@ -247,6 +247,20 @@ def exercise(owner, read):
             for browser in (a, other):  # 확정에 쓴 세션과 다른 세션 모두 회차를 알리지 않는다.
                 resent(intake.send(browser, path, dict(acknowledged="1")), 404, "같은 회차를 재조회하세요", "/lab")
             assert business() == before
+            # 다시 로그인한 옛 탭은 이전 세션의 폼 확인값을 보낸다. 거부는 유지하고 해당 장부로 돌려보낸다.
+            for target, data, guide, back in (
+                    ("/ledger/bulk-decide", form, "선택했던 건을 모두 재조회하세요", "/fobt?stage=ALL"),
+                    ("/ledger/bulk-decide", dict(form, ledger="tissue"), "선택했던 건을", "/dashboard?stage=ALL"),
+                    (path, dict(acknowledged="1"), "같은 회차를 재조회하세요", "/lab")):
+                resent(other.post(target, data=dict(data, csrf_token=token)), 403, guide, back)
+                assert other.get(back).status_code == 200
+            assert [r.outcome for r in history() if r.action in ("UPDATE", "IMPORT")] == [
+                r.outcome for r in before[-1] if r.action in ("UPDATE", "IMPORT")]
+        before, denied = business(), sum(r.action == "DENIED" for r in history())
+        resent(intake.send(nurse, "/ledger/bulk-decide", form), 403, "선택했던 건을 모두 재조회하세요", "/fobt?stage=ALL")
+        resent(intake.send(nurse, path, dict(acknowledged="1")), 403, "같은 회차를 재조회하세요", "/lab")
+        assert business()[:-1] == before[:-1] and history()[:-2] == before[-1]
+        assert sum(r.action == "DENIED" for r in history()) == denied + 2
 
         # 일반 규칙 실패는 업무를 막지 않는다. 접수·감사는 남고 서버에는 예외 종류만 기록된다.
         MARKERS.append("T-8714")

@@ -61,7 +61,7 @@
 <a class="button secondary" href="/ledger/closing">마감 보류 근거 조회</a>
 {% elif path == '/ledger/bulk-decide' %}
 <p>일부만 보고 판단하지 말고 선택했던 건을 모두 재조회하세요.</p>
-<a class="button primary" href="{{ request.state.ledger_path or '/dashboard' }}">원래 장부에서 선택 건 모두 재조회</a>
+{% include "bulk_recovery.html" %}
 {% elif path.startswith('/ledger/handoff') %}
 <p>검체를 다시 보내지 마세요. 실물 위치와 수령 여부는 인계 대기 전체와 따로 대조하세요.</p>
 <a class="button primary" href="/dashboard">인계 대기 조회</a>
