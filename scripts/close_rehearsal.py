@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 @contextmanager
-def isolated_stack(*, server=False):
+def isolated_stack(*, server=False, before=None):
+    """before에 커밋을 주면 그 버전의 같은 서버를 `before` 서비스로 더한다. 현재 앱과 같은 구조의 DB만 함께 쓸 수 있다."""
     endpoint = os.environ.get("DOCKER_HOST") or subprocess.check_output(
         ["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], text=True).strip()
     if not endpoint.startswith(("unix://", "npipe://")) or (
@@ -39,6 +40,8 @@ def isolated_stack(*, server=False):
     else:
         settings.update(PYTHONPATH="/workspace/tests/prototype", CORIOPS_CLOSE_TEST=project,
                         CORIOPS_BACKUP_PASSWORD=env["CORIOPS_BACKUP_PASSWORD"])
+    if before:
+        services["before"] = {k: v for k, v in services["ledger"].items() if k != "build"} | {"image": project + "-before"}
     stack = json.dumps(dict(services=services, networks={"database": {"internal": True}}))
 
     def compose(*args, capture=False):
@@ -47,11 +50,18 @@ def isolated_stack(*, server=False):
 
     try:
         compose("build", "ledger")
+        if before:
+            source = subprocess.run(["git", "archive", before], cwd=ROOT, check=True, stdout=subprocess.PIPE).stdout
+            subprocess.run(["docker", "build", "-q", "-f", "Dockerfile.prototype", "-t", project + "-before", "-"],
+                           input=source, check=True, stdout=subprocess.DEVNULL)
         compose("up", "-d", "--wait", "db")
         compose("run", "--rm", "--no-deps", "-T", "prepare")
         yield compose
     finally:
         compose("down", "--timeout", "5")
+        if before:
+            subprocess.run(["docker", "image", "rm", project + "-before"], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
 
 
 def main(selection=""):
