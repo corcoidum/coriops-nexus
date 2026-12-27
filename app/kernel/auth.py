@@ -204,7 +204,7 @@ class AuthService:
         chosen = self._check_roles(roles)
         reason = self._reason(reason)
         now = self._clock.now()
-        with self._engine.begin() as connection:
+        with transaction(self._engine) as connection:
             row = connection.execute(select(staff).where(staff.c.id == target).with_for_update()).first()
             if row is None:
                 raise AuthError("계정을 찾을 수 없습니다.", "NOT_FOUND", 404)
@@ -225,7 +225,7 @@ class AuthService:
     def set_active(self, target: UUID, active: bool, *, by: Actor, reason: str) -> None:
         reason = self._reason(reason)
         now = self._clock.now()
-        with self._engine.begin() as connection:
+        with transaction(self._engine) as connection:
             row = connection.execute(select(staff).where(staff.c.id == target).with_for_update()).first()
             if row is None:
                 raise AuthError("계정을 찾을 수 없습니다.", "NOT_FOUND", 404)
@@ -241,7 +241,7 @@ class AuthService:
     def reset_password(self, target: UUID, temporary: str, *, by: Actor, reason: str) -> None:
         reason = self._reason(reason)
         now = self._clock.now()
-        with self._engine.begin() as connection:
+        with transaction(self._engine) as connection:
             row = connection.execute(select(staff).where(staff.c.id == target).with_for_update()).first()
             if row is None:
                 raise AuthError("계정을 찾을 수 없습니다.", "NOT_FOUND", 404)
@@ -262,7 +262,9 @@ class AuthService:
         now = self._clock.now()
         username = username.strip().lower()[:30]
         with transaction(self._engine) as connection:
-            row = connection.execute(select(staff).where(staff.c.username == username).with_for_update()).first()
+            # 같은 계정의 로그인은 직렬화하되, 감사를 기다리는 동안 그 직원의 다른 화면(외래키 확인)은 막지 않는다.
+            row = connection.execute(select(staff).where(staff.c.username == username)
+                                     .with_for_update(key_share=True)).first()
             if row is None:
                 # 없는 아이디도 같은 시간이 걸리게 해시를 한 번 검증한다.
                 try:
@@ -311,6 +313,7 @@ class AuthService:
         if not token or len(token) > 100:
             return None
         now = self._clock.now()
+        # 요청마다의 활동 시각 갱신이다. 업무 저장 결과(WriteOutcome)에는 넣지 않는다.
         with self._engine.begin() as connection:
             session = connection.execute(select(auth_sessions).where(
                 auth_sessions.c.token_hash == _token_hash(token)).with_for_update()).first()
@@ -344,14 +347,14 @@ class AuthService:
 
     def logout(self, token: str) -> None:
         now = self._clock.now()
-        with self._engine.begin() as connection:
+        with transaction(self._engine) as connection:
             connection.execute(update(auth_sessions).where(auth_sessions.c.token_hash == _token_hash(token),
                                                            auth_sessions.c.revoked_at.is_(None))
                                .values(revoked_at=now, updated_at=now))
 
     def change_password(self, actor: Actor, current: str, new: str, token: str) -> None:
         now = self._clock.now()
-        with self._engine.begin() as connection:
+        with transaction(self._engine) as connection:
             row = connection.execute(select(staff).where(staff.c.id == actor.staff_id).with_for_update()).first()
             try:
                 self._hasher.verify(row.password_hash, current)
