@@ -166,3 +166,5 @@ if __name__ == "__main__":
     main()
     # 일반 pytest의 소유자 계정과 분리하여 실제 비소유 앱의 마감·출력 경합도 검사한다.
     subprocess.run([sys.executable, "scripts/close_rehearsal.py"], cwd=ROOT, check=True)
+    # 기본 장부 서버의 실제 오류 응답·표준 출력·DB 로그와 읽기 전용 SQL을 대조한다.
+    subprocess.run([sys.executable, "scripts/privacy_rehearsal.py"], cwd=ROOT, check=True)
