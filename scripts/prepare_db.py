@@ -63,6 +63,16 @@ def prepare(db: Connection) -> None:
     if actual and (actual != set(TABLES.split(", ")) or
                    db.scalar(text("SELECT version_num FROM alembic_version")) not in {"0005_lab_cases", "0006_export_actor"}):
         raise ValueError("UNSUPPORTED_LEDGER_SCHEMA")
+    _configure_owners(db, database, actual)
+    config = Config(str(ROOT / "alembic.ini"))
+    config.set_main_option("script_location", str(ROOT / "migrations"))
+    config.attributes["connection"] = db
+    command.upgrade(config, "head")
+    _grant_permissions(db)
+
+
+def _configure_owners(db: Connection, database: str, actual: set[str]) -> None:
+    """호출자가 전용 DB와 허용된 표 목록을 확인한 뒤 같은 권한표를 적용한다."""
     roles(db)
     db.exec_driver_sql(f"REVOKE ALL ON DATABASE {database} FROM PUBLIC, nexus_app, nexus_backup")
     db.exec_driver_sql(f"GRANT CONNECT ON DATABASE {database} TO nexus_app, nexus_backup")
@@ -80,10 +90,9 @@ def prepare(db: Connection) -> None:
     db.exec_driver_sql("SET LOCAL ROLE nexus_migrator")
     for kind in ("TABLES", "SEQUENCES", "FUNCTIONS"):
         db.exec_driver_sql(f"ALTER DEFAULT PRIVILEGES REVOKE ALL ON {kind} FROM PUBLIC, nexus_app, nexus_backup")
-    config = Config(str(ROOT / "alembic.ini"))
-    config.set_main_option("script_location", str(ROOT / "migrations"))
-    config.attributes["connection"] = db
-    command.upgrade(config, "head")
+
+
+def _grant_permissions(db: Connection) -> None:
     for kind in ("TABLES", "SEQUENCES", "FUNCTIONS"):
         db.exec_driver_sql(f"REVOKE ALL ON ALL {kind} IN SCHEMA public FROM PUBLIC, nexus_app, nexus_backup")
     db.exec_driver_sql(f"GRANT SELECT ON {TABLES} TO nexus_backup, nexus_app")

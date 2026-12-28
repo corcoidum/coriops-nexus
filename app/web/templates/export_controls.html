@@ -1,0 +1,18 @@
+{% macro request_fields(scope) %}
+  <input type="hidden" name="request_id" value="{{ new_request() }}">
+  {% if scope in pending %}
+  <label class="field-help"><input type="checkbox" name="reviewed_id" value="{{ pending[scope] }}" required>
+    <a href="/ledger/excel#unconfirmed">게시 미확인 건</a>을 대조했고 별도 사본이 필요합니다.</label>
+  {% endif %}
+{% endmacro %}
+
+{% macro pending_table(rows, show_file) %}
+<section class="panel preview-panel" id="unconfirmed">
+  <h2>게시 미확인 전체 · {{ rows|length }}건</h2>
+  <p class="form-intro">진행 중인 요청도 포함됩니다. 복사·재출력을 멈추고 출력 번호별로 준비 기록, 게시 결과와 실제 파일을 대조하세요.</p>
+  <div class="table-scroll"><table>
+    <thead><tr><th>출력 시각</th><th>출력 UUID</th><th>출력자 UUID</th><th>건수</th>{% if show_file %}<th>파일명</th>{% endif %}</tr></thead>
+    <tbody>{% for row in rows %}<tr><td>{{ row.exported_time }}</td><td>{{ row.id }}</td><td>{{ row.actor_id or '미상' }}</td><td>{{ row.row_count }}</td>{% if show_file %}<td>{{ row.file_name }}</td>{% endif %}</tr>{% endfor %}</tbody>
+  </table></div>
+</section>
+{% endmacro %}

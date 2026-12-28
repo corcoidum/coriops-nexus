@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import (
     CheckConstraint, Column, Date, DateTime, ForeignKey, Integer, MetaData, Table, Text,
-    UniqueConstraint, cast, create_engine, delete, insert, select, update,
+    UniqueConstraint, case, cast, create_engine, delete, func, insert, select, update,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PgUUID, insert as pg_insert
 from sqlalchemy.engine import Engine
@@ -316,15 +316,32 @@ class PostgresStore:
             return [ImportBatch(*row) for row in connection.execute(
                 select(*columns).order_by(import_batches.c.committed_at))]
 
-    def exports(self) -> list[ExportRecord]:
+    def exports(self, export_id: UUID | None = None) -> list[ExportRecord]:
         columns = [exports.c[name] for name in ("id", "exported_at", "file_name", "row_count", "actor_id")]
-        # 파일명은 충돌할 수 있다. 출력 UUID와 출력자가 모두 일치하는 결과만 연결한다.
-        results = select(access_logs.c.target_type, access_logs.c.actor_id, access_logs.c.outcome).where(
-            access_logs.c.action == "EXPORT_FILE").subquery()
-        query = select(*columns, results.c.outcome).outerjoin(
-            results, (results.c.target_type == cast(exports.c.id, Text)) & (results.c.actor_id == exports.c.actor_id))
+        # 먼저 UUID 단위로 센다. 출력자·건수가 틀린 두 번째 결과도 모순이므로 숨기지 않는다.
+        log = access_logs.c
+        results = select(log.target_type, func.count().over(partition_by=log.target_type).label("total"),
+                         log.actor_id, log.detail_count, log.subject_ref, log.outcome, log.sequence_no).where(
+            log.action == "EXPORT_FILE").subquery()
+        prepared = select(log.outcome, log.actor_id, log.detail_count, func.max(log.sequence_no).label("last")).where(
+            log.action == "EXPORT", log.subject_ref.is_not(None)).group_by(
+            log.outcome, log.actor_id, log.detail_count).subquery()
+        x, r, p = exports.c, results.c, prepared.c
+        valid = ((r.actor_id == x.actor_id) & (r.detail_count == x.row_count) & r.subject_ref.is_(None)
+                 & r.outcome.in_(("PUBLISHED", "CONFLICT", "FAILED")) & (r.sequence_no > p.last))
+        query = (select(*columns, case((valid, r.outcome))).select_from(exports)
+                 .outerjoin(results, (r.target_type == cast(x.id, Text)) & (r.total == 1))
+                 .outerjoin(prepared, (p.outcome == "PREPARED:" + cast(x.id, Text))
+                            & (p.actor_id == x.actor_id) & (p.detail_count == x.row_count)))
+        if export_id is not None:
+            query = query.where(x.id == export_id)
         with database_connection(self._engine) as connection:
-            return [ExportRecord(*row) for row in connection.execute(query.order_by(exports.c.exported_at))]
+            return [ExportRecord(*row) for row in connection.execute(query.order_by(x.exported_at, x.id))]
+
+    def lock_exports(self, actor_id: UUID) -> None:
+        """다른 프로세스의 같은 출력자도 준비 커밋을 본 뒤 미확인 건을 다시 검사한다."""
+        with database_connection(self._engine) as connection:
+            connection.execute(select(func.pg_advisory_xact_lock(func.hashtextextended("export:" + str(actor_id), 0))))
 
     def write(self, *, inserted=(), updated=(), handoff=None, import_batch=None, export=None) -> None:
         from sqlalchemy.exc import IntegrityError

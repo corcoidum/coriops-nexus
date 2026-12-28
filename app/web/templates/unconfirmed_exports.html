@@ -1,0 +1,7 @@
+{% extends "ledger_base.html" %}
+{% from "export_controls.html" import pending_table %}
+{% block crumb %}접속기록 점검 · 게시 미확인{% endblock %}
+{% block content %}
+  <a href="/privacy/access-logs">접속기록 점검으로 돌아가기</a>
+  {{ pending_table(unconfirmed, false) }}
+{% endblock %}

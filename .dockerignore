@@ -5,6 +5,7 @@ data
 backups
 outputs
 *.xlsx
+**/.coriops-*-*/
 *.dump
 *.age
 *.gpg

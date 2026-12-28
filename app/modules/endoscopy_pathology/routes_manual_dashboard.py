@@ -6,7 +6,7 @@
 
 from typing import Annotated
 from urllib.parse import urlencode
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import RedirectResponse
@@ -61,6 +61,16 @@ def case_redirect(service: ManualDashboardService, entry_id: UUID, stage: str, k
                     selected_id=entry_id if keep else None)
 
 
+def _export_forms(context: dict, actor, service: ManualDashboardService) -> None:
+    context["can_export"] = actor.can("excel.export")
+    if not context["can_export"]:
+        return
+    rows = context["unconfirmed"] if "unconfirmed" in context else service.unconfirmed_exports()
+    own = [row for row in rows if row.actor_id == actor.staff_id]
+    context.update(new_request=uuid4, scopes=service.export_scopes(), unconfirmed=own,
+                   pending={row.scope: row.id for row in reversed(own)})
+
+
 def ledger_page(request: Request, service: ManualDashboardService, ledger: str, stage: str, kind: str,
                 selected_id: UUID | None, q: str, page: int, new: bool, notice: str, due: str, due_from: str,
                 due_to: str, positive: bool = False):
@@ -70,8 +80,8 @@ def ledger_page(request: Request, service: ManualDashboardService, ledger: str, 
                                positive=positive)
     # 조직검사(A28)·CLO(A27)·분변잠혈 제출 대상(A31)은 각 장부에서 따로 접수한다.
     new_kind = {"fobt": "STOOL", "clo": "CLO"}.get(ledger, "")
-    context.update(new=new, new_kind=new_kind, notice=NOTICES.get(notice, ""),
-                   can_export=actor.can("excel.export"))
+    context.update(new=new, new_kind=new_kind, notice=NOTICES.get(notice, ""))
+    _export_forms(context, actor, service)
     # 화면에 나가기 전에 기록한다. 기록이 실패하면 화면도 나가지 않는다.
     audit(request, "LIST", "ledger_list", subjects=[c.chart_no for c in context["cases"]])
     if context["selected"] is not None and not new:
@@ -196,9 +206,18 @@ def excel_page(request: Request, service: Service, token: str = "", notice: str 
         _audit_excel(request, preview)
     context = service.snapshot()
     context.update(token=token, preview=preview, notice=NOTICES.get(notice, ""), choices=service.ledger_choices(),
-                   can_import=actor.can("excel.import"), can_export=actor.can("excel.export"),
+                   can_import=actor.can("excel.import"),
                    max_upload_mb=service.max_upload_bytes // (1024 * 1024))
+    _export_forms(context, actor, service)
     return render(request, "ledger_excel.html", context)
+
+
+@router.get("/privacy/unconfirmed-exports")
+def unconfirmed_exports(request: Request, service: Service):
+    require(request, "privacy.logs")
+    rows = service.unconfirmed_exports()
+    audit(request, "LOG_VIEW", "unconfirmed_exports", count=len(rows))
+    return render(request, "unconfirmed_exports.html", {"unconfirmed": rows})
 
 
 def _audit_excel(request: Request, preview: dict) -> None:
@@ -253,18 +272,26 @@ def import_commit(request: Request, service: Service, token: Annotated[str, Form
         return redirect("/ledger/excel", notice="imported")
 
 
-def _export_source(request: Request) -> ExportAudit | None:
-    if request.app.state.access_log is None:
+def _export_source(request: Request, request_id: str, reviewed_id: str) -> ExportAudit | None:
+    if request.app.state.access_log is None and not request_id:
         return None
-    return ExportAudit(request.app.state.access_log, request.state.actor.label, client_ip(request))
+    try:
+        key = UUID(request_id)
+        if key.version != 4 or str(key) != request_id:
+            raise ValueError
+        reviewed = UUID(reviewed_id) if reviewed_id else None
+    except ValueError:
+        raise DashboardError("출력 요청 번호를 확인할 수 없습니다. 화면을 다시 열어 주세요.", 422) from None
+    return ExportAudit(request.app.state.access_log, request.state.actor.label, client_ip(request), key, reviewed)
 
 
 @router.post("/ledger/export", dependencies=[Csrf])
 def export(request: Request, service: Service, ledger: Annotated[str, Form()] = "tissue",
-           back: Annotated[str, Form()] = ""):
+           back: Annotated[str, Form()] = "", request_id: Annotated[str, Form()] = "",
+           reviewed_id: Annotated[str, Form()] = ""):
     actor = require(request, "excel.export")
     with service.transaction():
-        service.export(ledger, actor_id=actor.staff_id, source=_export_source(request))
+        service.export(ledger, actor_id=actor.staff_id, source=_export_source(request, request_id, reviewed_id))
         if back == "ledger":
             return redirect(service.ledger_path(ledger), notice="exported")
         return redirect("/ledger/excel", notice="exported")
@@ -274,11 +301,12 @@ def export(request: Request, service: Service, ledger: Annotated[str, Form()] = 
 def export_followups(request: Request, service: Service, kind: Annotated[str, Form()] = "ALL",
                      q: Annotated[str, Form()] = "", due: Annotated[str, Form()] = "",
                      due_from: Annotated[str, Form()] = "", due_to: Annotated[str, Form()] = "",
-                     ledger: Annotated[str, Form()] = "tissue"):
+                     ledger: Annotated[str, Form()] = "tissue", request_id: Annotated[str, Form()] = "",
+                     reviewed_id: Annotated[str, Form()] = ""):
     actor = require(request, "excel.export")
     with service.transaction():
         service.export_followups(kind, q, due, form_date(due_from), form_date(due_to), ledger,
-                                 actor_id=actor.staff_id, source=_export_source(request))
+                                 actor_id=actor.staff_id, source=_export_source(request, request_id, reviewed_id))
         return redirect(service.ledger_path(ledger), stage="FOLLOWUP", kind=kind, q=q, due=due, due_from=due_from, due_to=due_to,
                         notice="followups_exported")
 
@@ -289,18 +317,21 @@ def paper(request: Request, service: Service, form: str = "specimen", date_from:
     """종이 대장(①·②·③)과 같은 열 순서로 기간의 기록을 보여준다. 이름은 가린다."""
     actor = require(request, "ledger.view")
     context = service.paper_rows(form, form_date(date_from), form_date(date_to))
-    context.update(forms=PAPER_FORMS, notice=NOTICES.get(notice, ""), can_export=actor.can("excel.export"))
+    context.update(forms=PAPER_FORMS, notice=NOTICES.get(notice, ""),
+                   paper_scope=f"{PAPER_FORMS[form]['file_prefix']}_{context['start']:%Y%m%d}-{context['end']:%Y%m%d}")
+    _export_forms(context, actor, service)
     audit(request, "LIST", "paper_ledger", subjects=[row["chart_no"] for row in context["rows"]])
     return render(request, "ledger_paper.html", context)
 
 
 @router.post("/ledger/paper/export", dependencies=[Csrf])
 def paper_export(request: Request, service: Service, form: Annotated[str, Form()] = "specimen",
-                 date_from: Annotated[str, Form()] = "", date_to: Annotated[str, Form()] = ""):
+                 date_from: Annotated[str, Form()] = "", date_to: Annotated[str, Form()] = "",
+                 request_id: Annotated[str, Form()] = "", reviewed_id: Annotated[str, Form()] = ""):
     actor = require(request, "excel.export")
     with service.transaction():
         service.export_paper(form, form_date(date_from), form_date(date_to),
-                             actor_id=actor.staff_id, source=_export_source(request))
+                             actor_id=actor.staff_id, source=_export_source(request, request_id, reviewed_id))
         return redirect("/ledger/paper", form=form, date_from=date_from, date_to=date_to, notice="paper_exported")
 
 

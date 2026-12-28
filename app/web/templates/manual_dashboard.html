@@ -1,4 +1,5 @@
 {% extends "ledger_base.html" %}
+{% from "export_controls.html" import request_fields with context %}
 {% block crumb %}{{ ledger_label }}{% endblock %}
 {% block footer %}<span>CoriOps Nexus <span class="footer-dot">·</span> {{ ledger_label }}</span><span>{% if ledger == 'clo' %}검사 → 결과 기록 → 종결{% elif ledger == 'fobt' %}당일 제출 대상 접수 → 다음날 결과 입력 → 원장 확인{% else %}접수 → 인계 → 결과 → 원장 지시 → 재검{% endif %}</span>{% endblock %}
 {# 매크로 기본값에서는 화면 변수를 읽지 못하므로 none이면 본문에서 현재 값으로 채운다. #}
@@ -17,7 +18,7 @@
     <div class="page-heading"><div><span class="eyebrow">CLO LEDGER</span><h1>CLO 대장</h1><p>RUT(CLO) 원내 판정. 검사 → 결과 기록 → 종결 순서이며 원장 지시 단계는 없습니다. 제균치료·재검 판단은 EMR에서 합니다.</p></div>
     {% else %}
     <div class="page-heading"><div><span class="eyebrow"><span class="ledger-chip tissue">조직검체</span> TODAY'S LEDGER</span><h1>오늘의 조직검체 장부</h1><p>접수 → 인계 → 결과 → 원장 지시 → 재검을 한 화면에서 이어 갑니다. CLO·분변잠혈은 각 대장에서 관리합니다.</p></div>
-    {% endif %}<div class="heading-actions">{% if columns and can_export and export_ready and can_export_ledger %}<form action="/ledger/export" method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="ledger" value="{{ ledger }}"><input type="hidden" name="back" value="ledger"><button class="button secondary" type="submit">{{ ledger_label }} 엑셀 저장</button></form>{% endif %}<a class="button primary" href="{{ link(new=True) }}">＋ 새 검사 접수</a></div></div>
+    {% endif %}<div class="heading-actions">{% if columns and can_export and export_ready and can_export_ledger %}<form action="/ledger/export" method="post">{{ request_fields(scopes[ledger]) }}<input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="ledger" value="{{ ledger }}"><input type="hidden" name="back" value="ledger"><button class="button secondary" type="submit">{{ ledger_label }} 엑셀 저장</button></form>{% endif %}<a class="button primary" href="{{ link(new=True) }}">＋ 새 검사 접수</a></div></div>
 
     {% if has_handoff %}
     <section class="panel handoff-panel level-{{ pickup.level }}" aria-labelledby="handoff-title">
@@ -98,7 +99,7 @@
             <button class="button secondary {% if due == 'range' %}active{% endif %}" type="submit">기간 보기</button>
           </form>
           {% if can_export and export_ready and matched %}
-          <form action="/ledger/export/followups" method="post" class="due-export">
+          <form action="/ledger/export/followups" method="post" class="due-export">{{ request_fields('재검대상') }}
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="ledger" value="{{ ledger }}"><input type="hidden" name="kind" value="{{ kind }}"><input type="hidden" name="q" value="{{ query }}"><input type="hidden" name="due" value="{{ due }}"><input type="hidden" name="due_from" value="{{ due_from or '' }}"><input type="hidden" name="due_to" value="{{ due_to or '' }}">
             <button class="button primary" type="submit">이 목록 엑셀 저장 ({{ matched }}명)</button>
           </form>

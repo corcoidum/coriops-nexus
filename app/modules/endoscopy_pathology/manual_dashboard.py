@@ -37,7 +37,7 @@ from .excel_io import (
     EXPORT_COLUMNS, PAPER_FORMS, Issue, LedgerAppConfig, LedgerReader, ParsedWorkbook, RowDraft, WorkbookError,
     build_followup_workbook, build_paper_workbook, build_workbook, format_sex_age,
 )
-from .ledger import publish_workbook, workbook_bytes
+from .ledger import PublicationUnknown, publish_workbook, workbook_bytes
 from .ledger_db import ConcurrentUpdate, LedgerStore, MemoryStore, replace_entry
 from .ledger_model import (
     KINDS, KST, PROCEDURE_LABELS, STAGE_ACTIONS, STAGE_LABELS, ExportRecord, Handoff, ImportBatch, LedgerEntry,
@@ -129,9 +129,11 @@ def _years_after(day: date, years: int) -> date:
 
 @dataclass(frozen=True)
 class ExportAudit:
-    logger: AccessLogger
+    logger: AccessLogger | None  # 메모리 시연에는 접속기록 DB가 없다.
     actor_label: str
     client_ip: str
+    request_id: UUID | None = None
+    reviewed_id: UUID | None = None
 
 
 class ManualDashboardService:
@@ -499,6 +501,7 @@ class ManualDashboardService:
                     raise DashboardError("장부 항목을 찾을 수 없습니다.", 404)
             elif cases:
                 selected = cases[0]
+            history = self._store.exports()
             return {
                 "cases": cases, "matched": len(matched), "page": page, "pages": pages,
                 "counts": counts, "flags": flags, "alerts": alerts, "stages": stages,
@@ -518,7 +521,8 @@ class ManualDashboardService:
                                else self._policy.result_delay_business_days),
                 "window_days": self._policy.followup_window_days,
                 "retention": self._retention(stored, today), "persistent": self.persistent,
-                "export_ready": bool(self._export_dir), "exports": self._store.exports()[-3:][::-1],
+                "export_ready": bool(self._export_dir), "exports": history[-3:][::-1],
+                "unconfirmed": [row for row in reversed(history) if row.publication is None],
                 "due": due, "due_from": due_from, "due_to": due_to, "due_window": window, "due_labels": DUE_FILTERS,
                 # 화면 링크가 현재 조건을 이어받는 데 쓴다(템플릿 매크로 기본값은 화면 변수를 못 읽는다).
                 "current": {"path": self._config.ledgers[ledger]["path"], "ledger": ledger,
@@ -968,11 +972,17 @@ class ManualDashboardService:
         except (OSError, ValueError):
             raise DashboardError("출력 폴더가 없거나 링크·동기화 경로 등으로 허용되지 않습니다.", 409) from None
 
+    def unconfirmed_exports(self) -> list[ExportRecord]:
+        return [row for row in reversed(self._store.exports()) if row.publication is None]
+
     def _export_prefix(self, ledger: str) -> str | None:
         """장부 사본 파일 이름. 분변잠혈은 종이 대장 ③ 양식으로 따로 출력하므로 없다(A22)."""
         if ledger == "tissue":
             return self._config.export["file_prefix"]
         return self._config.ledgers[ledger].get("file_prefix")
+
+    def export_scopes(self) -> dict[str, str]:
+        return {key: self._export_prefix(key) for key in self.ledger_choices()["export"]}
 
     def ledger_choices(self) -> dict[str, dict[str, str]]:
         """엑셀 화면의 장부 선택지. 가져오기는 종류가 하나인 장부, 출력은 사본 양식이 있는 장부."""
@@ -993,28 +1003,44 @@ class ManualDashboardService:
         if Path(name).name != name:
             raise DashboardError("출력 파일 이름이 잘못되었습니다.", 409)
         directory = folder.stat()
+        request_id = source.request_id if source and source.request_id else uuid4()
+        record = ExportRecord(request_id, now, name, len(subjects), actor_id)
+        if self.persistent:
+            self._store.lock_exports(actor_id)
+            pending = next((row for row in self.unconfirmed_exports() if row.actor_id == actor_id
+                            and row.scope == record.scope), None)
+            if pending and (source is None or source.reviewed_id != pending.id):
+                raise DashboardError("같은 양식의 게시 미확인 건이 있습니다. 엑셀 화면에서 대조한 뒤 별도 출력을 선택하세요.", 409)
         content = workbook_bytes(workbook)
-        record = ExportRecord(uuid4(), now, name, len(subjects), actor_id)
 
         def publish() -> None:
             # 커밋 대기 중 폴더가 교체되거나 링크로 바뀌었으면 쓰지 않는다.
             checked = self._export_folder()
             if checked != folder or not os.path.samestat(directory, checked.stat()):
                 raise DashboardError("출력 폴더가 변경되었습니다.", 409)
-            publish_workbook(content, folder / name)
+            publish_workbook(content, folder / name, export_id=record.id, directory=directory)
 
         if not self.persistent:
+            if any(row.id == record.id for row in self._store.exports()):
+                raise DashboardError("이미 처리한 출력 요청입니다. 엑셀 화면에서 이력을 확인하세요.", 409)
             try:
                 publish()
             except FileExistsError:
                 raise DashboardError("같은 이름의 파일이 있습니다. 잠시 뒤 다시 출력해 주세요.", 409) from None
+            except (OSError, PublicationUnknown):
+                raise DashboardError("게시 결과를 확인할 수 없습니다. 지정 폴더를 확인해 주세요.", 503) from None
             record = replace(record, publication="PUBLISHED")
             self._write(export=record)
             return record
 
         # 직접 서비스 호출에도 동일한 감사를 적용한다. HTTP에서는 인증한 계정과 접속지를 넘긴다.
         audit = source or ExportAudit(AccessLogger(self.engine, self._clock), str(actor_id), "local")
-        self._write(export=record)
+        if audit.logger is None:
+            raise DashboardError("출력 접속기록을 확인할 수 없습니다.", 503)
+        try:
+            self._store.write(export=record)
+        except ConcurrentUpdate:
+            raise DashboardError("이미 처리한 출력 요청입니다. 엑셀 화면에서 이력을 확인하세요.", 409) from None
         audit.logger.record(actor_id=actor_id, actor_label=audit.actor_label, client_ip=audit.client_ip,
                             action="EXPORT", target_type=target, subjects=subjects, detail_count=record.row_count,
                             outcome=f"PREPARED:{record.id}")
@@ -1024,12 +1050,18 @@ class ManualDashboardService:
                 audit.logger.record(actor_id=actor_id, actor_label=audit.actor_label, client_ip=audit.client_ip,
                                     action="EXPORT_FILE", target_type=str(record.id), detail_count=record.row_count,
                                     outcome=outcome)
+                # INSERT가 정상 반환돼도 트리거 등으로 결과가 누락·중복됐을 수 있다.
+                confirmed, = self._store.exports(record.id)
+                if confirmed.publication != outcome:
+                    raise PublicationUnknown()
             except Exception:
                 raise DashboardError("게시 결과를 확인할 수 없습니다. 재출력 전에 관리자에게 확인해 주세요.", 503) from None
 
         def publish_committed() -> None:
             try:
                 publish()
+            except PublicationUnknown:
+                raise DashboardError("게시 결과를 확인할 수 없습니다. 재출력 전에 관리자에게 확인해 주세요.", 503) from None
             except FileExistsError:
                 finish("CONFLICT")
                 raise DashboardError("같은 이름의 파일이 있어 게시하지 않았습니다. 기존 파일을 확인해 주세요.", 409) from None

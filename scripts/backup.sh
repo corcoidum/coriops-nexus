@@ -10,7 +10,23 @@ unset PGSERVICE PGSERVICEFILE PGHOSTADDR PGOPTIONS
 export PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-10}"
 case "$PGDATABASE" in *[!A-Za-z0-9_]*|'') echo 'DB_NAME_INVALID' >&2; exit 2;; esac
 
+check_empty() {
+    [ "${CORIOPS_ALLOW_SYNTHETIC_RESTORE:-}" = 1 ] || { echo 'RESTORE_NOT_ALLOWED' >&2; exit 2; }
+    case "$PGDATABASE" in *_restore_test) ;; *) echo 'RESTORE_TEST_DB_REQUIRED' >&2; exit 2;; esac
+    # 새 PostgreSQL 16 DB의 사용자 스키마 덤프 목록은 비어 있다. 함수·타입·빈 스키마도 센다.
+    objects=$(pg_dump --schema-only --format=custom | pg_restore --list | awk '/^[0-9]+;/ {n++} END {print n+0}')
+    clean=$(psql -XAtq -v ON_ERROR_STOP=1 -c "SELECT to_regnamespace('public') IS NOT NULL
+        AND NOT EXISTS (SELECT FROM pg_largeobject_metadata)
+        AND NOT EXISTS (SELECT FROM pg_namespace WHERE nspname NOT IN
+            ('pg_catalog','information_schema','pg_toast','public'))")
+    [ "$objects" = 0 ] && [ "$clean" = t ] || { echo 'RESTORE_TARGET_NOT_EMPTY' >&2; exit 2; }
+}
+
 case "${1:-}" in
+  check-empty)
+    check_empty
+    echo RESTORE_TARGET_EMPTY
+    ;;
   backup)
     : "${CORIOPS_BACKUP_RECIPIENT:?공개 recipient가 필요합니다}"
     [ -d /backups ] && [ ! -L /backups ] || exit 2
@@ -24,8 +40,7 @@ case "${1:-}" in
     basename "$final"
     ;;
   restore-test)
-    [ "${CORIOPS_ALLOW_SYNTHETIC_RESTORE:-}" = 1 ] || { echo 'RESTORE_NOT_ALLOWED' >&2; exit 2; }
-    case "$PGDATABASE" in *_restore_test) ;; *) echo 'RESTORE_TEST_DB_REQUIRED' >&2; exit 2;; esac
+    check_empty
     input=${2:-}
     case "$input" in coriops_*.age) ;; *) echo 'BACKUP_NAME_INVALID' >&2; exit 2;; esac
     [ "$input" = "$(basename "$input")" ] && [ -f "/backups/$input" ] && [ ! -L "/backups/$input" ] || exit 2
@@ -33,8 +48,6 @@ case "${1:-}" in
     identity=$(readlink -f "$identity")
     case "$identity" in /keys/*.key) ;; *) exit 2;; esac
     [ -f "$identity" ] && [ ! -L "$identity" ] || exit 2
-    objects=$(psql -Atqc "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema' AND c.relkind IN ('r','p','v','m','S')")
-    [ "$objects" = 0 ] || { echo 'RESTORE_TARGET_NOT_EMPTY' >&2; exit 2; }
     # 동일한 암호문 사본의 인증을 먼저 끝낸다. 실패한 스트림으로 DB를 확정하지 않는다.
     sealed=$(mktemp /tmp/coriops-restore.XXXXXXXX)
     trap 'rm -f "$sealed"' EXIT
@@ -44,5 +57,5 @@ case "${1:-}" in
     age -d -i "$identity" "$sealed" | pg_restore --dbname="$PGDATABASE" --exit-on-error --single-transaction --no-owner --no-privileges
     echo RESTORE_OK
     ;;
-  *) echo 'USE: backup | restore-test BACKUP_NAME' >&2; exit 2;;
+  *) echo 'USE: backup | check-empty | restore-test BACKUP_NAME' >&2; exit 2;;
 esac

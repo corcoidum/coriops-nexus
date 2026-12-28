@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime
+import re
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -181,6 +182,11 @@ class ExportRecord:
     row_count: int
     actor_id: UUID | None = None  # 도입 전 이력·메모리 시연만 미상
     publication: str | None = None  # 조회용. 게시 결과는 추가 전용 접속기록에서 읽는다.
+
+    @property
+    def scope(self) -> str:
+        # 장부와 재검은 출력 날짜·시간, 종이 대장은 시간만 제외해 대조 기간은 유지한다.
+        return re.sub(r"_(?:[0-9]{8}_)?[0-9]{6}\.xlsx$", "", self.file_name)
 
     @property
     def publication_label(self) -> str:
