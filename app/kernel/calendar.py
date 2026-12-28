@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, time, timedelta
+from functools import lru_cache
 from pathlib import Path
 
 import holidays
@@ -12,6 +13,12 @@ import yaml
 
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config" / "clinic.yaml"
+
+
+@lru_cache
+def _holidays(country: str, year: int) -> frozenset[date]:
+    # 한 조회에서 같은 연도의 달력을 수천 번 만들지 않는다. 진료 요일·임시 휴진은 매번 따로 확인한다.
+    return frozenset(holidays.country_holidays(country, years=year))
 
 
 def _times(raw: dict) -> dict[int, time | None]:
@@ -43,7 +50,7 @@ class ClinicCalendar:
         # 공휴일 데이터는 패키지에 포함된 값만 사용하고 실행 중 내려받지 않는다.
         return (
             self.closing_times[day.weekday()] is not None
-            and day not in holidays.country_holidays(self.country, years=day.year)
+            and day not in _holidays(self.country, day.year)
             and day not in self.temporary_closures
         )
 
