@@ -13,7 +13,7 @@ import traceback
 
 import httpx
 
-from app.kernel.access_log import AccessLogger
+from app.kernel.access_log import AccessLogger, LOCK_KEY
 from app.kernel.auth import AuthService
 from scripts.hold_probe import Database, receipt, ref, hold, check
 from scripts.privacy_probe import sign_in
@@ -21,8 +21,9 @@ import test_auth_access_log as auth
 
 
 # 모두 별도 원의뢰로 시작한다. 확정·보류 대조군 외에는 v3, 미종결, 감사 0건이어야 한다.
-CASES = {"normal": "01", "control": "02", "pool": "03", "worker": "04", "commit": "05", "hold": "06"}
-BASELINE = True
+CASES = {"normal": "01", "control": "02", "pool": "03", "worker": "04", "commit": "05", "hold": "06",
+         "business": "07", "audit": "08", "hold_audit": "09", "unknown": "10", "expired": "11",
+         "service": "12", "session": "13"}
 
 
 @contextmanager
@@ -69,11 +70,48 @@ def returned(db, command):
         WHERE a.usename='nexus_app' AND (l.locktype='advisory' OR l.mode='RowExclusiveLock' OR NOT l.granted)""") == [(0,)]
 
 
+def guidance(result, expected, code=500):
+    assert result.status_code == code and "location" not in result.headers
+    assert result.headers["cache-control"] == "no-store"
+    assert all(t in result.text for t in ("자동 재전송", "재조회", "인계"))
+    assert "<form" not in result.text
+    labels = ["시작되지 않았습니다", "이번 제출은 저장되지 않았습니다", "미저장으로 단정할 수 없습니다"]
+    assert [i for i, label in enumerate(labels) if label in result.text] == [expected]
+
+
+def fresh(client, key, version):
+    page = client.get(f"/lab?selected_id={key}")
+    assert page.status_code == 200
+    form = page.text.split(f'<form action="/lab/cases/{key}/check"', 1)[1].split("</form>")[0]
+    assert f'name="version" value="{version}"' in form
+    return dict(csrf_token=re.search(r'name="csrf_token" value="([^"]+)"', form)[1], version=version)
+
+
+def recover(db, a, b, name, key, *, review=False):
+    path = f"/lab/cases/{key}/"
+    verify(db, name, key)
+    if review:
+        # 시작 롤백 후에는 재검토·전체 보고부터 다시 한다. 과거 버전의 종결을 재생하지 않는다.
+        assert path + "mark-critical" in a.get(f"/lab?selected_id={key}").text
+        token = auth.csrf(a)
+        assert a.post(path + "mark-critical", data=dict(
+            csrf_token=token, version=3, critical_items=["AST"])).status_code == 303
+        verify(db, name, key, 5, reviewed=1)
+        assert a.post(path + "report-critical", data=dict(
+            csrf_token=token, version=5, reported_items=["AST"])).status_code == 303
+    version = 6 if review else 3
+    form = fresh(b, key, version)
+    verify(db, name, key, version, reviewed=int(review))
+    assert b.post(path + "check", data=form).status_code == 303
+    assert path + "check" not in b.get(f"/lab?selected_id={key}").text
+    verify(db, name, key, version + 1, closed=1, reviewed=int(review))
+
+
 def race(db, a, b, command, name, key):
     mode = name if name in ("pool", "worker") else "control"
     path = f"/lab/cases/{key}/"
     mark = dict(csrf_token=auth.csrf(a), version=3, critical_items=["AST"])
-    close = dict(csrf_token=auth.csrf(b), version=3)
+    close = fresh(b, key, 3)
     before = db.business()
     times = {}
     with (auth.delayed_review_rollback(db.owner, rollback=name != "commit"),
@@ -84,24 +122,15 @@ def race(db, a, b, command, name, key):
                 times["review_wait"] = monotonic_ns()
                 load = command(mode)
                 assert (load["held"] > 0, load["reserved"] > 0) == (mode == "pool", mode == "worker")
-                second = workers.submit(b.post, path + "check", data=close)
-                if BASELINE and mode != "control":
-                    until = monotonic() + 3
-                    while True:
-                        state = command()
-                        if "pool_full" in state["times"] or state["queued"]:
-                            break
-                        assert monotonic() < until and not second.done()
-                        sleep(.005)
-                    assert (state["queued"] == 1, "pool_full" in state["times"]) == (
-                        mode == "worker", mode == "pool")
-                    times["waiting"] = monotonic_ns()
+                result = workers.submit(b.post, path + "check", data=close).result(timeout=3)
+                times["rejected"] = monotonic_ns()
+                if mode == "control":
+                    assert result.status_code == 409
                 else:
-                    result = second.result(timeout=3)
-                    times["rejected"] = monotonic_ns()
-                    assert result.status_code == (409 if mode == "control" else 503)
+                    guidance(result, 0, 503)
                 times.update(command()["times"])
-                assert times["review_wait"] < times["arrival"] < times.get("waiting", times.get("rejected"))
+                assert ("pool_full" in times) == (mode == "pool")
+                assert times["review_wait"] < times["arrival"] < times["rejected"]
                 assert not first.done()
                 verify(db, name, key)
             assert first.result(timeout=5).status_code == (303 if name == "commit" else 500)
@@ -110,25 +139,135 @@ def race(db, a, b, command, name, key):
                 verify(db, name, key, 5, reviewed=1)
             else:
                 assert db.business() == before
-            if BASELINE and mode != "control":
-                assert not second.done()
         finally:
             times["release"] = monotonic_ns()
             command("release")
-        result = second.result(timeout=5)
-        late = BASELINE and mode != "control"
-        if late:
-            assert result.status_code == 303
-            verify(db, name, key, 4, closed=1)
-        elif name == "commit":
+        if name == "commit":
             assert b.post(path + "check", data=close).status_code == 409
             verify(db, name, key, 5, reviewed=1)
         else:
             assert db.business() == before
         returned(db, command)
         times["verified"] = monotonic_ns()
-        print(name, result.status_code, "late", int(late), "us",
+        print(name, result.status_code, "late 0 us",
               {k: (v - times["review_wait"]) // 1000 for k, v in sorted(times.items(), key=lambda p: p[1])})
+    if mode != "control":
+        recover(db, a, b, name, key, review=True)
+
+
+def locked(db, a, b, command, name, key):
+    form = fresh(b, key, 3)
+    operation = "check"
+    if name == "hold_audit":
+        operation = "hold"
+        form.update(reason="CORRECTION", confirmed="1")
+    before = db.business()
+    with ThreadPoolExecutor(2) as workers, db.owner.begin() as gate:
+        if name == "business":
+            gate.exec_driver_sql("LOCK TABLE patients IN SHARE MODE")
+            wait = "relation='patients'::regclass AND mode='RowExclusiveLock'"
+        else:
+            gate.exec_driver_sql("SELECT pg_advisory_xact_lock(%s)", (LOCK_KEY,))
+            wait = f"locktype='advisory' AND objid={LOCK_KEY}"
+        start = monotonic()
+        second = workers.submit(b.post, f"/lab/cases/{key}/{operation}", data=form)
+        while not db.read(f"""SELECT 1 FROM pg_locks JOIN pg_stat_activity USING(pid)
+                WHERE usename='nexus_app' AND NOT granted AND {wait}"""):
+            assert monotonic() - start < 3 and not second.done()
+            sleep(.005)
+        assert a.get("/account/password").status_code == 200
+        result = second.result(timeout=3)
+        guidance(result, 1)
+        if operation == "hold":
+            assert "중지·보류가 걸리지 않았습니다" in result.text
+        print(name, result.status_code, "rollback_ms", round((monotonic() - start) * 1000))
+        assert db.business() == before
+    returned(db, command)
+    assert db.business() == before
+    if operation == "hold":
+        assert "회차 보류" in b.get(f"/lab?selected_id={key}").text
+        assert hold(b, key).status_code == 303
+        assert check(b, key, 4).status_code == 409
+        verify(db, name, key, 4, held=1)
+    else:
+        recover(db, a, b, name, key)
+
+
+def outcome(db, a, b, command, name, key):
+    form = fresh(b, key, 3)
+    before = db.business()
+    command(name)
+    try:
+        result = b.post(f"/lab/cases/{key}/check", data=form)
+    finally:
+        command("release")
+    returned(db, command)
+    if name == "unknown":
+        guidance(result, 2)
+        verify(db, name, key, 4, closed=1)
+        link = re.search(r'href="(/recovery/[a-f0-9]+)"', result.text)[1]
+        assert a.get(link).status_code == 410
+        redirect = b.get(link)
+        assert redirect.status_code == 303 and redirect.headers["location"] == f"/lab?selected_id={key}"
+        latest = b.get(redirect.headers["location"])
+        assert latest.status_code == 200 and latest.url.params["selected_id"] == key
+        assert "확인된 기록입니다" in latest.text
+        verify(db, name, key, 4, closed=1)
+    else:
+        guidance(result, 1)
+        assert db.business() == before
+        recover(db, a, b, name, key)
+    print(name, result.status_code, "closed 1")
+
+
+def preflight(db, a, b, command, name, key):
+    form = fresh(b, key, 3)
+    before = db.business()
+    with db.owner.begin() as gate:
+        if name == "session":
+            gate.exec_driver_sql("""SELECT s.id FROM auth_sessions s JOIN staff t ON s.staff_id=t.id
+                WHERE t.username='closer' FOR UPDATE OF s""").one()
+            result = b.post(f"/lab/cases/{key}/check", data=form)
+        else:
+            command("service")
+            try:
+                result = b.post(f"/lab/cases/{key}/hold", data=dict(form, reason="CORRECTION", confirmed="1"))
+                assert "중지·보류가 걸리지 않았습니다" in result.text
+            finally:
+                command("release")
+        guidance(result, 0, 503)
+    assert db.business() == before
+    returned(db, command)
+    if name == "service":
+        assert "회차 보류" in b.get(f"/lab?selected_id={key}").text
+        assert hold(b, key).status_code == 303
+        verify(db, name, key, 4, held=1)
+    else:
+        recover(db, a, b, name, key)
+    print(name, result.status_code, "not_started")
+
+
+def unrelated(db, b, command):
+    # 살려 둔 별도 세션의 로그인과 조회는 기존 대기 방식을 유지한다.
+    with httpx.Client(base_url=b.base_url, trust_env=False, timeout=10) as c, ThreadPoolExecutor(2) as workers:
+        for mode in ("pool", "worker"):
+            command(mode)
+            try:
+                login = workers.submit(auth.login, c, "observer")
+                view = workers.submit(b.get, "/lab")
+                until = monotonic() + 3
+                while True:
+                    state = command()
+                    if (state["queued"] == 2 if mode == "worker" else
+                            "pool_full" in state["times"] and state["borrowed"] == 2):
+                        break
+                    assert monotonic() < until and not login.done() and not view.done()
+                    sleep(.005)
+            finally:
+                command("release")
+            assert login.result().status_code == 303 and view.result().status_code == 200
+            returned(db, command)
+            print(mode, "login 303 list 200")
 
 
 def main():
@@ -138,7 +277,7 @@ def main():
     db = Database()
     assert db.read("""SELECT current_user,current_setting('transaction_read_only'),
         current_setting('server_version_num')::int/10000,(SELECT count(*) FROM staff)""") == [("nexus_backup", "on", 16, 0)]
-    for user in ("reviewer", "closer"):
+    for user in ("reviewer", "closer", "observer"):
         auth.make_staff(AuthService(db.app), user, ["ADMIN"])
     with server(8001) as (a, other), server(8000) as (b, command):
         sign_in(a, "reviewer")
@@ -153,10 +292,17 @@ def main():
                 assert hold(a, key).status_code == 303
                 assert check(b, key, 4).status_code == 409
                 verify(db, name, key, 4, held=1)
+            elif name in ("business", "audit", "hold_audit"):
+                locked(db, a, b, command, name, key)
+            elif name in ("session", "service"):
+                preflight(db, a, b, command, name, key)
+            elif name in ("unknown", "expired"):
+                outcome(db, a, b, command, name, key)
             else:
                 race(db, a, b, command, name, key)
             returned(db, other)
             returned(db, command)
+        unrelated(db, b, command)
         assert AccessLogger(db.reader).verify()["ok"]
         print("PASS", len(CASES), "HOLD_EXCEL")
 

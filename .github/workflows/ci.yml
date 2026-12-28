@@ -65,6 +65,14 @@ jobs:
       - name: 격리 PostgreSQL 16 세 장부 복원·소유권·추가 전용 트리거·외부 감사·보충 대조
         run: python scripts/verify_backup.py
 
+  lab-delay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: 격리 PG16 혈액 종결 대기·취소·복구 대조
+        run: python3 scripts/delay_rehearsal.py
+
   # 구버전의 실제 서버로 복원본의 쓰기 차단을 확인한다. 고정 커밋이 필요해 전체 이력을 받는다.
   restore-isolation:
     runs-on: ubuntu-24.04

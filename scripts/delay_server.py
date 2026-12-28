@@ -5,7 +5,8 @@ import json
 import os
 import re
 import sys
-from time import monotonic_ns
+from threading import Event
+from time import monotonic_ns, sleep
 
 import anyio
 import uvicorn
@@ -26,6 +27,23 @@ async def main():
     limiter = anyio.to_thread.current_default_thread_limiter()
     times = {}
     get = pool._pool.get
+    service = app.state.lab_service
+    check = service.check
+
+    def after_commit(*args, **kwargs):
+        check(*args, **kwargs)
+        raise ConnectionError("SYNTHETIC_AFTER_COMMIT")
+
+    def expired(*args, **kwargs):
+        # 감사까지 마친 뒤 COMMIT 직전에 합성 시한을 넘긴다.
+        audit = kwargs["on_checked"]
+
+        def slow(chart):
+            audit(chart)
+            sleep(service.wait_ms["request"] / 1000)
+
+        kwargs["on_checked"] = slow
+        return check(*args, **kwargs)
 
     def observed_get(block=True, timeout=None):
         if block and pool._pool.empty():
@@ -46,13 +64,20 @@ async def main():
         assert not task.done()
         await asyncio.sleep(.01)
     print("READY", flush=True)
-    tokens, connections = [], []
+    workers, connections = [], []
+    done = Event()
+    locked = False
 
-    def release():
+    async def release():
+        nonlocal locked
+        if locked:
+            service._lock.release()
+            locked = False
         while connections:
             connections.pop().close()
-        while tokens:
-            limiter.release_on_behalf_of(tokens.pop())
+        done.set()
+        await asyncio.gather(*workers)
+        workers.clear()
 
     try:
         while command := (await asyncio.to_thread(sys.stdin.readline)).strip():
@@ -62,18 +87,28 @@ async def main():
                     while pool.checkedout() < pool.size() + pool._max_overflow:
                         connections.append(app.state.dashboard_service.engine.connect())
                 if command == "worker":
+                    done.clear()
+                    for _ in range(limiter.total_tokens):
+                        workers.append(asyncio.create_task(anyio.to_thread.run_sync(done.wait)))
                     while limiter.available_tokens:
-                        tokens.append(object())
-                        limiter.acquire_on_behalf_of_nowait(tokens[-1])
+                        await asyncio.sleep(.001)
+            elif command == "service":
+                locked = service._lock.acquire(blocking=False)
+                assert locked
+            elif command == "expired":
+                service.check = expired
+            elif command == "unknown":
+                service.check = after_commit
             elif command == "release":
-                release()
+                service.check = check
+                await release()
             else:
                 assert command == "status"
             stats = limiter.statistics()
             print(json.dumps(dict(times=times, queued=stats.tasks_waiting, borrowed=stats.borrowed_tokens,
-                                  held=len(connections), reserved=len(tokens), used=pool.checkedout())), flush=True)
+                                  held=len(connections), reserved=len(workers), used=pool.checkedout())), flush=True)
     finally:
-        release()
+        await release()
         server.should_exit = True
         await task
 
