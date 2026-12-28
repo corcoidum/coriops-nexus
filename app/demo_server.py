@@ -1,4 +1,4 @@
-"""localhost 시연 서버. 실행 중 Python의 발신 socket API를 거부한다."""
+"""localhost 시연 서버. Python 감사 이벤트로 일부 발신 socket API를 제한한다."""
 
 import functools
 import ipaddress
@@ -46,9 +46,10 @@ def is_socketpair_loopback(address: object) -> bool:
 
 
 def block_outbound_sockets(allowed_hosts: frozenset[str] = frozenset(), allowed_port: int | None = None) -> None:
-    """수신 HTTP는 허용하고 DNS 조회·발신 연결·UDP 전송은 막는다.
+    """Python의 socket.getaddrinfo·connect·sendto·sendmsg 감사 이벤트를 거부한다.
 
-    allowed_hosts·allowed_port를 주면 그 DB 주소로 가는 TCP 연결과 이름 조회만 예외로 둔다.
+    DB 호스트·포트의 getaddrinfo와 connect, socketpair 내부 loopback 연결은 예외다.
+    모든 이름 해석 경로나 네이티브 라이브러리의 발신을 통제하는 방화벽은 아니다.
     """
     socket.socketpair = scoped_socketpair(socket.socketpair)
 
