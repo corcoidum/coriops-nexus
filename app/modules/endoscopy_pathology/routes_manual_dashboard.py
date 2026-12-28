@@ -189,21 +189,24 @@ def followup_done(request: Request, entry_id: UUID, service: Service, done_on: A
 @router.get("/ledger/excel")
 def excel_page(request: Request, service: Service, token: str = "", notice: str = ""):
     actor = require(request, "ledger.view")
-    context = service.snapshot()
     preview = None
     if token:
         require(request, "excel.import")
         preview = service.preview(token)
-        shown = [d["entry"].chart_no for d in preview["differences"]] + [m["entry"].chart_no for m in preview["missing"]]
-        audit(request, "LIST", "excel_reconcile", subjects=shown)
+        _audit_excel(request, preview)
+    context = service.snapshot()
     context.update(token=token, preview=preview, notice=NOTICES.get(notice, ""), choices=service.ledger_choices(),
                    can_import=actor.can("excel.import"), can_export=actor.can("excel.export"),
                    max_upload_mb=service.max_upload_bytes // (1024 * 1024))
     return render(request, "ledger_excel.html", context)
 
 
-@router.post("/ledger/import/preview")
-async def import_preview(request: Request, service: Service):
+def _audit_excel(request: Request, preview: dict) -> None:
+    shown = [item["entry"].chart_no for group in ("differences", "missing") for item in preview[group]]
+    audit(request, "LIST", "excel_reconcile", subjects=shown)
+
+
+async def _excel_upload(request: Request, service: Service) -> tuple[bytes, str, str, str]:
     # 크기 제한을 넘는 요청은 본문을 읽기 전에 거절한다. 파일은 메모리에서만 다룬다.
     length = request.headers.get("content-length", "")
     if not length.isdigit() or int(length) > service.max_upload_bytes + 64 * 1024:
@@ -212,13 +215,29 @@ async def import_preview(request: Request, service: Service):
     try:
         check_csrf(request, str(form.get("csrf_token", "")))
         require(request, "excel.import")
+        if any(len(form.getlist(key)) > 1 for key in ("start", "end", "ledger")):
+            raise DashboardError("장부와 날짜를 한 번씩만 입력해 주세요.", 422)
         ledger = str(form.get("ledger", ""))
         upload = form.get("ledger_file")
         if upload is None or isinstance(upload, str):
             raise DashboardError("엑셀 파일을 선택해 주세요.", 422)
-        data = await upload.read()
+        return await upload.read(), ledger, str(form.get("start", "")), str(form.get("end", ""))
     finally:
         await form.close()
+
+
+@router.post("/ledger/reconcile")
+async def reconcile(request: Request, service: Service):
+    data, ledger, start, end = await _excel_upload(request, service)
+    require(request, "ledger.view")
+    preview = service.reconcile(data, ledger, form_date(start), form_date(end))
+    _audit_excel(request, preview)
+    return render(request, "ledger_excel.html", {"preview": preview, "reconciling": True})
+
+
+@router.post("/ledger/import/preview")
+async def import_preview(request: Request, service: Service):
+    data, ledger, _, _ = await _excel_upload(request, service)
     token = service.preview_import(data, ledger)
     audit(request, "IMPORT", "excel_preview", count=service.preview(token)["new_total"], outcome="PREVIEW")
     return redirect("/ledger/excel", token=token)
