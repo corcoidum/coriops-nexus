@@ -32,6 +32,7 @@ enums:
   SydneyGrade: [NEG, POS1, POS2, POS3]
   RuleRunStatus: [SUCCEEDED, FAILED]
   RuleRunScope: [ALL, SUBJECTS]
+  CorrectionAction: [CORRECT, CANCEL, TAKEOVER, RECHECK]
   TaskPriority: [NORMAL, HIGH, URGENT]
   TaskStatus: [OPEN, DONE, DISMISSED, AUTO_RESOLVED]
 registries:
@@ -41,6 +42,26 @@ registries:
   permissions: {source: config/security.yaml, key: authentication.permissions, owner: kernel}
 classes:
   # ---------- kernel: 계정·권한·접속기록 (구현됨, app/kernel/security_db.py)
+  CorrectionEvent:
+    status: implemented
+    table: correction_events
+    layer: corrections
+    fhir: null
+    immutable: true
+    description: 원접수별 정정·취소 요청과 인수·재확인 사실. 요청 UUID와 순번을 보존하며 승인·해제하지 않는다
+    fields:
+      lab_id: {type: uuid, references: LabReceipt, nullable: true}
+      exam_id: {type: uuid, references: Exam, nullable: true}
+      source_version: {type: integer}
+      step: {type: integer}
+      action: {type: enum, enum: CorrectionAction}
+      reason: {type: string}
+      evidence: {type: string}
+      basis: {type: jsonb}
+      actor_id: {type: uuid, references: Staff}
+      actor_label: {type: string}
+    unique: [[lab_id, step], [exam_id, step]]
+    constraints: [혈액 또는 검사 중 하나만 연결, 추가 전용, 원접수 버전과 폼 완료 및 성공 감사를 함께 확정]
   FormEvent:
     status: implemented
     table: form_events

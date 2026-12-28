@@ -77,7 +77,8 @@ class FormJournal:
                     raise RuntimeError("TRANSACTION_REQUIRED")
                 db.execute(text("SELECT pg_advisory_xact_lock(7340013)"))
 
-    def begin(self, actor: UUID | None, operation: str, fields: dict[str, list[str]]) -> "Submission":
+    def begin(self, actor: UUID | None, operation: str, fields: dict[str, list[str]], *,
+              per_request: bool = False) -> "Submission":
         try:
             raw = fields["request_id"][0]
             key = UUID(raw)
@@ -85,11 +86,18 @@ class FormJournal:
                 raise ValueError
         except (KeyError, ValueError):
             raise UserError("요청 번호를 확인할 수 없습니다. 화면을 다시 열어 주세요.", 422) from None
-        self.lock()
+        if not per_request:
+            self.lock()
         if self.engine is None:
             rows = self._demo.get(key, {})
         else:
             with connection(self.engine) as db:
+                if per_request:
+                    # 같은 전송만 직렬화한다. 다른 요청의 원행 경합을 집합 잠금 뒤에 숨기지 않는다.
+                    if not db.in_transaction():
+                        raise RuntimeError("TRANSACTION_REQUIRED")
+                    db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                               {"key": "form:" + str(key)})
                 query = select(form_events).where(form_events.c.request_id == key)
                 rows = {r.phase: r for r in db.execute(query).mappings()}
         issued = rows.get("ISSUED")

@@ -399,6 +399,9 @@ def test_import_unknown_count_blocks_whole_handoff_even_after_filtering(logged, 
     view = service.snapshot()
     assert view["pickup"]["pending_cases"] == len(counts)
     assert view["pickup"]["pending_specimens"] is None
+    for entry in view["pending_entries"]:
+        label = "병 수 미상" if entry.specimen_count is None else "병 수 기록됨"
+        assert label in view["alerts"][entry.id].text
     page = client.get("/dashboard?q=T-9702").text
     assert "병 수 미상" in page and "원자료" in page and "T-9701" in page
     assert 'action="/ledger/handoff"' not in page
@@ -545,8 +548,7 @@ def test_upgrade_0008_keeps_original_review_hold_and_audit(logged):
             return [db.exec_driver_sql(f"SELECT to_jsonb(t) FROM {table} t ORDER BY id").all()
                     for table in ("patients", "lab_orders", "lab_cases", "lab_holds", "access_logs")]
 
-    # 초기화된 합성 시험 DB에서만 1A 시점의 회차를 구성한다.
-    command.downgrade(config, "0008_lab_holds")
+    # 최신 앱은 0010을 요구한다. 폼 없이 1A 행을 준비하고 0008에서 원본을 다시 읽는다.
     try:
         key = uuid4()
         fixtures.source_order(service.engine, key)
@@ -556,7 +558,10 @@ def test_upgrade_0008_keeps_original_review_hold_and_audit(logged):
         path = f"/lab/cases/{key}/"
         assert send(client, path + "mark-critical", dict(version=2, critical_items=["AST"])).status_code == 303
         assert send(client, path + "hold", dict(version=3, reason="CORRECTION", confirmed="1")).status_code == 303
+        original = rows()
+        command.downgrade(config, "0008_lab_holds")
         before = rows()
+        assert before == original
         assert before[2][0][0]["review_history"] and len(before[3]) == 1
         with pytest.raises(DBAPIError, match="LAB_HOLDS_EXIST"):
             command.downgrade(config, "0007_lab_safety")
@@ -566,7 +571,7 @@ def test_upgrade_0008_keeps_original_review_hold_and_audit(logged):
     assert lab.alert_counts() == dict(critical=1, holds=1, unreported_reviews=0, other_reviews=0)
     with service.engine.connect() as db:
         assert db.exec_driver_sql("SELECT count(*) FROM form_events").scalar_one() == 0
-        assert db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0009_form_events"
+        assert db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0010_corrections"
 
 
 def test_repeat_without_number_keeps_13_columns_and_blank_signatures(logged):

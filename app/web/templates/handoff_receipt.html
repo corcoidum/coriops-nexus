@@ -3,7 +3,11 @@
 {% block content %}
 <section class="panel detail-body">
   <h1>인계 완료 기록</h1>
-  <p>{{ record.handed_at.astimezone(kst).strftime('%Y.%m.%d %H:%M') }} · {{ record.case_count }}건 {{ record.specimen_count }}병</p>
+  <p>당시 인계 합계 · {{ record.handed_at.astimezone(kst).strftime('%Y.%m.%d %H:%M') }} · {{ record.case_count }}건 {{ record.specimen_count }}병</p>
+  <p>현재 연결 원자료 · {{ source.cases }}건 · {% if source.unknown %}병 수 미상 {{ source.unknown }}건 (전체 합계 미확정){% else %}{{ source.count }}병{% endif %}</p>
+  {% if source.unknown or source.count != record.specimen_count or source.cases != record.case_count %}
+  <p role="alert">당시 합계를 원자료의 병 수로 사용할 수 없습니다. 인계표와 실물을 대조하세요. 과거 합계는 변경하지 않았습니다.</p>
+  {% endif %}
   <p>이 요청으로 처음 기록한 인계입니다. 이후 접수한 검체는 포함되지 않습니다.</p>
   <a class="button primary" href="/dashboard?stage=RESULT_PENDING">결과 대기 목록</a>
   <a class="button secondary" href="/dashboard">조직검체 장부</a>

@@ -17,8 +17,9 @@ CHILDREN = "specimens, exam_results, doctor_reviews, followups"
 LEGACY_TABLES = f"alembic_version, staff_roles, {LEGACY_APPEND}, {INSERT}, {EDIT}, {CHILDREN}"
 LAB_TABLES = f"{LEGACY_TABLES}, lab_orders"
 HOLD_TABLES = f"{LAB_TABLES}, lab_holds"
-APPEND = f"{LEGACY_APPEND}, lab_holds, form_events"
-TABLES = f"{HOLD_TABLES}, form_events"
+APPEND = f"{LEGACY_APPEND}, lab_holds, form_events, correction_events"
+FORM_TABLES = f"{HOLD_TABLES}, form_events"
+TABLES = f"{FORM_TABLES}, correction_events"
 
 
 def roles(db: Connection) -> None:
@@ -70,7 +71,7 @@ def prepare(db: Connection) -> None:
         version = db.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
         expected = {"0005_lab_cases": LEGACY_TABLES, "0006_export_actor": LEGACY_TABLES,
                     "0007_lab_safety": LAB_TABLES, "0008_lab_holds": HOLD_TABLES,
-                    "0009_form_events": TABLES}.get(version)
+                    "0009_form_events": FORM_TABLES, "0010_corrections": TABLES}.get(version)
         if not expected or actual != set(expected.split(", ")):
             raise ValueError("UNSUPPORTED_LEDGER_SCHEMA")
     _configure_owners(db, database, actual)

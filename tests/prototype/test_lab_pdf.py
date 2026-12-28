@@ -122,9 +122,18 @@ def test_preview_is_session_bound_expires_and_checks_staff_confirmation(setup):
     with pytest.raises(UserError):
         with assist.confirmed(token, actor, False, False):
             pass
+    with pytest.raises(UserError) as error:
+        with assist.confirmed(token, replace(actor, csrf_token="another-session"), True, False):
+            pytest.fail("다른 세션으로 확정")
+    assert error.value.status_code == 404
+    other = assist.create(actor, case_id, pdf_bytes())
     clock.moment += timedelta(minutes=16)
     with pytest.raises(UserError) as error:
-        assist.get(token, actor)
+        assist.get(other, actor)
+    assert error.value.status_code == 410
+    with pytest.raises(UserError) as error:
+        with assist.confirmed(token, actor, True, False):
+            pytest.fail("만료된 미리보기로 확정")
     assert error.value.status_code == 410
 
 

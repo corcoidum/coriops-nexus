@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import date
 from threading import RLock
@@ -78,6 +78,17 @@ class LabDashboardService:
         with self._lock:
             with self._store.transaction():
                 yield
+
+    @contextmanager
+    def result_transaction(self, case_id: UUID):
+        """번호 연결·수기·PDF 결과도 1A 종결처럼 원행을 먼저 선점한다."""
+        with ExitStack() as locks, self._store.transaction() if self.persistent else self.transaction():
+            if self.persistent:
+                case = self._store.lock_for_check(case_id)
+                if case.record.received:
+                    raise UserError("이미 결과가 입력됐습니다. 다시 조회해 주세요.", 409)
+                locks.enter_context(self._lock)  # 원회차 선점 후 기존 감사·커밋까지의 직렬화도 유지한다.
+            yield
 
     def now(self):
         return self._clock.now()
@@ -153,7 +164,7 @@ class LabDashboardService:
             cases = [case for case in self._store.cases()
                      if case.record.received_date and start <= case.record.received_date <= end]
             cases.sort(key=lambda case: (case.record.received_date, case.record.chart_no, str(case.id)))
-            rows = [{"id": case.id, "held": bool(case.hold), "values": self._policy.row_values(
+            rows = [{"id": case.id, "held": case.stopped, "values": self._policy.row_values(
                 replace(case.record, patient_name=case.display_name))} for case in cases]
             return {"today": today, "start": start, "end": end, "rows": rows, "cases": cases,
                     "headers": self._policy.headers, "paper_title": self._policy.title, "lab_persistent": self.persistent}
@@ -220,12 +231,21 @@ class LabDashboardService:
         with self._lock:
             case = self._get(case_id)
             self._version(case, version)
+            self._check_intake_stop(case)
             if case.record.report_ref or case.stage != "RESULT_PENDING":
                 raise UserError("이미 대조했거나 결과가 있는 접수입니다. 다시 조회해 주세요.", 409)
             self._match_order(case_id, case.record, ref.strip())
             self._save(case, replace(case, record=replace(case.record, report_ref=ref.strip())))
 
+    @staticmethod
+    def _check_intake_stop(case: LabCase) -> None:
+        if case.correction_pending:
+            raise UserError("정정·취소 미결입니다. 번호 연결과 결과 입력을 중지하세요.", 409)
+        if case.order_state == "MISMATCH":
+            raise UserError("원의뢰와 일치하지 않습니다. 입력을 중지하고 정정 미결에서 대조하세요.", 422)
+
     def validate_result(self, case: LabCase, ref: str, reported: date | None) -> None:
+        self._check_intake_stop(case)
         if case.stage != "RESULT_PENDING":
             raise UserError("이미 결과가 입력됐습니다. 새로 고친 뒤 확인해 주세요.", 409)
         if ref and ref != case.record.report_ref and any(c.record.report_ref == ref for c in self._store.cases()):
@@ -377,7 +397,7 @@ class LabDashboardService:
         with self._store.transaction() if self.persistent else self.transaction():
             case = self._store.lock_for_check(case_id) if self.persistent else self._get(case_id)
             self._version(case, version)
-            if case.hold:
+            if case.hold or case.correction_pending or case.order_state == "MISMATCH":
                 raise UserError("회차 보류 중입니다. 종결하지 말고 담당자와 원본을 대조하세요.", 409)
             if case.stage != "CHECK_PENDING":
                 raise UserError("위급 여부 검토와 필요한 원장 보고를 마친 확인 대기 항목만 종결할 수 있습니다.")

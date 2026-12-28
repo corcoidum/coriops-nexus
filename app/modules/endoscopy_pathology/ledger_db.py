@@ -14,6 +14,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PgUUID, insert as pg_insert
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import DBAPIError
 
 from app.kernel.security_db import access_logs, staff
 from app.kernel.patients import PatientConflict, ensure_patient, patients
@@ -261,9 +262,12 @@ def _save_children(connection, entry: LedgerEntry, parts) -> None:
 
 
 def _entries_query():
+    from app.modules.corrections.log import events
+
+    pending = select(events.c.id).where(events.c.exam_id == exams.c.id).exists()
     e, s, r, d, f = exams.c, specimens.c, exam_results.c, doctor_reviews.c, followups.c
     return (
-        select(e.id, e.version, e.kind, e.source, e.patient_id, patients.c.chart_no, patients.c.name.label("patient_name"), e.sex,
+        select(e.id, pending.label("correction_pending"), e.version, e.kind, e.source, e.patient_id, patients.c.chart_no, patients.c.name.label("patient_name"), e.sex,
                e.age, e.exam_date, e.procedure_type, s.specimen_count, s.site, e.report_ref, s.registered_by,
                s.handed_by, s.received_by, s.handoff_id, s.entrusted_on, r.reported_on, r.findings, r.sydney,
                r.result_code, r.review_codes, d.decided_at, d.decided_by, f.due_on.label("followup_due"),
@@ -302,6 +306,16 @@ class PostgresStore:
     def entries(self) -> list[LedgerEntry]:
         with database_connection(self._engine) as connection:
             return [_from_row(row) for row in connection.execute(_entries_query())]
+
+    def lock_entries(self, ids: Iterable[UUID]) -> None:
+        query = select(exams.c.id).where(exams.c.id.in_(ids)).with_for_update(nowait=True)
+        with database_connection(self._engine) as connection:
+            try:
+                connection.execute(query).all()
+            except DBAPIError as error:
+                if getattr(error.orig, "sqlstate", None) != "55P03":
+                    raise
+                raise ConcurrentUpdate() from None
 
     def handoffs(self) -> list[Handoff]:
         columns = [handoffs.c[name] for name in ("id", "handed_at", "registered_by", "handed_by",

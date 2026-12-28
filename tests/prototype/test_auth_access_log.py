@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import date, timedelta
 from io import BytesIO
 from itertools import permutations
@@ -40,7 +41,7 @@ from ledger_helpers import request_fields, FixedClock, biopsy_row, period_book, 
 
 ROOT = Path(__file__).resolve().parents[2]
 PASSWORD = "합성-비밀번호-0001"
-ALL_TABLES = ("form_events", "lab_holds", "lab_orders", "tasks", "rule_runs", "rules", "access_log_reviews", "access_logs", "auth_sessions", "permission_history", "staff_roles", "staff",
+ALL_TABLES = ("correction_events", "form_events", "lab_holds", "lab_orders", "tasks", "rule_runs", "rules", "access_log_reviews", "access_logs", "auth_sessions", "permission_history", "staff_roles", "staff",
               "followups", "doctor_reviews", "exam_results", "specimens", "exams", "patients", "ledger_exports",
               "ledger_import_batches", "ledger_handoffs")
 
@@ -59,7 +60,7 @@ def engine():
     # 다음 모듈의 빈 DB 이관 시험에 합성 보류가 넘어가지 않도록 전용 시험 DB에서만 정리한다.
     with engine.begin() as connection:
         connection.execute(text("SET LOCAL session_replication_role = replica"))
-        connection.execute(text("TRUNCATE form_events, lab_holds"))
+        connection.execute(text("TRUNCATE correction_events, form_events, lab_holds"))
     engine.dispose()
 
 
@@ -1086,7 +1087,6 @@ def test_lab_serializes_result_through_audit_and_commit(request, clock, persiste
 
 
 def test_lab_optimistic_updates_do_not_overwrite_concurrent_change(parts, clock):
-    from dataclasses import replace
     app, _, _, service = parts
     lab = app.state.lab_service
     case_id = lab.register(chart_no="T-L0101", patient_name="테스트혈액", received_date=date(2026, 11, 5),
@@ -1982,7 +1982,8 @@ def test_lab_0006_preserves_unverified_checked_and_critical_rows(parts, clock):
         assert rows == old and db.exec_driver_sql("SELECT count(*) FROM lab_orders").scalar_one() == 0
     assert logger.verify() == before and before["ok"]
     lab = LabDashboardService(clock=clock, store=PostgresLabStore(service.engine))
-    assert lab.case(first.id).stage == "REVIEW_PENDING" and lab.case(first.id).checked_by == "oldlab"
+    assert lab.case(first.id).stage == "HOLD" and lab.case(first.id).checked_by == "oldlab"
+    assert lab.case(first.id).missing_review_basis and lab.case(second).missing_review_basis
     assert lab.case(second).stage == "CRITICAL_PENDING" and not lab.case(second).reviewed
     with client_for(app) as client:
         login(client, "oldlab")
@@ -2050,7 +2051,9 @@ def test_lab_wrong_source_cannot_bind_later(parts, mismatch):
         source_order(service.engine, receipt, **mismatch)
         assert client.post(f"/lab/cases/{receipt}/bind-order", data={
             "csrf_token": token, "version": 1, "report_ref": "TEST-LAB-0101"}).status_code == 422
-        assert app.state.lab_service.case(receipt) == original
+        current = app.state.lab_service.case(receipt)
+        assert original.order_state == "ABSENT" and current == replace(original, order_state="MISMATCH")
+        assert current.stage == "HOLD"
         assert not any(row.target_type == "lab_order" for row in logs(service.engine))
 
 
@@ -2357,7 +2360,8 @@ def test_lab_unreported_alert_survives_interrupted_review_and_shift(parts, clock
 
 @contextmanager
 def delayed_review_rollback(other, target="lab_review_start", rollback=True):
-    assert target in {"lab_review_start", "lab_hold", "lab_critical_mark"}
+    assert target in {"lab_review_start", "lab_hold", "lab_critical_mark", "correction_correct",
+                      "ledger_handoff", "ledger_result", "lab_result", "lab_order"}
     fault = "RAISE EXCEPTION 'SYNTHETIC_START_FAILURE';" if rollback else ""
     with other.begin() as db:
         db.exec_driver_sql(f"""

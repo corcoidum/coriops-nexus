@@ -4,6 +4,7 @@
 목록은 LIST(이름 가림), 상세는 VIEW(전체 이름), 변경은 CREATE/UPDATE로 차트번호마다 한 행씩 기록한다.
 """
 
+from contextlib import contextmanager
 from typing import Annotated
 from urllib.parse import urlencode
 from uuid import UUID, uuid4
@@ -13,7 +14,7 @@ from fastapi.responses import RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from app.kernel.form_requests import conflict, digest, submitted_fields
-from app.kernel.web import audit, check_csrf, client_ip, render, require
+from app.kernel.web import UserError, audit, current_actor, check_csrf, client_ip, render, require
 
 from .excel_io import PAPER_FORMS
 from .ledger_model import KINDS, KST, PROCEDURE_LABELS, STAGE_LABELS
@@ -62,6 +63,27 @@ def case_redirect(service: ManualDashboardService, entry_id: UUID, stage: str, k
                     selected_id=entry_id if keep else None)
 
 
+@contextmanager
+def edit_case(request: Request, service: ManualDashboardService, entry_id: UUID):
+    try:
+        with service.edit_transaction([entry_id]):
+            yield
+        return
+    except UserError as error:
+        if error.status_code not in (409, 500):
+            raise
+        failure = error
+    except Exception:
+        failure = DashboardError("저장 여부를 확인할 수 없습니다.", 500)
+    # 쓰기 종료 뒤 서버의 원접수로만 복귀한다. 제출된 종류·검색 조건·이동 주소를 쓰지 않는다.
+    if current_actor(request).can("ledger.view"):
+        try:
+            request.state.entry_path = f"{service.ledger_path_of(entry_id)}?selected_id={entry_id}"
+        except Exception:
+            pass
+    raise failure from None
+
+
 def _export_forms(context: dict, actor, service: ManualDashboardService) -> None:
     context["can_export"] = actor.can("excel.export")
     if not context["can_export"]:
@@ -89,7 +111,7 @@ def ledger_page(request: Request, service: ManualDashboardService, ledger: str, 
     if new and actor.can("ledger.register"):
         context["intake_request"] = forms.issue(actor.staff_id, new_kind or "BIOPSY")
     if ledger == "tissue" and actor.can("ledger.handoff") and context["pending_entries"]:
-        if context["pickup"]["pending_specimens"] is None:
+        if context["pickup"]["pending_specimens"] is None or context["pickup"]["stopped"]:
             context["handoff_blocked"] = True
         else:
             targets = service.handoff_targets(context["pending_entries"])
@@ -175,8 +197,10 @@ def handoff(request: Request, service: Service, fields: Annotated[dict, Depends(
     actor = require(request, "ledger.handoff")
     if ledger != "tissue":
         raise DashboardError("조직검체 장부에서만 인계할 수 있습니다.", 422)
-    with service.transaction():
-        submission = request.app.state.forms.begin(actor.staff_id, "HANDOFF", fields)
+    def handoff_form():
+        return request.app.state.forms.begin(actor.staff_id, "HANDOFF", fields, per_request=True)
+
+    with service.edit_transaction(handoff_form=handoff_form) as submission:
         if (fields.get("target_digest") != [digest(submission.targets)] or
                 set(fields) - {"registered_by", "handed_by", "receiver_name", "confirmed_count",
                                "ledger", "request_id", "target_digest"}):
@@ -199,7 +223,9 @@ def handoff_receipt(request: Request, service: Service, handoff_id: UUID):
     if not request.app.state.forms.owns_result(actor.staff_id, "HANDOFF", handoff_id):
         raise conflict()
     record = service.handoff_receipt(handoff_id)
-    return render(request, "handoff_receipt.html", {"record": record, "kst": KST})
+    return render(request, "handoff_receipt.html", {
+        "record": record, "source": service.handoff_source(handoff_id), "kst": KST,
+    })
 
 
 @router.post("/ledger/cases/{entry_id}/receive", dependencies=[Csrf])
@@ -208,7 +234,7 @@ def receive(request: Request, entry_id: UUID, service: Service, report_ref: Anno
             sydney_notation: Annotated[str, Form()] = "",
             return_stage: ReturnStage = "", return_kind: ReturnKind = ""):
     require(request, "ledger.result")
-    with service.transaction():
+    with edit_case(request, service, entry_id):
         service.receive(entry_id, report_ref, result_notation, site_summary, sydney_notation)
         audit(request, "UPDATE", "ledger_result", subjects=[service.subject_of(entry_id)])
         return case_redirect(service, entry_id, return_stage, return_kind)
@@ -219,7 +245,7 @@ def decide(request: Request, entry_id: UUID, service: Service, mode: Annotated[s
            due_date: Annotated[str, Form()] = "", reason: Annotated[str, Form()] = "",
            return_stage: ReturnStage = "", return_kind: ReturnKind = ""):
     actor = require(request, "ledger.decide")
-    with service.transaction():
+    with edit_case(request, service, entry_id):
         service.decide(entry_id, mode, form_date(due_date), reason, actor=actor.label)
         audit(request, "UPDATE", "ledger_decision", subjects=[service.subject_of(entry_id)])
         return case_redirect(service, entry_id, return_stage, return_kind)
@@ -229,7 +255,7 @@ def decide(request: Request, entry_id: UUID, service: Service, mode: Annotated[s
 def bulk_decide(request: Request, service: Service, entry_ids: Annotated[list[UUID], Form()] = (),
                 reason: Annotated[str, Form()] = "", ledger: Annotated[str, Form()] = "tissue"):
     actor = require(request, "ledger.decide")
-    with service.transaction():
+    with service.edit_transaction(entry_ids):
         count = service.bulk_not_required(list(entry_ids), reason, actor=actor.label)
         audit(request, "UPDATE", "ledger_decision_bulk", subjects=service.subjects_of(list(entry_ids)), count=count)
         return redirect(service.ledger_path(ledger), stage="DOCTOR_PENDING", notice="bulk")
@@ -239,7 +265,7 @@ def bulk_decide(request: Request, service: Service, entry_ids: Annotated[list[UU
 def followup_done(request: Request, entry_id: UUID, service: Service, done_on: Annotated[str, Form()] = "",
                   return_stage: ReturnStage = "", return_kind: ReturnKind = ""):
     actor = require(request, "ledger.followup")
-    with service.transaction():
+    with edit_case(request, service, entry_id):
         service.complete_followup(entry_id, form_date(done_on), actor=actor.label)
         audit(request, "UPDATE", "ledger_followup", subjects=[service.subject_of(entry_id)])
         return case_redirect(service, entry_id, return_stage, return_kind)

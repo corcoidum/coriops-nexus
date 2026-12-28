@@ -7,7 +7,7 @@ import pytest
 
 from app.modules.endoscopy_pathology.ledger_db import MemoryStore
 from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
-from scripts.backup_check import ORIGINAL, check_handoffs, check_owners, check_rows, check_triggers
+from scripts.backup_check import ORIGINAL, check_corrections, check_handoffs, check_owners, check_rows, check_triggers
 from scripts.prepare_db import TABLES
 from scripts.backup_recovery import (
     RecoveryClock, can_resume, check_supplement_audit, confirm_supplement, coverage_holds, rehearse_cutover, review_clo,
@@ -16,7 +16,19 @@ from scripts import backup_recovery, backup_recovery_trials, role_smoke
 from ledger_helpers import period_book
 
 
-@pytest.mark.parametrize("index", [0, 2, 4, 6, 7, 8, 9, 10, 11])
+@pytest.mark.parametrize("index", range(3))
+def test_correction_history_missing_or_wrong_actor(index):
+    rows = [(1, 1, "CANCEL", "REGISTER", "lab-review"), (2, 2, "TAKEOVER", "STOP", "lab-report"),
+            (3, 3, "RECHECK", "ORDER", "lab-report")]
+    check_corrections(rows)
+    with pytest.raises(ValueError, match="CORRECTION_HISTORY_MISMATCH"):
+        check_corrections(rows[:index] + rows[index + 1:])
+    rows[index] = (*rows[index][:-1], "other")
+    with pytest.raises(ValueError, match="CORRECTION_HISTORY_MISMATCH"):
+        check_corrections(rows)
+
+
+@pytest.mark.parametrize("index", [0, 2, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14])
 def test_same_omission_in_both_copies_still_fails(index):
     before = ORIGINAL[:index] + ORIGINAL[index + 1:]
     restored = tuple(reversed(before))
@@ -36,10 +48,10 @@ def test_same_wrong_owner_in_both_copies_is_not_accepted(changed):
         check_owners(wrong)
 
 
-@pytest.mark.parametrize("index", range(14))
+@pytest.mark.parametrize("index", range(16))
 @pytest.mark.parametrize("column, wrong", [(None, None), (2, 19), (3, "D"), (3, "R"), (4, False), (5, False)])
 def test_append_only_trigger_missing_wrong_definition_disabled_or_wrong_function(index, column, wrong):
-    tables = ("access_logs", "access_log_reviews", "permission_history", "ledger_exports", "lab_orders", "lab_holds", "form_events")
+    tables = ("access_logs", "access_log_reviews", "permission_history", "ledger_exports", "lab_orders", "lab_holds", "form_events", "correction_events")
     rows = [(table, f"{table}_{suffix}", flags, "O", True, True) for table in tables
             for suffix, flags in (("no_update", 27), ("no_truncate", 34))]
     check_triggers(rows)
@@ -242,8 +254,64 @@ def test_missing_hold_evidence_is_not_accepted(chart, key):
     from scripts.backup_lab_check import check_receipt, expected
 
     row, audit = expected(chart)
-    assert expected(chart, closed=True) == (row, audit)
+    later, later_audit = expected(chart, closed=True)
+    if chart == "T-3106":
+        assert later[key] == row[key] and row["stage"] == "CRITICAL_PENDING" and later["stage"] == "HOLD"
+        assert row["correction_pending"] and later["correction_pending"] and later_audit[:-1] == audit
+    else:
+        assert (later, later_audit) == (row, audit)
     with pytest.raises(ValueError, match="LAB_REVIEW_MISMATCH"):
         check_receipt(chart, {**row, key: None}, audit)
     with pytest.raises(ValueError, match="LAB_AUDIT_MISMATCH"):
         check_receipt(chart, row, audit[:-1])
+
+
+def test_correction_register_rejects_swapped_and_extra_rows():
+    from scripts.backup_corrections import expected_rows, negative_controls, verify_rows
+
+    rows = expected_rows()
+    assert verify_rows(list(reversed(rows))) == 7
+    assert negative_controls(rows) == 10
+    for index in range(len(rows)):
+        with pytest.raises(ValueError, match="CORRECTION_KEY_MISMATCH"):
+            verify_rows(rows[:index] + rows[index + 1:])
+        with pytest.raises(ValueError, match="CORRECTION_KEY_MISMATCH"):
+            verify_rows(rows + [rows[index]])
+
+
+@pytest.mark.parametrize("chart, version, stage, starts", [
+    ("T-3107", 6, "CRITICAL_PENDING", 1),
+    ("T-3108", 8, "REVIEW_PENDING", 2),
+    ("T-3109", 7, "CRITICAL_PENDING", 2),
+])
+def test_held_interrupted_register(chart, version, stage, starts):
+    from scripts.backup_lab_check import check_receipt, expected
+
+    row, audit = expected(chart)
+    assert row["version"] == version and row["stage"] == stage
+    assert row["reviewed_at"] is row["critical_reported_at"] is None
+    assert sum(e["action"] == "REVIEW_STARTED" for e in row["review_history"]) == starts
+    for change in ({"stage": "HOLD"}, {"correction_pending": False}, {"hold_version": None}):
+        with pytest.raises(ValueError, match="LAB_REVIEW_MISMATCH"):
+            check_receipt(chart, {**row, **change}, audit)
+    for confirmed, closed in ((True, False), (False, True)):
+        after, logs = expected(chart, closed, resumed=confirmed)
+        assert after["version"] == version + (2 if closed else 1)
+        assert after["stage"] == ("HOLD" if closed else "CRITICAL_PENDING")
+        assert after["correction_pending"] and after["hold_version"] == row["hold_version"]
+        assert after["review_history"][:len(row["review_history"])] == row["review_history"]
+        assert logs[:len(audit)] == audit
+
+
+def test_boolean_is_not_integer_evidence():
+    from scripts.backup_corrections import expected_rows, verify_rows
+    from scripts.backup_lab_check import check_receipt, expected
+
+    rows = expected_rows()
+    rows[0][4][2] = False
+    with pytest.raises(ValueError, match="CORRECTION_DATA_MISMATCH"):
+        verify_rows(rows)
+    row, audit = expected("T-3107")
+    row["items"][1]["critical"] = 1
+    with pytest.raises(ValueError, match="LAB_REVIEW_MISMATCH"):
+        check_receipt("T-3107", row, audit)

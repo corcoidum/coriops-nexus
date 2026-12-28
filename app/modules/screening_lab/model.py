@@ -49,6 +49,20 @@ class LabCase:
     reviewed_by: str | None = None
     review_history: tuple[dict, ...] = ()
     hold: LabHold | None = None
+    # 원의뢰·추가 전용 이력과 같은 조회에서 읽는다. 원접수의 저장 필드가 아니다.
+    order_state: str = "UNKNOWN"
+    correction_pending: bool = False
+
+    @property
+    def missing_review_basis(self) -> bool:
+        return bool(self.record.received and not self.reviewed and not self.review_in_progress
+                    and (self.checked_at or self.critical_marked_at or self.critical_reported_at
+                         or self.order_state == "ABSENT"))
+
+    @property
+    def stopped(self) -> bool:
+        return bool(self.hold or self.correction_pending or self.order_state == "MISMATCH"
+                    or (self.checked_at and not self.reviewed))
 
     @property
     def critical_names(self) -> tuple[str, ...]:
@@ -100,7 +114,7 @@ class LabCase:
     @property
     def stage(self) -> str:
         if not self.record.received:
-            return "RESULT_PENDING"
+            return "HOLD" if self.stopped else "RESULT_PENDING"
         if self.review_in_progress:
             if self.critical and not self.reported_before_review:
                 return "CRITICAL_PENDING"
@@ -109,11 +123,11 @@ class LabCase:
             # 이전 미보고 알림을 이관 때문에 숨기지 않는다.
             if self.critical and not self.critical_reported_at:
                 return "CRITICAL_PENDING"
-            return "REVIEW_PENDING"
+            return "HOLD" if self.checked_at else "REVIEW_PENDING"
         if self.critical and not self.reported:
             return "CRITICAL_PENDING"
         # 보류는 기존 재검토·미보고 경고와 공존한다. 최종 확인 근거로는 쓸 수 없다.
-        if self.hold:
+        if self.stopped:
             return "HOLD"
         return "CHECK_PENDING" if self.checked_at is None else "DONE"
 

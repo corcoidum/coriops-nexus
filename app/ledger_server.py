@@ -26,9 +26,11 @@ def check_runtime() -> None:
                     SELECT FROM pg_tables WHERE schemaname='public' AND
                       (tableowner <> 'nexus_migrator' OR has_table_privilege(
                          'public.' || quote_ident(tablename), 'TRUNCATE,TRIGGER,REFERENCES')
-                       OR (tablename IN ('access_logs','permission_history','access_log_reviews','ledger_exports','lab_holds','form_events')
+                       OR (tablename IN ('access_logs','permission_history','access_log_reviews','ledger_exports','lab_holds','form_events','correction_events')
                            AND has_table_privilege('public.' || quote_ident(tablename), 'UPDATE,DELETE'))))
-                  AND (SELECT version_num FROM public.alembic_version) = '0009_form_events'
+                  AND (SELECT version_num FROM public.alembic_version) = '0010_corrections'
+                  AND has_table_privilege(to_regclass('public.correction_events'), 'SELECT')
+                  AND has_table_privilege(to_regclass('public.correction_events'), 'INSERT')
                   AND has_table_privilege(to_regclass('public.form_events'), 'SELECT')
                   AND has_table_privilege(to_regclass('public.form_events'), 'INSERT')
                   AND has_table_privilege(to_regclass('public.lab_holds'), 'SELECT')

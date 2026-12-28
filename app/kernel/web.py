@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import secrets
+from uuid import UUID
 
 from fastapi import Request
 
@@ -42,7 +43,8 @@ def client_ip(request: Request) -> str:
 
 
 def audit(request: Request, action: str, target_type: str, subjects: list[str] | None = None,
-          count: int | None = None, outcome: str = "OK", actor: Actor | None = None) -> None:
+          count: int | None = None, outcome: str = "OK", actor: Actor | None = None,
+          event_id: UUID | None = None) -> None:
     """DB 모드에서만 접속기록을 남긴다. 기록 실패는 예외로 올려 응답을 막는다."""
     logger = request.app.state.access_log
     if logger is None:
@@ -50,7 +52,7 @@ def audit(request: Request, action: str, target_type: str, subjects: list[str] |
     actor = actor or getattr(request.state, "actor", None)
     logger.record(actor_id=actor.staff_id if actor else None, actor_label=actor.label if actor else "anonymous",
                   client_ip=client_ip(request), action=action, target_type=target_type, subjects=subjects,
-                  detail_count=count, outcome=outcome)
+                  detail_count=count, outcome=outcome, event_id=event_id)
 
 
 def require(request: Request, permission: str) -> Actor:

@@ -52,7 +52,7 @@ def commit(request: Request, service: Service, token: str, acknowledged: Annotat
     assist = request.app.state.pdf_assist
     with (case_action(request, service, actor, preview_token=token),
           assist.confirmed(token, actor, acknowledged == "1", no_flagged == "1") as preview):
-        with service.transaction():
+        with service.result_transaction(preview.case_id):
             parsed = preview.parsed
             service.enter_result(preview.case_id, report_ref=parsed.identity["report_ref"],
                                  report_date=parsed.report_date, rows=list(parsed.rows),

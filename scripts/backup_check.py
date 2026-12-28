@@ -12,12 +12,13 @@ from app.modules.endoscopy_pathology.ledger_db import PostgresStore
 from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
 from app.modules.screening_lab.dashboard import LabDashboardService
 from app.modules.screening_lab.store import PostgresLabStore
-from scripts.backup_lab_check import check_lab_app, check_lab_sql
+from scripts.backup_corrections import negative_controls, read_rows, verify_rows
+from scripts.backup_lab_check import RECEIPTS, REVIEW_STAGE_SQL, check_lab_app, check_lab_sql
 from scripts.backup_seed import FixedClock
 from scripts.prepare_db import TABLES
 
 
-PROTECTED_TABLES = ("access_logs", "access_log_reviews", "permission_history", "ledger_exports", "lab_orders", "lab_holds", "form_events")
+PROTECTED_TABLES = ("access_logs", "access_log_reviews", "permission_history", "ledger_exports", "lab_orders", "lab_holds", "form_events", "correction_events")
 
 
 # 접수 순서와 이월·회신을 먼저 정한 대조용 원본. seed·DB·출력 파일로부터 만들지 않는다.
@@ -27,14 +28,17 @@ ORIGINAL = (
     ("BIOPSY", "T-1002", "2026-11-05", "HANDOFF_PENDING", None, None, 1, None),
     ("CLO", "T-2001", "2026-10-31", "RESULT_PENDING", None, None, None, None),
     ("CLO", "T-2002", "2026-11-05", "CLOSED", None, "2026-11-05", None, None),
-    ("LAB", "T-3001", "2026-10-31", "RESULT_PENDING", None, None, None, ""),
+    ("LAB", "T-3001", "2026-10-31", "HOLD", None, None, None, ""),
     ("LAB", "T-BACKUP0001", "2026-11-05", "REVIEW_PENDING", None, "2026-11-05", None, "TEST-BACKUP-0001"),
     ("LAB", "T-3101", "2026-11-05", "CRITICAL_PENDING", None, "2026-11-05", None, "TEST-LAB-01"),
     ("LAB", "T-3102", "2026-11-05", "CHECK_PENDING", None, "2026-11-05", None, "TEST-LAB-02"),
     ("LAB", "T-3103", "2026-11-05", "CRITICAL_PENDING", None, "2026-11-05", None, "TEST-LAB-03"),
     ("LAB", "T-3104", "2026-11-05", "REVIEW_PENDING", None, "2026-11-05", None, "TEST-LAB-04"),
     ("LAB", "T-3105", "2026-11-05", "HOLD", None, "2026-11-05", None, "TEST-LAB-05"),
-    ("LAB", "T-3106", "2026-11-05", "HOLD", None, "2026-11-05", None, "TEST-LAB-06"),
+    ("LAB", "T-3106", "2026-11-05", "CRITICAL_PENDING", None, "2026-11-05", None, "TEST-LAB-06"),
+    ("LAB", "T-3107", "2026-11-05", "CRITICAL_PENDING", None, "2026-11-05", None, "TEST-LAB-07"),
+    ("LAB", "T-3108", "2026-11-05", "REVIEW_PENDING", None, "2026-11-05", None, "TEST-LAB-08"),
+    ("LAB", "T-3109", "2026-11-05", "CRITICAL_PENDING", None, "2026-11-05", None, "TEST-LAB-09"),
 )
 
 
@@ -49,16 +53,35 @@ def check_handoffs(rows):
         raise ValueError("HANDOFF_TOTAL_MISMATCH")
 
 
+def check_corrections(rows):
+    if list(rows) != [(1, 1, "CANCEL", "REGISTER", "lab-review"),
+                      (2, 2, "TAKEOVER", "STOP", "lab-report"),
+                      (3, 3, "RECHECK", "ORDER", "lab-report")]:
+        raise ValueError("CORRECTION_HISTORY_MISMATCH")
+
+
 def database_rows(db):
     check_lab_sql(db)
+    verify_rows(read_rows(db))
+    check_corrections(db.exec_driver_sql("""
+        SELECT e.step, e.source_version, e.action, e.evidence, s.username
+        FROM correction_events e JOIN staff s ON s.id=e.actor_id AND e.actor_label=s.username
+        JOIN lab_cases l ON l.id=e.lab_id AND l.version=4 AND NOT l.result_received AND l.items='[]'
+        JOIN patients p ON p.id=l.patient_id AND p.chart_no='T-3001'
+        WHERE e.reason='DUPLICATE' ORDER BY e.step
+    """))
     check_handoffs(db.exec_driver_sql("""
         SELECT h.case_count, h.specimen_count, count(s.exam_id), sum(s.specimen_count)
         FROM ledger_handoffs h LEFT JOIN specimens s ON s.handoff_id=h.id GROUP BY h.id
     """))
+    return ledger_rows(db)
+
+
+def ledger_rows(db):
     # 합성 사례의 단계 근거를 원표에서 직접 읽는다. 앱의 단계 함수와 공유하지 않는다.
-    return db.exec_driver_sql("""
+    return db.exec_driver_sql(f"""
         SELECT e.kind, p.chart_no, e.exam_date::text,
-          CASE WHEN e.kind='BIOPSY' AND s.handoff_id IS NULL THEN 'HANDOFF_PENDING'
+          CASE WHEN e.kind='BIOPSY' AND s.entrusted_on IS NULL THEN 'HANDOFF_PENDING'
                WHEN r.id IS NULL THEN 'RESULT_PENDING'
                WHEN e.kind='CLO' AND r.result_code='+' THEN 'CLOSED' END,
           s.entrusted_on::text, r.reported_on::text, CASE WHEN e.kind='BIOPSY' THEN s.specimen_count END, NULL
@@ -66,10 +89,13 @@ def database_rows(db):
         LEFT JOIN exam_results r ON r.exam_id=e.id
         UNION ALL
         SELECT 'LAB', p.chart_no, l.received_date::text,
-          CASE WHEN EXISTS(SELECT FROM lab_holds WHERE case_id=l.id) THEN 'HOLD'
+          CASE {REVIEW_STAGE_SQL}
+               WHEN l.reviewed_at IS NOT NULL AND l.critical_marked_at IS NOT NULL
+                    AND l.critical_reported_at IS NULL THEN 'CRITICAL_PENDING'
+               WHEN EXISTS(SELECT FROM correction_events WHERE lab_id=l.id) THEN 'HOLD'
+               WHEN EXISTS(SELECT FROM lab_holds WHERE case_id=l.id) THEN 'HOLD'
                WHEN NOT l.result_received AND l.items='[]' THEN 'RESULT_PENDING'
-               WHEN l.checked_at IS NULL AND l.review_history->-1->>'action'='REVIEW_STARTED'
-                 THEN 'REVIEW_PENDING'
+               WHEN l.checked_at IS NOT NULL THEN 'DONE'
                WHEN l.checked_at IS NULL AND l.reviewed_at IS NOT NULL AND l.critical_marked_at IS NOT NULL
                  THEN CASE WHEN l.critical_reported_at IS NULL THEN 'CRITICAL_PENDING' ELSE 'CHECK_PENDING' END
                WHEN l.checked_at IS NULL AND l.reviewed_at IS NULL AND l.reviewed_by IS NULL
@@ -213,7 +239,11 @@ def snapshot(db):
     """).all()
     if set(grants) != {(table, "nexus_backup", "SELECT", "NO") for table in tables}:
         raise ValueError("BACKUP_GRANT_MISMATCH")
-    return {"counts": dict(Counter(row[0] for row in rows)), "tables": tables, "owners": owners,
+    evidence = read_rows(db)
+    return {"correction_events_verified": verify_rows(evidence), "correction_negative_controls": negative_controls(evidence),
+            "lab_receipts_verified": sum(row[0] == "LAB" and row[1] in RECEIPTS for row in rows),
+            "critical_pending": sum(row[3] == "CRITICAL_PENDING" for row in rows),
+            "counts": dict(Counter(row[0] for row in rows)), "tables": tables, "owners": owners,
             "fk": [tuple(row) for row in foreign_keys]}
 
 

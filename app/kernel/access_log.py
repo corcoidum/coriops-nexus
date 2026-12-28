@@ -93,12 +93,18 @@ class AccessLogger:
         self.policy = policy or ReviewPolicy.load()
 
     def record(self, *, actor_id: UUID | None, actor_label: str, client_ip: str, action: str, target_type: str,
-               subjects: list[str] | None = None, detail_count: int | None = None, outcome: str = "OK") -> None:
+               subjects: list[str] | None = None, detail_count: int | None = None, outcome: str = "OK",
+               event_id: UUID | None = None) -> None:
         """정보주체마다 한 행. 기록에 실패하면 예외가 올라가 화면도 응답하지 않는다."""
         now = self._clock.now()
         if action == "EXPORT" and (not subjects or any(not _is_patient_uuid(s) for s in subjects)):
             raise ValueError("EXPORT_PATIENT_UUID_REQUIRED")
         refs = list(dict.fromkeys(s for s in (subjects or []) if s)) or [None]
+        if event_id is not None:
+            if len(refs) != 1 or not refs[0] or outcome != "OK":
+                raise ValueError("SINGLE_EVENT_REQUIRED")
+            # PK로 중복을 거부하고 기존 해시 대상인 outcome에도 같은 식별자를 남긴다.
+            outcome = f"OK:{event_id}"
         with database_transaction(self._engine) as connection:
             # 순번·직전 해시 읽기·추가를 직렬화한다.
             connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": LOCK_KEY})
@@ -111,7 +117,7 @@ class AccessLogger:
                        "client_ip": client_ip[:45], "action": action, "subject_ref": ref, "target_type": target_type,
                        "detail_count": detail_count, "outcome": outcome, "prev_hash": prev}
                 row["hash"] = prev = row_hash(row)
-                connection.execute(insert(access_logs).values(id=uuid4(), created_at=now, updated_at=now, **row))
+                connection.execute(insert(access_logs).values(id=event_id or uuid4(), created_at=now, updated_at=now, **row))
 
     def _rows(self, connection, query) -> list[LogRow]:
         columns = [access_logs.c[name] for name in LogRow.__dataclass_fields__]

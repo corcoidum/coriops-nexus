@@ -22,11 +22,22 @@ RECEIPTS = {
     "T-3103": ("3103", "TEST-LAB-03", ["AST"], 6, "CRITICAL_PENDING"),
     "T-3104": ("3104", "TEST-LAB-04", ["AST"], 5, "REVIEW_PENDING"),
     "T-3105": ("3105", "TEST-LAB-05", ["Hb"], 6, "HOLD"),
-    "T-3106": ("3106", "TEST-LAB-06", ["Hb"], 5, "HOLD"),
+    "T-3106": ("3106", "TEST-LAB-06", ["Hb"], 8, "CRITICAL_PENDING"),
+    "T-3107": ("3107", "TEST-LAB-07", ["Hb"], 6, "CRITICAL_PENDING"),
+    "T-3108": ("3108", "TEST-LAB-08", ["Hb"], 8, "REVIEW_PENDING"),
+    "T-3109": ("3109", "TEST-LAB-09", ["Hb"], 7, "CRITICAL_PENDING"),
 }
 
 
-def expected(chart, closed=False):
+# 보류 버전, 요청 번호 끝자리, 확정 전 중단된 추가 선택. 원장부 시나리오와 별도로 지정한다.
+INTERRUPTED = {
+    "T-3107": (4, 5, [["AST", "Hb"]]),
+    "T-3108": (5, 6, [["AST", "Hb"], ["AST", "Hb", "GGT"]]),
+    "T-3109": (4, 7, [["AST", "Hb"], ["AST", "Hb", "GGT"]]),
+}
+
+
+def expected(chart, closed=False, *, resumed=False):
     suffix, ref, first, version, stage = RECEIPTS[chart]
     review, report, resume = "lab-review", "lab-report", "lab-resume"
     history = []
@@ -40,7 +51,7 @@ def expected(chart, closed=False):
         audit.append((at(minute), actor, "UPDATE", target, len(items), "OK"))
 
     event("REVIEW", first, review, 2, 3)
-    if chart in ("T-3102", "T-3103", "T-3104", "T-3105", "T-3106"):
+    if chart in ("T-3102", "T-3103", "T-3104", "T-3105", "T-3106", "T-3108"):
         event("REPORT", first, report, 3, 4)
     selected, marked_at, marked_by = first, at(2), review
     if chart in ("T-3103", "T-3104"):
@@ -56,11 +67,40 @@ def expected(chart, closed=False):
     reported_by, reported_at = (report, at(3)) if chart in ("T-3102", "T-3105", "T-3106") else ("", None)
     hold_reason = {"T-3105": "LATE_REPLY", "T-3106": "CORRECTION"}.get(chart)
     checked_by, checked_at = "", None
+    hold_version = {"T-3105": 6, "T-3106": 5}.get(chart)
+    if chart in INTERRUPTED:
+        hold_reason = "CORRECTION"
+        hold_version, request_number, starts = INTERRUPTED[chart]
+        pending = not (resumed or closed)
     if hold_reason:
         if chart == "T-3105":
             checked_by, checked_at = report, at(4)
             audit.append((at(4), report, "UPDATE", "lab_check", None, "OK"))
         audit.append((at(4), review, "CREATE", "lab_hold", None, "OK"))
+        if chart == "T-3106":
+            selected, marked_at = ["AST", "Hb"], at(4)
+            event("REVIEW_STARTED", selected, review, 4, 6)
+            event("REVIEW", selected, review, 4, 7)
+            reported_by, reported_at = "", None
+            audit.append((at(5), review, "VIEW", "correction_entry", None, "OK"))
+            audit.append((at(5), review, "CREATE", "correction_correct", None,
+                          "OK:00000000-0000-4000-8000-000000000004"))
+            if closed:
+                version, stage, reported_by, reported_at = 9, "HOLD", resume, at(6)
+                event("REPORT", selected, resume, 6, version)
+        elif chart in INTERRUPTED:
+            audit.append((at(5), review, "VIEW", "correction_entry", None, "OK"))
+            audit.append((at(5), review, "CREATE", "correction_correct", None,
+                          f"OK:00000000-0000-4000-8000-00000000000{request_number}"))
+            for revision, items in enumerate(starts, hold_version + 2):
+                event("REVIEW_STARTED", items, review, 5, revision)
+            if not pending:
+                selected, marked_at, marked_by = starts[-1], at(6), resume
+                version, stage = version + 1, "CRITICAL_PENDING"
+                event("REVIEW", selected, resume, 6, version)
+            if closed:
+                version, stage, reported_by, reported_at = version + 1, "HOLD", resume, at(6)
+                event("REPORT", selected, resume, 6, version)
     elif closed:
         checked_by, checked_at = resume, at(6)
         if chart != "T-3102":
@@ -81,19 +121,57 @@ def expected(chart, closed=False):
                critical_reported_by=reported_by, critical_reported_at=reported_at, review_history=history,
                checked_by=checked_by, checked_at=checked_at, version=version, stage=stage,
                hold_reason=hold_reason, held_at=at(4) if hold_reason else None,
-               held_by=review if hold_reason else None, hold_version=version if hold_reason else None)
+               held_by=review if hold_reason else None, hold_version=hold_version,
+               correction_pending=chart == "T-3106" or chart in INTERRUPTED)
+    if chart in ("T-3108", "T-3109"):
+        row["items"].append(dict(name="GGT", value="28", flag="H", critical="GGT" in selected))
     return row, audit
 
 
-def check_receipt(chart, row, audit, closed=False):
-    wanted, actions = expected(chart, closed)
-    if row != wanted:
+def same_evidence(actual, wanted):
+    """JSON의 true/false가 Python에서 1/0과 같게 비교되는 경우도 거부한다."""
+    if type(actual) is not type(wanted):
+        return False
+    if isinstance(wanted, dict):
+        return actual.keys() == wanted.keys() and all(same_evidence(actual[k], v) for k, v in wanted.items())
+    if isinstance(wanted, (list, tuple)):
+        return len(actual) == len(wanted) and all(same_evidence(a, b) for a, b in zip(actual, wanted))
+    return actual == wanted
+
+
+def check_receipt(chart, row, audit, closed=False, *, resumed=False):
+    wanted, actions = expected(chart, closed, resumed=resumed)
+    if not same_evidence(row, wanted):
         raise ValueError("LAB_REVIEW_MISMATCH")
     if audit != actions:
         raise ValueError("LAB_AUDIT_MISMATCH")
 
 
-def check_lab_sql(db, closed=False):
+def expected_alerts(closed=False, resumed=False):
+    if closed:
+        return dict(critical=0, holds=5, unreported_reviews=0, other_reviews=0)
+    if resumed:
+        return dict(critical=6, holds=5, unreported_reviews=0, other_reviews=1)
+    return dict(critical=5, holds=5, unreported_reviews=2, other_reviews=2)
+
+
+# 연속 시작의 추가 선택은 아직 확정이 아니다. 원행에 확정된 항목을 순서대로 모아
+# 시작 직전 마지막 사건이 그 항목 전체를 보고했는지 확인한다. 앱의 단계 계산은 호출하지 않는다.
+REVIEW_STAGE_SQL = """
+    WHEN l.review_history->-1->>'action'='REVIEW_STARTED' THEN
+        CASE WHEN EXISTS (SELECT FROM jsonb_array_elements(l.items) i WHERE i->'critical'='true'::jsonb)
+              AND (SELECT CASE WHEN e->>'action'='REPORT' THEN e->'items' END
+                     FROM jsonb_array_elements(l.review_history) WITH ORDINALITY AS history(e,n)
+                    WHERE e->>'action' IS DISTINCT FROM 'REVIEW_STARTED' ORDER BY n DESC LIMIT 1)
+                  IS DISTINCT FROM
+                  (SELECT jsonb_agg(i->'name' ORDER BY n)
+                     FROM jsonb_array_elements(l.items) WITH ORDINALITY AS result(i,n)
+                    WHERE i->'critical'='true'::jsonb)
+             THEN 'CRITICAL_PENDING' ELSE 'REVIEW_PENDING' END
+"""
+
+
+def check_lab_sql(db, closed=False, *, resumed=False):
     # 원본과 사본 양쪽에서 요청 근거가 함께 유실돼도 거부한다.
     completed = db.exec_driver_sql("""
         SELECT d.result_id FROM form_events d JOIN form_events i USING (request_id, actor_id, operation)
@@ -104,14 +182,18 @@ def check_lab_sql(db, closed=False):
     if completed != sorted(expected(chart)[0]["id"] for chart in RECEIPTS):
         raise ValueError("LAB_REQUEST_MISMATCH")
     for chart in RECEIPTS:
-        rows = db.execute(text("""
+        rows = db.execute(text(f"""
             SELECT l.id, p.chart_no, p.name AS patient_name, l.report_ref, l.received_date, l.exam_kinds,
                    l.result_received, l.report_date, l.registered_by, l.result_entered_by, l.result_entered_at,
                    l.items, l.reviewed_by, l.reviewed_at, l.critical_marked_by, l.critical_marked_at,
                    l.critical_reported_by, l.critical_reported_at, l.review_history, l.checked_by, l.checked_at,
                    h.reason AS hold_reason, h.created_at AS held_at, h.held_by, h.case_version AS hold_version,
-                   l.version, CASE WHEN h.id IS NOT NULL THEN 'HOLD' WHEN l.checked_at IS NOT NULL THEN 'DONE'
-                       WHEN l.review_history->-1->>'action'='REVIEW_STARTED' THEN 'REVIEW_PENDING'
+                   EXISTS(SELECT FROM correction_events WHERE lab_id=l.id) AS correction_pending,
+                   l.version, CASE {REVIEW_STAGE_SQL}
+                       WHEN l.critical_reported_at IS NULL AND l.reviewed_at IS NOT NULL
+                                        AND l.critical_marked_at IS NOT NULL THEN 'CRITICAL_PENDING'
+                       WHEN h.id IS NOT NULL OR EXISTS(SELECT FROM correction_events WHERE lab_id=l.id) THEN 'HOLD'
+                       WHEN l.checked_at IS NOT NULL THEN 'DONE'
                        WHEN l.critical_reported_at IS NULL THEN 'CRITICAL_PENDING' ELSE 'CHECK_PENDING' END AS stage
             FROM lab_cases l JOIN patients p ON l.patient_id=p.id
             LEFT JOIN lab_holds h ON h.case_id=l.id
@@ -127,10 +209,10 @@ def check_lab_sql(db, closed=False):
             FROM access_logs a LEFT JOIN staff s ON s.id=a.actor_id
             WHERE a.subject_ref=:chart ORDER BY a.sequence_no
         """), {"chart": chart}).tuples().all()
-        check_receipt(chart, dict(rows[0]), audit, closed)
+        check_receipt(chart, dict(rows[0]), audit, closed, resumed=resumed)
 
 
-def check_lab_app(engine, clock, closed=False):
+def check_lab_app(engine, clock, closed=False, *, resumed=False):
     store = PostgresLabStore(engine)
     lab = LabDashboardService(clock=clock, store=store)
     cases = lab.snapshot()["cases"]
@@ -146,7 +228,7 @@ def check_lab_app(engine, clock, closed=False):
             raise ValueError("LAB_ORDER_MISMATCH")
         fields = ("id", "registered_by", "result_entered_by", "result_entered_at", "reviewed_by", "reviewed_at",
                   "critical_marked_by", "critical_marked_at", "critical_reported_by", "critical_reported_at",
-                  "checked_by", "checked_at", "version", "stage")
+                  "checked_by", "checked_at", "version", "stage", "correction_pending")
         row = {key: getattr(case, key) for key in fields}
         hold = case.hold
         row.update(hold_reason=hold and hold.reason, held_at=hold and hold.at,
@@ -159,7 +241,6 @@ def check_lab_app(engine, clock, closed=False):
         if len(logs) != total:
             raise ValueError("LAB_AUDIT_MISMATCH")
         audit = [(r.at, r.actor_label, r.action, r.target_type, r.detail_count, r.outcome) for r in reversed(logs)]
-        check_receipt(chart, row, audit, closed)
-    if lab.alert_counts() != dict(critical=0 if closed else 2, holds=2, unreported_reviews=0,
-                                  other_reviews=0 if closed else 1):
+        check_receipt(chart, row, audit, closed, resumed=resumed)
+    if lab.alert_counts() != expected_alerts(closed, resumed):
         raise ValueError("LAB_ALERT_MISMATCH")
