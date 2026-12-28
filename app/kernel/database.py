@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import DBAPIError
 
+from .wait_limits import apply_limits, limit
+
 
 @dataclass
 class _Transaction:
@@ -97,7 +99,10 @@ def transaction(engine: Engine) -> Iterator[Connection]:
             current = _Transaction(engine, connection)
             token = _current.set(current)
             try:
+                apply_limits(connection)
                 yield connection
+                if active := limit.get():
+                    active.remaining_ms()
                 committing = True
             except BaseException as error:
                 body_error, connected = error, not connection.invalidated
@@ -130,4 +135,5 @@ def connection(engine: Engine) -> Iterator[Connection]:
         yield current.connection
     else:
         with engine.connect() as connected:
+            apply_limits(connected)
             yield connected

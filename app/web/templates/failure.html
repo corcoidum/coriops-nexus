@@ -12,6 +12,8 @@
 <span class="eyebrow">CORIOPS NEXUS</span>
 {% if reading %}
 <h1>조회·대조를 마치지 못했습니다 · 재조회 필요</h1>
+{% elif request.state.not_started %}
+<h1>이번 업무는 시작되지 않았습니다 · 재전송 중지</h1>
 {% elif nothing_saved %}
 <h1>{{ '로그인되지 않았습니다' if path == '/login' else '이번 제출은 저장되지 않았습니다' }} · 재전송 중지</h1>
 {% else %}
@@ -22,8 +24,8 @@
 {% if reading %}
 <p>자동 재전송 없이 화면을 다시 조회하세요. 앞서 제출한 업무의 저장 여부는 이 오류로 판단하지 말고 원기록과 대조하세요.
 계속되면 업무를 중지하고 수기로 인계하세요.</p>
-{% elif nothing_saved %}
-<p>DB가 이번 변경을 모두 취소했습니다. 앞서 같은 내용을 제출했다면 그 저장 여부는 따로 대조하세요.
+{% elif nothing_saved or request.state.not_started %}
+<p>{% if request.state.not_started %}작업을 시작하지 못했습니다.{% else %}DB가 이번 변경을 모두 취소했습니다.{% endif %} 앞서 같은 내용을 제출했다면 그 저장 여부는 따로 대조하세요.
 자동 재전송하지 않습니다. 새로고침하거나 뒤로 가서 재제출하지 마세요.
 {% if path == '/login' %}로그인 화면을 재조회한 뒤 본인이 직접 다시 로그인하세요.{% else %}원기록을 재조회해 그대로인지 담당자와 확인한 뒤 새 화면에서 본인이 한 번만 제출하세요.{% endif %}
 다시 실패하면 중지하고 수기로 인계하세요.</p>

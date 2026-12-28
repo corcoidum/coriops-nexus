@@ -10,13 +10,14 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import (
     CheckConstraint, Column, Date, DateTime, ForeignKey, Integer, MetaData, Table, Text,
-    UniqueConstraint, case, cast, create_engine, delete, func, insert, select, update,
+    UniqueConstraint, case, cast, delete, func, insert, select, update,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PgUUID, insert as pg_insert
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError
 
 from app.kernel.security_db import access_logs, staff
+from app.kernel.wait_limits import request_engine
 from app.kernel.patients import PatientConflict, ensure_patient, patients
 from app.kernel.database import connection as database_connection, transaction as database_transaction
 
@@ -301,7 +302,7 @@ class PostgresStore:
     persistent = True
 
     def __init__(self, engine: Engine | None = None):
-        self._engine = engine or create_engine(database_url(), pool_pre_ping=True, hide_parameters=True)
+        self._engine = engine or request_engine(database_url())
 
     def entries(self) -> list[LedgerEntry]:
         with database_connection(self._engine) as connection:

@@ -8,6 +8,7 @@ CORIOPS_DATABASE_URL이 있으면 PostgreSQL에 저장하고 **개인 계정 로
 from pathlib import Path
 import os
 import secrets
+from time import monotonic
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -32,6 +33,7 @@ from app.kernel.failures import Recovery, failure_page
 from app.kernel.form_requests import FormJournal
 from app.kernel.network import NetworkPolicy
 from app.kernel.routes_auth import router as auth_router
+from app.kernel.wait_limits import NotStarted, WaitLimit, limit, resolve_actor
 from app.kernel.web import SESSION_COOKIE, UserError, demo_actor, same_origin
 from app.kernel.tasks import PostgresTaskStore
 from app.modules.endoscopy_pathology.ledger_db import PostgresStore
@@ -141,7 +143,7 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
             request.state.actor = demo_actor(app.state.csrf_token)
             return await call_next(request)
         token = request.cookies.get(SESSION_COOKIE, "")
-        actor = await run_in_threadpool(app.state.auth.resolve, token) if token else None
+        actor = await resolve_actor(app.state.auth.resolve, token) if token else None
         request.state.actor = actor
         if path.startswith("/static/") or path in PUBLIC_PATHS:
             return await call_next(request)
@@ -158,11 +160,25 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
     @app.middleware("http")
     async def local_headers(request: Request, call_next):
         request.state.outcome = track_outcome()
+        # 폼 파싱·인증·업무·감사에 같은 시한을 적용한다. 다른 요청은 기존 방식대로 기다린다.
+        active = None
+        path = request.scope["path"]
+        if (service.persistent and request.method == "POST" and path.startswith("/lab/cases/")
+                and path.rsplit("/", 1)[-1] in ("check", "mark-critical", "hold")):
+            waits = app.state.lab_service.wait_ms
+            active = WaitLimit(monotonic() + waits["request"] / 1000, waits["lock"])
+        scope = limit.set(active)
         # ServerErrorMiddleware는 응답 후 예외를 다시 올린다. 그 안에서 인증·감사 실패까지 닫는다.
         try:
             response = await call_next(request)
+        except NotStarted as error:
+            outcome = request.state.outcome
+            request.state.not_started = not (outcome.committed or outcome.unknown)
+            response = failure_page(request, error, 503)
         except Exception as error:
             response = failure_page(request, error)
+        finally:
+            limit.reset(scope)
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "same-origin"  # no-referrer면 같은 사이트 POST의 Origin이 null이 된다

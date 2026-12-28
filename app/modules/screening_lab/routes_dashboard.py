@@ -14,6 +14,7 @@ from fastapi.responses import RedirectResponse
 
 from app.kernel.auth import Actor
 from app.kernel.form_requests import submitted_fields
+from app.kernel.wait_limits import NotStarted, limited_worker
 from app.kernel.web import UserError, audit, check_csrf, render, require
 
 from .dashboard import LabDashboardService
@@ -22,11 +23,11 @@ from .dashboard import LabDashboardService
 router = APIRouter()
 
 
-def service(request: Request) -> LabDashboardService:
+async def service(request: Request) -> LabDashboardService:
     return request.app.state.lab_service
 
 
-def csrf(request: Request, csrf_token: Annotated[str, Form()] = "") -> None:
+async def csrf(request: Request, csrf_token: Annotated[str, Form()] = "") -> None:
     check_csrf(request, csrf_token)
 
 
@@ -49,6 +50,8 @@ def case_action(request: Request, service: Service, actor: Actor, case_id: UUID 
     try:
         yield
         return
+    except NotStarted:
+        raise
     except UserError as error:
         if error.status_code in (401, 403, 404, 410):
             raise
@@ -206,6 +209,7 @@ def enter_result(request: Request, case_id: UUID, service: Service,
 
 
 @router.post("/lab/cases/{case_id}/mark-critical", dependencies=[Csrf])
+@limited_worker
 def mark_critical(request: Request, case_id: UUID, service: Service,
                   version: Annotated[int | None, Form()] = None, no_critical: Annotated[str, Form()] = "",
                   critical_items: Annotated[list[str], Form()] = (), marked_by: Annotated[str, Form()] = ""):
@@ -219,7 +223,7 @@ def mark_critical(request: Request, case_id: UUID, service: Service,
                 started = service.start_re_review(case_id, items, name, version=version, none=no_critical == "1")
                 if started is not None and started != version:
                     audit(request, "UPDATE", "lab_review_start", count=len(items), subjects=[service.subject_of(case_id)])
-        except UserError:
+        except (NotStarted, UserError):
             raise
         except Exception:
             raise UserError("재검토 시작을 확인하지 못했습니다. " + STOP_GUIDE, 500) from None
@@ -239,6 +243,7 @@ def mark_critical(request: Request, case_id: UUID, service: Service,
 
 
 @router.post("/lab/cases/{case_id}/hold", dependencies=[Csrf])
+@limited_worker
 def place_hold(request: Request, case_id: UUID, service: Service, reason: Annotated[str, Form()] = "",
                confirmed: Annotated[str, Form()] = "", version: Annotated[int | None, Form()] = None):
     actor = require(request, "lab.critical_mark")
@@ -248,7 +253,7 @@ def place_hold(request: Request, case_id: UUID, service: Service, reason: Annota
                 service.place_hold(case_id, reason, actor.label, version=version, confirmed=confirmed == "1",
                                    on_saved=lambda chart, key, outcome: audit(
                                        request, "CREATE", "lab_hold", subjects=[chart], outcome=outcome, event_id=key))
-        except UserError:
+        except (NotStarted, UserError):
             raise
         except Exception:
             raise UserError("보류 저장 여부가 불명확합니다. " + UNKNOWN_GUIDE, 500) from None
@@ -271,6 +276,7 @@ def report_critical(request: Request, case_id: UUID, service: Service,
 
 
 @router.post("/lab/cases/{case_id}/check", dependencies=[Csrf])
+@limited_worker
 def check(request: Request, case_id: UUID, service: Service, checked_by: Annotated[str, Form()] = "",
           followup_note: Annotated[str, Form()] = "", version: Annotated[int | None, Form()] = None):
     actor = require(request, "ledger.result")

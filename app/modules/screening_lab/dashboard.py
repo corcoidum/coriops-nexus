@@ -19,6 +19,7 @@ import yaml
 
 from app.kernel.clock import Clock, SystemClock
 from app.kernel.form_requests import Submission
+from app.kernel.wait_limits import NotStarted, limit
 from app.kernel.web import UserError
 
 from .ledger import NOTE_MAX, LabItem, LabLedgerPolicy, LabRecord, load_policy
@@ -64,7 +65,12 @@ class LabDashboardService:
             LabOrder(UUID(int=6), "00009006", "테스트수진자6", date(2026, 10, 19),
                      ("간검진(AFP)", "추가b형간염"), "TEST-L00006"),
         ))
-        self._registration = yaml.safe_load((Path(__file__).resolve().parents[3] / "config" / "lab_workflow.yaml").read_text(encoding="utf-8"))["registration"]
+        path = Path(__file__).resolve().parents[3] / "config" / "lab_workflow.yaml"
+        config = yaml.safe_load(path.read_text(encoding="utf-8"))
+        self._registration = config["registration"]
+        self.wait_ms = config["synthetic_wait_ms"]
+        if any(type(self.wait_ms[k]) is not int or self.wait_ms[k] <= 0 for k in ("request", "lock")):
+            raise ValueError("INVALID_WAIT_LIMIT")
         if not self.persistent:
             self.reset()
 
@@ -75,9 +81,18 @@ class LabDashboardService:
     @contextmanager
     def transaction(self):
         # 조회와 같은 순서로 서비스 잠금을 먼저 잡고, 접속기록과 저장이 확정될 때까지 유지한다.
-        with self._lock:
+        active = limit.get()
+        try:
+            timeout = min(active.lock_ms, active.remaining_ms()) / 1000 if active else -1
+            if not self._lock.acquire(timeout=timeout):
+                raise TimeoutError("SERVICE_BUSY")
+        except TimeoutError as error:
+            raise NotStarted from error
+        try:
             with self._store.transaction():
                 yield
+        finally:
+            self._lock.release()
 
     @contextmanager
     def result_transaction(self, case_id: UUID):

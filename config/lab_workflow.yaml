@@ -6,3 +6,8 @@ registration:
   maximum_age: 130
   staff_identity_max_length: 30
   sexes: [M, F]
+
+# 4C 합성 시험 후보. 운영 대기시간·세션 정책이 아니다.
+synthetic_wait_ms:
+  request: 4000
+  lock: 1000
