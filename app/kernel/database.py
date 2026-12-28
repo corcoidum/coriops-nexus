@@ -54,6 +54,10 @@ def _bound(engine: Engine) -> _Transaction | None:
     return current
 
 
+def in_transaction(engine: Engine) -> bool:
+    return _bound(engine) is not None
+
+
 def on_rollback(action: Callable[[], None]) -> None:
     """DB와 함께 되돌려야 하는 이번 업무의 부수 효과만 등록한다."""
     current = _current.get()

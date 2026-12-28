@@ -172,7 +172,7 @@ def register(request: Request, service: Service, fields: Annotated[dict, Depends
              site: Annotated[str, Form()] = "", biopsy: Annotated[str, Form()] = ""):
     actor = require(request, "ledger.register")
     require(request, "ledger.view")  # 기존 후보를 표시하거나 확인하려면 조회 권한도 필요하다.
-    with service.transaction():
+    with service.manual_transaction():
         operation = "BIOPSY" if kind == "ENDOSCOPY" else kind
         if operation not in KINDS:
             raise DashboardError("장부를 다시 선택해 주세요.", 422)

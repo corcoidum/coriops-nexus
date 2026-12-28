@@ -69,6 +69,7 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
     app.state.forms = FormJournal(service.engine if service.persistent else None, service.clock)
     app.state.dashboard_service = service
     output_auth = CapacityLimiter(service.maximum_outputs)
+    manual_auth = CapacityLimiter(service.manual_writes["maximum_in_flight"])
     # 기본 기동·운영 설정에서는 저장용 엑셀 발급과 확정을 모두 닫는다. 격리 합성 시험만 명시적으로 연다.
     app.state.synthetic_imports = synthetic_imports and service.persistent
     app.state.task_service = TaskDashboardService(service.tasks, service.task_source, service.transaction)
@@ -145,7 +146,10 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
             request.state.actor = demo_actor(app.state.csrf_token)
             return await call_next(request)
         token = request.cookies.get(SESSION_COOKIE, "")
-        if token and request.method == "POST" and path in ("/ledger/export", "/ledger/export/followups", "/ledger/paper/export"):
+        if token and request.method == "POST" and (request.state.manual_write or path == "/ledger/import/commit"):
+            async with manual_auth:
+                actor = await resolve_actor(app.state.auth.resolve, token)
+        elif token and request.method == "POST" and path in ("/ledger/export", "/ledger/export/followups", "/ledger/paper/export"):
             # 출력 폭주 시 세션 갱신만으로 풀이 가득 차지 않게 한다. 인증 순번은 작업 스레드 밖에서 기다린다.
             async with output_auth:
                 actor = await resolve_actor(app.state.auth.resolve, token)
@@ -170,7 +174,13 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
         # 폼 파싱·인증·업무·감사에 같은 시한을 적용한다. 다른 요청은 기존 방식대로 기다린다.
         active = None
         path = request.scope["path"]
-        if (service.persistent and request.method == "POST" and path.startswith("/lab/cases/")
+        request.state.manual_write = service.persistent and request.method == "POST" and (
+            path in ("/ledger/register", "/ledger/handoff", "/ledger/bulk-decide") or path.startswith("/ledger/cases/"))
+        if request.state.manual_write:
+            waits = service.manual_writes
+            # 수기 폼은 같은 세션에서 두 번 제출해도 완료 이력을 돌려준다. 인증 갱신도 제한 안에서 기다린다.
+            active = WaitLimit(monotonic() + waits["request_ms"] / 1000, waits["lock_ms"], session_nowait=False)
+        elif (service.persistent and request.method == "POST" and path.startswith("/lab/cases/")
                 and path.rsplit("/", 1)[-1] in ("check", "mark-critical", "hold")):
             waits = app.state.lab_service.wait_ms
             active = WaitLimit(monotonic() + waits["request"] / 1000, waits["lock"])

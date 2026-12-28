@@ -22,9 +22,11 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PgUUID
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import DBAPIError
 import yaml
 
 from .diagnostics import diagnostic, kind
+from .wait_limits import limit
 from .clock import Clock, SystemClock
 from .database import after_commit, connection as database_connection, transaction as database_transaction
 
@@ -446,6 +448,10 @@ class TaskEngine:
         except Exception as error:
             # 업무와 함께 롤백할 때는 연결 단절·잠금 시간 초과를 호출자가 구분해야 한다.
             # 같은 트랜잭션의 실패 기록도 취소되므로 여기서 잠금을 다시 기다리지 않는다.
+            # 제한된 수기 저장도 DB 시한이 지난 뒤 실패 기록을 위해 재대기하거나 업무만 확정하지 않는다.
+            if (limit.get() is not None and isinstance(error, DBAPIError)
+                    and getattr(error.orig, "sqlstate", None) in ("55P03", "57014")):
+                raise
             if atomic:
                 # 원래 DB 예외를 유지한다. HTTP 경계에서 오류번호와 함께 한 번만 기록한다.
                 error._failed_stage = "RULE_ATOMIC"

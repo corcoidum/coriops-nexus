@@ -19,6 +19,7 @@ from starlette.concurrency import run_in_threadpool
 class WaitLimit:
     deadline: float
     lock_ms: int
+    session_nowait: bool = True
 
     def remaining_ms(self) -> int:
         remaining = int((self.deadline - monotonic()) * 1000)
