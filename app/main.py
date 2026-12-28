@@ -10,6 +10,7 @@ import os
 import secrets
 from time import monotonic
 
+from anyio import CapacityLimiter
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import RedirectResponse
@@ -67,6 +68,7 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
     app.add_api_route("/recovery/{key}", app.state.recovery.lookup, methods=["GET"])
     app.state.forms = FormJournal(service.engine if service.persistent else None, service.clock)
     app.state.dashboard_service = service
+    output_auth = CapacityLimiter(service.maximum_outputs)
     # 기본 기동·운영 설정에서는 저장용 엑셀 발급과 확정을 모두 닫는다. 격리 합성 시험만 명시적으로 연다.
     app.state.synthetic_imports = synthetic_imports and service.persistent
     app.state.task_service = TaskDashboardService(service.tasks, service.task_source, service.transaction)
@@ -143,7 +145,12 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
             request.state.actor = demo_actor(app.state.csrf_token)
             return await call_next(request)
         token = request.cookies.get(SESSION_COOKIE, "")
-        actor = await resolve_actor(app.state.auth.resolve, token) if token else None
+        if token and request.method == "POST" and path in ("/ledger/export", "/ledger/export/followups", "/ledger/paper/export"):
+            # 출력 폭주 시 세션 갱신만으로 풀이 가득 차지 않게 한다. 인증 순번은 작업 스레드 밖에서 기다린다.
+            async with output_auth:
+                actor = await resolve_actor(app.state.auth.resolve, token)
+        else:
+            actor = await resolve_actor(app.state.auth.resolve, token) if token else None
         request.state.actor = actor
         if path.startswith("/static/") or path in PUBLIC_PATHS:
             return await call_next(request)

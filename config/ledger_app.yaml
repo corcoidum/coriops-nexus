@@ -62,6 +62,9 @@ max_rows_per_sheet: 3000
 # 격리 합성 앱의 저장용 엑셀 확정에만 적용한다. 공용 DB 풀·감사 설정은 유지한다.
 import_confirmations: {maximum_in_flight: 2, lock_timeout_ms: 6000}
 export:
+  # 단일 앱 합성 시험값. 출력 3종 합계이며 준비 잠금 한 문장만 제한한다.
+  maximum_in_flight: 2
+  preparation_wait_ms: 2000
   # 준비 확정 후 게시 시에만 일반 쓰기·DB 정리 잠금이 풀리기를 잠시 기다린다.
   publication_wait_ms: 3000
   # 지정 원내 폴더. 컨테이너에서는 /exports, 호스트 폴더는 .env의 CORIOPS_EXPORT_HOST_DIR로 연결한다.

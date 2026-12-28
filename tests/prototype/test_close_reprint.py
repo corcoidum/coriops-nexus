@@ -627,3 +627,47 @@ def test_stale_first_form_racing_reviewed_copy_cannot_publish(logged, clock, tmp
         """).all()
     assert rows == [(first["request_id"], None, "PUBLISHED"),
                     (copy["request_id"], first["request_id"], "PUBLISHED")]
+
+
+@pytest.mark.parametrize("case", ["tissue", "followups", "paper"])
+def test_output_capacity_follows_auth_and_precedes_preparation(parts, tmp_path, case):
+    from contextlib import ExitStack
+
+    app, accounts, logger, service = parts
+    actor = auth.make_staff(accounts, "exporter", ["ADMIN"])
+    auth.make_staff(accounts, "viewer", ["NURSE"])
+    path, fields = auth._export_case(service, case, actor)
+    with auth.client_for(app) as client, auth.client_for(app) as viewer:
+        with ExitStack() as occupied:
+            for _ in range(service.maximum_outputs):
+                assert service._output_slots.acquire(blocking=False)
+                occupied.callback(service._output_slots.release)
+            assert client.post(path, data=fields).status_code == 401
+            assert auth.login(viewer, "viewer").status_code == 303
+            assert send(viewer, path, fields).status_code == 403
+            assert auth.login(client, "exporter").status_code == 303
+            assert client.post(path, data=fields).status_code == 403
+            page = send(client, path, fields)
+            assert page.status_code == 409 and "동시 출력" in page.text and "재전송·재출력 중지" in page.text
+            assert not list(tmp_path.iterdir())
+            with service.engine.connect() as db:
+                assert db.exec_driver_sql("SELECT phase FROM form_events WHERE request_id=%s",
+                                          (fields["request_id"],)).scalars().all() == ["ISSUED"]
+                assert not db.exec_driver_sql("SELECT 1 FROM ledger_exports").first()
+                assert not db.exec_driver_sql("SELECT 1 FROM access_logs WHERE action IN ('EXPORT','EXPORT_FILE')").first()
+                assert db.exec_driver_sql("SELECT count(*) FROM access_logs WHERE action='DENIED' "
+                                          "AND target_type='excel.export'").scalar_one() == 1
+    assert logger.verify()["ok"]
+
+
+def test_output_lock_preserves_existing_timeouts(clean):
+    from app.modules.endoscopy_pathology.output_control import _bounded_statement
+
+    with clean.begin() as db:
+        db.exec_driver_sql("SET LOCAL statement_timeout = '375ms'")
+        db.exec_driver_sql("SET LOCAL lock_timeout = '125ms'")
+        # 4C 제한보다 짧은 기존 시한을 문장 안에서도 유지하고 성공 뒤 원복한다.
+        _bounded_statement(db, "SELECT 1 / (current_setting('statement_timeout') = '375ms')::int", 2000)
+        _bounded_statement(db, "SELECT 1 / (current_setting('statement_timeout') = '200ms')::int", 200)
+        assert db.exec_driver_sql("SHOW statement_timeout").scalar_one() == "375ms"
+        assert db.exec_driver_sql("SHOW lock_timeout").scalar_one() == "125ms"

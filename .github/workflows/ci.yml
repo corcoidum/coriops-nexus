@@ -72,6 +72,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: 격리 PG16 혈액 종결 대기·취소·복구 대조
         run: python3 scripts/delay_rehearsal.py
+      - name: 별도 합성 PG16 출력 동시 한도·준비 취소·게시와 접수 경합 대조
+        run: python3 scripts/output_wait_rehearsal.py
 
   # 구버전의 실제 서버로 복원본의 쓰기 차단을 확인한다. 고정 커밋이 필요해 전체 이력을 받는다.
   restore-isolation:
