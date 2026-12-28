@@ -24,6 +24,7 @@ from sqlalchemy.engine import Engine
 import yaml
 
 from app.kernel.database import connection as database_connection, transaction
+from app.kernel.wait_limits import apply_limits, limit
 from app.kernel.clock import Clock, SystemClock
 from app.kernel.security_db import ROLES, auth_sessions, permission_history, staff, staff_roles
 
@@ -315,8 +316,14 @@ class AuthService:
         now = self._clock.now()
         # 요청마다의 활동 시각 갱신이다. 업무 저장 결과(WriteOutcome)에는 넣지 않는다.
         with self._engine.begin() as connection:
+            apply_limits(connection)
+            guarded = limit.get() is not None
+            if guarded:
+                # 행 NOWAIT만으로는 활동 시각 UPDATE의 테이블 잠금 대기를 막지 못한다.
+                # 같은 거래에서 갱신에 필요한 모드를 먼저 잡는다. 다른 세션의 갱신과는 호환된다.
+                connection.exec_driver_sql("LOCK TABLE auth_sessions IN ROW EXCLUSIVE MODE NOWAIT")
             session = connection.execute(select(auth_sessions).where(
-                auth_sessions.c.token_hash == _token_hash(token)).with_for_update()).first()
+                auth_sessions.c.token_hash == _token_hash(token)).with_for_update(nowait=guarded)).first()
             if session is None or session.revoked_at is not None:
                 return None
             idle = now - session.last_activity_at > timedelta(minutes=self.policy.idle_minutes)

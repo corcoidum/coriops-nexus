@@ -107,3 +107,5 @@ python scripts/verify_backup.py
 ```
 
 합성 원의뢰 예시는 `tests/prototype/test_auth_access_log.py`의 `source_order`, `test_lab_late_order_repeat_manual_dates_and_reference`에서 확인한다. 회차별 접수번호와 날짜·분류가 다른 시험을 분리한다. 기존 미결 자료를 시험용으로 재사용하지 않는다. 브라우저에서는 메모리 시연의 결과 미수신 6번을 선택해 원의뢰 번호 `TEST-L00006`과 해당 분류를 대조할 수 있다.
+
+4C에서는 종결·검토·보류 POST의 작업 대기와 풀 고갈을 별도로 제한한다. 적용 범위와 재조회·인계 절차는 [4C 종결 대기와 복구](lab-delay-4c.md)를 따른다.
