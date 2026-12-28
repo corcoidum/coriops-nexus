@@ -30,6 +30,12 @@ async def main():
     get = pool._pool.get
     service = app.state.lab_service
     check = service.check
+    record = app.state.access_log.record
+
+    def lose_publication_reply(**kwargs):
+        record(**kwargs)
+        if kwargs["action"] == "EXPORT_FILE":
+            raise ConnectionError("SYNTHETIC_AFTER_PUBLICATION")
 
     @event.listens_for(app.state.dashboard_service.engine, "handle_error")
     def observe_session_conflict(context):
@@ -107,7 +113,10 @@ async def main():
                 service.check = expired
             elif command == "unknown":
                 service.check = after_commit
+            elif command == "output_unknown":
+                app.state.access_log.record = lose_publication_reply
             elif command == "release":
+                app.state.access_log.record = record
                 service.check = check
                 await release()
             else:
