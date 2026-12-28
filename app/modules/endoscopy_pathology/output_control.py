@@ -7,6 +7,7 @@ import stat
 from uuid import uuid4
 
 from sqlalchemy import select
+from sqlalchemy.exc import DBAPIError
 
 from app.kernel.auth import AuthPolicy
 from app.kernel.database import connection
@@ -160,24 +161,26 @@ def inspect_request(service, request_id):
             return None
 
 
-def lock_sources(db, *, publication_wait_ms=None):
-    # 준비 단계는 즉시 거부한다. 게시 직전은 준비 기록이 이미 확정돼 있어 짧은 경합만 기다린다.
-    from sqlalchemy.exc import DBAPIError
+def _bounded_statement(db, statement, wait_ms):
+    # 여러 표를 포함해 한 문장만 제한한다. 기존의 더 짧은 제한은 유지하고 성공 즉시 원복한다.
+    if type(wait_ms) is not int or wait_ms <= 0:
+        raise stop()
+    previous = int(db.exec_driver_sql(
+        "SELECT setting FROM pg_settings WHERE name='statement_timeout'").scalar_one())
+    limit = min(previous or wait_ms, wait_ms)
+    db.exec_driver_sql("SELECT set_config('statement_timeout', %s, true)", (f"{limit}ms",))
+    db.exec_driver_sql(statement)
+    db.exec_driver_sql("SELECT set_config('statement_timeout', %s, true)", (f"{previous}ms",))
 
+
+def lock_sources(db, *, publication_wait_ms=None):
+    # 준비 시 원장부 SHARE는 즉시 거부한다. 게시 직전은 준비가 이미 확정돼 짧은 경합만 기다린다.
     try:
         statement = "LOCK TABLE exams, specimens, exam_results, doctor_reviews, followups IN SHARE MODE"
         if publication_wait_ms is None:
             db.exec_driver_sql(statement + " NOWAIT")
         else:
-            if not isinstance(publication_wait_ms, int) or publication_wait_ms <= 0:
-                raise stop()
-            # 여러 표의 잠금 대기를 합쳐 한 번으로 제한한다. 더 짧은 기존 제한은 유지한다.
-            previous = int(db.exec_driver_sql(
-                "SELECT setting FROM pg_settings WHERE name='statement_timeout'").scalar_one())
-            limit = min(previous or publication_wait_ms, publication_wait_ms)
-            db.exec_driver_sql("SELECT set_config('statement_timeout', %s, true)", (f"{limit}ms",))
-            db.exec_driver_sql(statement)
-            db.exec_driver_sql("SELECT set_config('statement_timeout', %s, true)", (f"{previous}ms",))
+            _bounded_statement(db, statement, publication_wait_ms)
     except DBAPIError as error:
         if getattr(error.orig, "sqlstate", None) in ("55P03", "57014"):
             if publication_wait_ms is not None:
@@ -188,7 +191,12 @@ def lock_sources(db, *, publication_wait_ms=None):
 
 def prepare(service, record, audit, folder, content, target, subjects, entries, printed, filters, select_entries, locations):
     with connection(service.engine) as db:
-        db.exec_driver_sql("SELECT pg_advisory_xact_lock(7340014)")
+        try:
+            _bounded_statement(db, "SELECT pg_advisory_xact_lock(7340014)", service._config.export["preparation_wait_ms"])
+        except DBAPIError as error:
+            if getattr(error.orig, "sqlstate", None) in ("55P03", "57014") and not error.connection_invalidated:
+                raise UserError("출력 준비 잠금 대기가 중단되어 이번 요청을 취소했습니다.", 409) from None
+            raise
         lock_sources(db)
         check_actor(db, record.actor_id, audit)
         history = service._store.exports()

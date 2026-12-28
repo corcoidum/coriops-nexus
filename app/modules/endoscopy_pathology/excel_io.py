@@ -94,6 +94,10 @@ class LedgerAppConfig:
         for name, meta in raw["ledgers"].items():
             if set(meta.get("export_headers") or ()) - set(EXPORT_COLUMNS):
                 raise ValueError(f"INVALID_EXPORT_HEADERS:{name}")
+        for key in ("maximum_in_flight", "preparation_wait_ms", "publication_wait_ms"):
+            value = raw["export"][key]
+            if type(value) is not int or value <= 0:
+                raise ValueError("INVALID_EXPORT_LIMIT")
         confirmations = raw["import_confirmations"]
         capacity, timeout = int(confirmations["maximum_in_flight"]), int(confirmations["lock_timeout_ms"])
         if min(capacity, timeout) <= 0:

@@ -19,7 +19,7 @@ import os
 from pathlib import Path
 import re
 import secrets
-from threading import RLock
+from threading import BoundedSemaphore, RLock
 import unicodedata
 from uuid import UUID, uuid4
 
@@ -169,6 +169,8 @@ class ManualDashboardService:
         self._handoff_kinds = self._config.handoff_kinds
         self._review_kinds = self._config.review_kinds
         self._lock = RLock()
+        self.maximum_outputs = self._config.export["maximum_in_flight"]
+        self._output_slots = BoundedSemaphore(self.maximum_outputs)
         self._preview_lock = RLock()
         self._previews: dict[bytes, _Preview] = {}
         self._confirming: set[bytes] = set()
@@ -221,6 +223,18 @@ class ManualDashboardService:
             except BaseException:
                 self._tasks.invalidate_sync()
                 raise
+
+    @contextmanager
+    def output_request(self):
+        # HTTP 최상위에서만 한 번 센다. 작업 스레드로 순번을 기다리지 않고 게시·감사 종료까지 유지한다.
+        if self.persistent and not self._output_slots.acquire(blocking=False):
+            raise DashboardError("동시 출력 한도에 도달해 이번 요청은 준비를 시작하지 않았습니다.", 409)
+        try:
+            with self.output_transaction():
+                yield
+        finally:
+            if self.persistent:
+                self._output_slots.release()
 
     def output_transaction(self):
         # 게시 대기 중 로그인·조회가 프로세스 잠금 뒤에서 기다리지 않도록 DB 잠금으로 직렬화한다.
