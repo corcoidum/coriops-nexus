@@ -1,7 +1,7 @@
 """합성 이관 리허설 전용. 앱 접속 0건을 확인해 닫고(close), 닫힌 채 이관하고(migrate), 지정한 버전만 새 암호로 연다(open).
 
 접속 0건은 앱이 꺼졌다는 뜻이 아니다. 떠 있지만 아직 접속하지 않은 앱도 있으므로 조회만 믿지 않고, 앱 계정의 로그인과
-표 권한을 닫은 뒤에만 이관한다. 단계마다 한 거래라서 거부되면 그 단계 전과 같다. 기존 연결을 끊거나 자동으로 다시 열지 않는다.
+표 권한을 닫은 뒤에만 이관한다. COMMIT 전송 전 거부는 이전 상태를 유지한다. 결과 불명이면 재실행하지 않는다.
 """
 
 import argparse
@@ -98,7 +98,7 @@ def begin(db: Connection, wait: float = 0) -> str:
     deadline = time.monotonic() + wait
     while not db.scalar(text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": PREPARE_LOCK}):
         fault = connection_fault(db)
-        # 먼저 온 준비·이관은 기다리지 않는다. 끝난 뒤의 상태를 사람이 다시 확인하고 실행한다.
+        # 앱 연결이 보이면 잠금 소유자가 누구든 APP_CONNECTED일 수 있다. 앞선 작업의 결과를 뜻하지 않는다.
         if fault != "APP_CONNECTED":
             raise CutoverStop("PREPARATION_IN_PROGRESS")
         if time.monotonic() >= deadline:
@@ -206,7 +206,7 @@ def receipt(status: str, cluster: str, start: str, target: str, version: str, fo
 
 
 def close(engine: Engine, start: str, target: str, wait: float, reissue: bool = False) -> dict:
-    """reissue는 닫기의 출력을 잃었을 때만 쓴다. 이미 닫힌 DB를 바꾸지 않고 근거만 다시 낸다.
+    """reissue는 앞선 작업 종료와 닫힘을 따로 확인한 뒤 잃어버린 근거만 다시 낸다.
 
     다시 낸 근거는 닫은 시점이 아니라 지금의 상태다. 그 사이의 변경은 독립 원장과 따로 대조해야 한다.
     """
@@ -368,7 +368,7 @@ def cause(error: Exception) -> str:
     if state in SQLSTATES:
         return SQLSTATES[state]
     if isinstance(error, DBAPIError) and error.connection_invalidated:
-        # 커밋이 닿았는지 알 수 없다. 같은 근거로 다시 실행하면 현재 상태를 읽어 판별한다.
+        # 늦은 COMMIT이 가능하다. 재실행·기동을 보류하고 남은 작업의 종료와 DB 상태를 읽기 전용으로 대조한다.
         return "CONNECTION_LOST_RESULT_UNKNOWN"
     if isinstance(error, OperationalError) and state is None:
         return "DATABASE_UNREACHABLE"
