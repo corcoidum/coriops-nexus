@@ -94,6 +94,15 @@ def check_receipt(chart, row, audit, closed=False):
 
 
 def check_lab_sql(db, closed=False):
+    # 원본과 사본 양쪽에서 요청 근거가 함께 유실돼도 거부한다.
+    completed = db.exec_driver_sql("""
+        SELECT d.result_id FROM form_events d JOIN form_events i USING (request_id, actor_id, operation)
+        JOIN staff s ON s.id=d.actor_id
+        WHERE i.phase='ISSUED' AND d.phase='DONE' AND d.operation='LAB'
+          AND s.username='lab-review' AND length(d.fingerprint)=64 ORDER BY d.result_id
+    """).scalars().all()
+    if completed != sorted(expected(chart)[0]["id"] for chart in RECEIPTS):
+        raise ValueError("LAB_REQUEST_MISMATCH")
     for chart in RECEIPTS:
         rows = db.execute(text("""
             SELECT l.id, p.chart_no, p.name AS patient_name, l.report_ref, l.received_date, l.exam_kinds,
@@ -123,7 +132,8 @@ def check_lab_sql(db, closed=False):
 
 def check_lab_app(engine, clock, closed=False):
     store = PostgresLabStore(engine)
-    cases = LabDashboardService(clock=clock, store=store).snapshot()["cases"]
+    lab = LabDashboardService(clock=clock, store=store)
+    cases = lab.snapshot()["cases"]
     logger = AccessLogger(engine, clock)
     for chart in RECEIPTS:
         matches = [case for case in cases if case.record.chart_no == chart]
@@ -150,3 +160,6 @@ def check_lab_app(engine, clock, closed=False):
             raise ValueError("LAB_AUDIT_MISMATCH")
         audit = [(r.at, r.actor_label, r.action, r.target_type, r.detail_count, r.outcome) for r in reversed(logs)]
         check_receipt(chart, row, audit, closed)
+    if lab.alert_counts() != dict(critical=0 if closed else 2, holds=2, unreported_reviews=0,
+                                  other_reviews=0 if closed else 1):
+        raise ValueError("LAB_ALERT_MISMATCH")

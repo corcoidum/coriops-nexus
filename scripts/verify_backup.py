@@ -184,7 +184,7 @@ def main() -> int:
         verify_copy(False)
         verify_copy(True)
         result = dict(lab_reviews_verified=6, lab_holds_verified=2, lab_negative_controls=5, lab_closures_verified=4,
-                      interrupted_review_resumed=True,
+                      lab_requests_verified=6, lab_alerts_verified=True, interrupted_review_resumed=True,
                       partial_reports_rejected=True, premature_checks_rejected=True, baseline_unchanged=True,
                       counts=baseline["counts"], lab_rows=baseline["counts"]["LAB"], business_preserved=True,
                       verified_owners=dict(Counter(row[0] for row in baseline["owners"])),

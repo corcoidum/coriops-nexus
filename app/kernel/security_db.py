@@ -29,6 +29,21 @@ staff = Table(
     *_timestamps(),
 )
 
+# 입력 원문 없이 요청 발급·중복 확인·확정을 추가만 한다.
+form_events = Table(
+    "form_events", metadata,
+    Column("id", PgUUID(as_uuid=True), primary_key=True),
+    Column("request_id", PgUUID(as_uuid=True), nullable=False),
+    Column("actor_id", PgUUID(as_uuid=True), ForeignKey("staff.id"), nullable=False),
+    Column("operation", Text, nullable=False),
+    Column("phase", Text, nullable=False),
+    Column("fingerprint", Text, nullable=False),
+    Column("targets", JSONB, nullable=False),
+    Column("result_id", PgUUID(as_uuid=True)),
+    *_timestamps(),
+    UniqueConstraint("request_id", "phase", name="uq_form_phase"),
+)
+
 staff_roles = Table(
     "staff_roles", metadata,
     Column("id", PgUUID(as_uuid=True), primary_key=True),

@@ -26,13 +26,15 @@ def check_runtime() -> None:
                     SELECT FROM pg_tables WHERE schemaname='public' AND
                       (tableowner <> 'nexus_migrator' OR has_table_privilege(
                          'public.' || quote_ident(tablename), 'TRUNCATE,TRIGGER,REFERENCES')
-                       OR (tablename IN ('access_logs','permission_history','access_log_reviews','ledger_exports','lab_holds')
+                       OR (tablename IN ('access_logs','permission_history','access_log_reviews','ledger_exports','lab_holds','form_events')
                            AND has_table_privilege('public.' || quote_ident(tablename), 'UPDATE,DELETE'))))
-                  AND (SELECT version_num FROM public.alembic_version) = '0008_lab_holds'
-                  AND has_table_privilege('public.lab_holds', 'SELECT')
-                  AND has_table_privilege('public.lab_holds', 'INSERT')
-                  AND has_table_privilege('public.lab_orders', 'SELECT')
-                  AND NOT has_table_privilege('public.lab_orders', 'INSERT,UPDATE,DELETE')
+                  AND (SELECT version_num FROM public.alembic_version) = '0009_form_events'
+                  AND has_table_privilege(to_regclass('public.form_events'), 'SELECT')
+                  AND has_table_privilege(to_regclass('public.form_events'), 'INSERT')
+                  AND has_table_privilege(to_regclass('public.lab_holds'), 'SELECT')
+                  AND has_table_privilege(to_regclass('public.lab_holds'), 'INSERT')
+                  AND has_table_privilege(to_regclass('public.lab_orders'), 'SELECT')
+                  AND NOT has_table_privilege(to_regclass('public.lab_orders'), 'INSERT,UPDATE,DELETE')
                 FROM pg_roles WHERE rolname=current_user
             """))
             if not allowed:

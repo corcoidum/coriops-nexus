@@ -1,0 +1,11 @@
+{% extends "ledger_base.html" %}
+{% block crumb %}조직검체 인계 확인{% endblock %}
+{% block content %}
+<section class="panel detail-body">
+  <h1>인계 완료 기록</h1>
+  <p>{{ record.handed_at.astimezone(kst).strftime('%Y.%m.%d %H:%M') }} · {{ record.case_count }}건 {{ record.specimen_count }}병</p>
+  <p>이 요청으로 처음 기록한 인계입니다. 이후 접수한 검체는 포함되지 않습니다.</p>
+  <a class="button primary" href="/dashboard?stage=RESULT_PENDING">결과 대기 목록</a>
+  <a class="button secondary" href="/dashboard">조직검체 장부</a>
+</section>
+{% endblock %}

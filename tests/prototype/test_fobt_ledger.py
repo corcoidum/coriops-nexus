@@ -14,7 +14,7 @@ from app.main import create_app
 from app.modules.endoscopy_pathology.ledger_db import MemoryStore, replace_entry
 from app.modules.endoscopy_pathology.ledger_model import Handoff
 from app.modules.endoscopy_pathology.manual_dashboard import DashboardError, ManualDashboardService
-from ledger_helpers import FixedClock
+from ledger_helpers import request_fields, FixedClock
 
 DAY = date(2026, 11, 4)
 CLOCK = datetime(2026, 11, 5, 1, 0, tzinfo=timezone.utc)  # 2026-11-05(목) 10:00 KST
@@ -34,6 +34,7 @@ def client(tmp_path):
 
 
 def post(client, path, **data):
+    data = {**request_fields(client, path, data.get("kind")), **data}
     return client.post(path, data={"csrf_token": client.app_state.csrf_token, **data}, follow_redirects=False)
 
 
@@ -80,12 +81,12 @@ def test_fobt_page_and_actions_return_to_fobt(client):
         assert client.get(href.replace("&amp;", "&")).status_code == 200, href
 
 
-def test_unknown_ledger_in_forms_falls_back_to_tissue(client):
+def test_unknown_handoff_ledger_is_rejected(client):
     post(client, "/ledger/register", kind="BIOPSY", exam_date="2026-11-04", chart_no="T-0302",
          patient_name="테스트조직", sex_age="M/70", procedure_type="stomach", specimen_count="1")
     handoff = post(client, "/ledger/handoff", registered_by="테스트접수", handed_by="테스트인계",
                    receiver_name="테스트수령", confirmed_count="1", ledger="//evil.example")
-    assert handoff.headers["location"].startswith("/dashboard?")
+    assert handoff.status_code == 422
 
 
 def test_tissue_copy_export_has_no_stool_sheet(service, tmp_path):

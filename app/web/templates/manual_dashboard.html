@@ -26,16 +26,28 @@
         <span class="eyebrow">TODAY'S HANDOFF</span>
         <h2 id="handoff-title">오늘 수탁기관 인계</h2>
         <p class="field-help">이 장부의 조직검체만 인계합니다. 분변잠혈은 별도 대장에서 관리합니다.</p>
-        <div class="handoff-count"><strong>{{ pickup.pending_cases }}</strong>건 · <strong>{{ pickup.pending_specimens }}</strong>병 인계 대기</div>
+        <div class="handoff-count"><strong>{{ pickup.pending_cases }}</strong>건 · {% if pickup.pending_specimens is none %}병 수 미상{% else %}<strong>{{ pickup.pending_specimens }}</strong>병{% endif %} 인계 대기</div>
         <span class="alert-chip {{ pickup.level }}">{{ pickup.text }}</span>
-        {% for record in pickup.handed_today %}<p class="handoff-done">✓ {{ record.handed_time }} {{ record.case_count }}건 {{ record.specimen_count }}병 · 접수 {{ record.registered_by }} → 인계 {{ record.handed_by }} → 인수 {{ record.receiver_name }}</p>{% endfor %}
+        {% for record in pickup.handed_today %}<p class="handoff-done">✓ {{ record.handed_time }} {{ record.case_count }}건 {% if record.specimen_count is none %}병 수 미상{% else %}{{ record.specimen_count }}병{% endif %} · 접수 {{ record.registered_by }} → 인계 {{ record.handed_by }} → 인수 {{ record.receiver_name }}</p>{% endfor %}
       </div>
-      {% if pickup.pending_cases %}
+      {% if handoff_blocked %}
+      <div class="handoff-form">
+        <div class="field-help" role="alert">
+          <strong>전체 인계를 중지했습니다. 병 수 미상 검체의 원자료와 실물을 대조해 주세요.</strong>
+          {% for item in pending_entries if item.specimen_count is none %}<div>{{ item.exam_date }} · {{ item.chart_no }} · {{ item.display_name }} · 검사 {{ item.id }} (v{{ item.version }})</div>{% endfor %}
+        </div>
+      </div>
+      {% elif handoff_request %}
       <form class="handoff-form" action="/ledger/handoff" method="post">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="ledger" value="{{ ledger }}">
-        <div><label for="registered_by">접수인</label><input id="registered_by" name="registered_by" maxlength="20" required value="{{ handoff_defaults.registered_by }}" autocomplete="off"></div>
-        <div><label for="handed_by">인계인</label><input id="handed_by" name="handed_by" maxlength="20" required value="{{ handoff_defaults.handed_by }}" autocomplete="off"></div>
-        <div><label for="receiver_name">수령인</label><input id="receiver_name" name="receiver_name" maxlength="20" required value="{{ handoff_defaults.receiver_name }}" autocomplete="off"></div>
+        <input type="hidden" name="request_id" value="{{ handoff_request }}">
+        <input type="hidden" name="target_digest" value="{{ target_digest }}">
+        <div class="field-help">필터와 관계없이 아래 전체를 대조하고 세 담당자를 직접 입력하세요.
+          {% for item in pending_entries %}<div>{{ item.exam_date }} · {{ item.chart_no }} · {{ item.display_name }} · {{ item.procedure_type }} · {{ item.specimen_count }}병 · 검사 {{ item.id }} (v{{ item.version }})</div>{% endfor %}
+        </div>
+        <div><label for="registered_by">접수인</label><input id="registered_by" name="registered_by" maxlength="20" required autocomplete="off"></div>
+        <div><label for="handed_by">인계인</label><input id="handed_by" name="handed_by" maxlength="20" required autocomplete="off"></div>
+        <div><label for="receiver_name">수령인</label><input id="receiver_name" name="receiver_name" maxlength="20" required autocomplete="off"></div>
         <div><label for="confirmed_count">직접 센 병 수</label><input id="confirmed_count" name="confirmed_count" inputmode="numeric" pattern="[0-9]*" maxlength="3" required placeholder="장부 {{ pickup.pending_specimens }}병" autocomplete="off"></div>
         <button class="button primary" type="submit">인계 완료 기록</button>
       </form>
@@ -128,7 +140,7 @@
         <div class="table-scroll"><table class="ledger-columns"><thead><tr>{% for name in columns %}<th scope="col">{{ name }}</th>{% endfor %}<th scope="col">상태</th></tr></thead><tbody>
         {% for case in cases %}{% set case_stage = stages[case.id] %}{% set alert = alerts[case.id] %}
           <tr class="{% if selected and case.id == selected.id and not new %}selected-row{% endif %}">
-            {% for name in columns %}<td>{% if name == '수진자명' %}<a class="patient-link" href="{{ link(page=page, selected_id=case.id) }}">{{ cells[case.id][loop.index0] }}</a>{% elif cells[case.id][loop.index0] %}{{ cells[case.id][loop.index0] }}{% else %}<span class="cell-sub">—</span>{% endif %}</td>{% endfor %}
+            {% for name in columns %}<td>{% if name == '수진자명' %}<a class="patient-link" href="{{ link(page=page, selected_id=case.id) }}">{{ cells[case.id][loop.index0] }}</a><span class="cell-sub lab-receipt">회차 {{ case.id }}</span>{% elif cells[case.id][loop.index0] %}{{ cells[case.id][loop.index0] }}{% else %}<span class="cell-sub">—</span>{% endif %}</td>{% endfor %}
             <td><a class="row-action" href="{{ link(page=page, selected_id=case.id) }}"><span class="stage-pill {{ case_stage|lower }}">{{ stage_labels[case_stage] }}</span> <span aria-hidden="true">›</span></a>{% if alert.level != 'normal' %}<span class="cell-sub alert-text {{ alert.level }}">{{ alert.text }}</span>{% endif %}</td>
           </tr>
         {% else %}<tr><td colspan="{{ columns|length + 1 }}" class="empty-state">조건에 맞는 기록이 없습니다.</td></tr>{% endfor %}
@@ -138,8 +150,8 @@
         {% for case in cases %}{% set alert = alerts[case.id] %}{% set case_stage = stages[case.id] %}
           <tr class="{% if selected and case.id == selected.id and not new %}selected-row{% endif %}">
             {% if bulk %}<td class="check-cell"><input type="checkbox" name="entry_ids" value="{{ case.id }}" form="bulk-form" aria-label="{{ case.chart_no }} 선택"></td>{% endif %}
-            <td><a class="patient-link" href="{{ link(page=page, selected_id=case.id) }}">{{ case.display_name }}</a><span class="cell-sub">{{ case.chart_no }}{% if case.report_ref %} · {{ case.report_ref }}{% endif %}</span></td>
-            <td><span>{{ kind_labels[case.kind] }}{% if case.procedure_label %} · {{ case.procedure_label }}{% endif %}</span><span class="cell-sub">{{ case.exam_date.strftime('%Y.%m.%d') }}{% if case.specimen_count %} · {{ case.specimen_count }}병{% endif %}</span></td>
+            <td><a class="patient-link" href="{{ link(page=page, selected_id=case.id) }}">{{ case.display_name }}</a><span class="cell-sub">{{ case.chart_no }}{% if case.report_ref %} · {{ case.report_ref }}{% endif %}</span><span class="cell-sub lab-receipt">회차 {{ case.id }}</span></td>
+            <td><span>{{ kind_labels[case.kind] }}{% if case.procedure_label %} · {{ case.procedure_label }}{% endif %}</span><span class="cell-sub">{{ case.exam_date.strftime('%Y.%m.%d') }}{% if case.specimen_count %} · {{ case.specimen_count }}병{% elif case.kind == "BIOPSY" %} · 병 수 미상{% endif %}</span></td>
             <td><span class="stage-pill {{ case_stage|lower }}">{{ stage_labels[case_stage] }}</span><span class="cell-sub alert-text {{ alert.level }}">{{ alert.text }}</span></td>
             <td>{% if case.result_notation %}<span class="finding-text">{{ case.result_notation }}</span>{% else %}<span class="cell-sub">—</span>{% endif %}</td>
             <td><a class="row-action" href="{{ link(page=page, selected_id=case.id) }}">{{ stage_actions[case_stage] }} <span aria-hidden="true">›</span></a></td>
@@ -157,13 +169,14 @@
         <div class="detail-body">
           <form action="/ledger/register" method="post" class="register-form">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            {% if intake_request %}<input type="hidden" name="request_id" value="{{ intake_request }}">{% endif %}
             <input type="hidden" name="kind" value="{{ new_kind or 'ENDOSCOPY' }}">
             <div class="field-row"><div><label for="exam_date">{% if new_kind == 'STOOL' %}접수일자{% else %}시행날짜{% endif %} <span class="required">필수</span></label><input type="date" id="exam_date" name="exam_date" required value="{{ today.isoformat() }}" max="{{ today.isoformat() }}"></div>
               <div><label for="chart_no">차트번호 <span class="required">필수</span></label><input id="chart_no" name="chart_no" maxlength="20" required inputmode="numeric" autocomplete="off"></div></div>
             <div class="field-row"><div><label for="patient_name">성명 <span class="required">필수</span></label><input id="patient_name" name="patient_name" maxlength="30" required autocomplete="off"></div>
               <div><label for="sex_age">성별/나이</label><input id="sex_age" name="sex_age" maxlength="8" placeholder="M/65" autocomplete="off"></div></div>
             {% if new_kind == 'STOOL' %}
-            <p class="field-help">접수하면 바로 결과 대기 목록에 올라갑니다. 다음날 이 목록에서 결과를 입력하세요.</p>
+            <p class="field-help">같은 날 이미 접수한 건이 있으면 원본을 대조하고 별도 제출이 맞을 때만 추가 접수하세요. 다음날 결과 대기 목록에서 회차를 확인하고 결과를 입력하세요.</p>
             {% elif new_kind == 'CLO' %}
             <p class="field-help">RUT는 CLO 대장에서 별도로 접수합니다. 원내 판정이라 인계 없이 바로 결과 대기에 올라갑니다.</p>
             {% else %}
@@ -183,14 +196,20 @@
       {% elif selected %}{% set alert = alerts[selected.id] %}{% set sel_stage = stages[selected.id] %}
         <div class="detail-header"><span class="eyebrow">NEXT ACTION</span><h2 id="detail-title">{{ stage_actions[sel_stage] }}</h2><div class="detail-person">{{ selected.patient_name }}<span>{{ kind_labels[selected.kind] }}{% if selected.procedure_label %} · {{ selected.procedure_label }}{% endif %} · {{ selected.chart_no }}{% if selected.kind != 'STOOL' and selected.specimen_count %} · {{ selected.specimen_count }}병{% endif %}</span></div></div>
         <div class="detail-body">
+          <p class="field-help lab-receipt">접수일 {{ selected.exam_date.strftime('%Y.%m.%d') }} · 회차 {{ selected.id }}</p>
           <div class="step-track" aria-label="현재 단계">{% set order = (['HANDOFF_PENDING'] if selected.kind in handoff_kinds or sel_stage == 'HANDOFF_PENDING' else []) + ['RESULT_PENDING'] + (['DOCTOR_PENDING'] if selected.kind in review_kinds or selected.decided_at else []) + (['FOLLOWUP'] if has_followup or sel_stage == 'FOLLOWUP' else []) + ['CLOSED'] %}{% for key in order %}{% if not loop.first %}<i></i>{% endif %}<span class="{% if order.index(key) <= order.index(sel_stage) %}step-done{% endif %}">{{ loop.index }}</span>{% endfor %}</div>
           <p class="alert-chip {{ alert.level }}">{{ alert.text }}</p>
           {% if sel_stage == 'HANDOFF_PENDING' %}
+          {% if pickup.pending_specimens is none %}
+          <p class="form-intro">병 수 미상 검체가 있어 전체 인계를 중지했습니다. 원자료와 실물을 대조해 주세요.</p>
+          {% else %}
           <p class="form-intro">위쪽 <strong>오늘 수탁기관 인계</strong>에서 직접 센 병 수를 입력하면 인계 대기 검체가 한 번에 결과 대기로 넘어갑니다.</p>
+          {% endif %}
           {% elif sel_stage == 'RESULT_PENDING' %}
           {% set codes = selected.kind == 'BIOPSY' %}
           <p class="form-intro">{% if codes %}전체 결과가 공개되면 장부 표기 그대로 코드로 입력합니다. 판독문 문장은 입력하지 않습니다.{% else %}판정을 짧게 입력합니다(예: +, -, 양성, 음성).{% endif %}</p>
           <form action="/ledger/cases/{{ selected.id }}/receive" method="post">
+            <strong class="lab-receipt">결과 입력 대상 · {{ selected.id }}</strong>
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="stage" value="{{ stage }}"><input type="hidden" name="kind" value="{{ kind }}">
             <label for="report_ref">접수번호 {% if codes %}<span class="required">필수</span>{% else %}<span class="optional">선택</span>{% endif %}</label><input id="report_ref" name="report_ref" maxlength="20" {% if codes %}required{% endif %} value="{{ selected.report_ref }}" placeholder="예: T9700001" autocomplete="off">
             <label for="result_notation">{% if codes %}조직검사결과 코드{% else %}검사결과{% endif %} <span class="required">필수</span></label><input id="result_notation" name="result_notation" maxlength="120" required placeholder="{% if codes %}예: TA#2(L), H#1{% else %}예: +{% endif %}" autocomplete="off">

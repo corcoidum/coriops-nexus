@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import RedirectResponse
 
 from app.kernel.auth import Actor
+from app.kernel.form_requests import submitted_fields
 from app.kernel.web import UserError, audit, check_csrf, render, require
 
 from .dashboard import LabDashboardService
@@ -96,7 +97,7 @@ def critical_dashboard(request: Request, service: Service, selected_id: UUID | N
 def dashboard_page(request: Request, service: LabDashboardService, stage: str,
                    selected_id: UUID | None, *, critical_view: bool = False, notice: str = "", new: bool = False,
                    resume: bool = False):
-    require(request, "ledger.view")
+    actor = require(request, "ledger.view")
     if resume:
         require(request, "lab.critical_mark")
         if new or selected_id or stage not in ("REVIEW_PENDING", "CRITICAL_PENDING"):
@@ -113,6 +114,8 @@ def dashboard_page(request: Request, service: LabDashboardService, stage: str,
             "message": "선택한 회차가 현재 목록에 없습니다. 같은 회차의 최신 상태를 다시 조회해 주세요.",
             "lab_case_id": selected_id,
         }, status_code=422)
+    if new and actor.can("ledger.register"):
+        context["intake_request"] = request.app.state.forms.issue(actor.staff_id, "LAB")
     context.update(critical_view=critical_view, notice=notice, new=new, stop_guide=STOP_GUIDE)
     audit(request, "LIST", "lab_list", subjects=[case.record.chart_no for case in context["cases"]])
     if context["selected"] is not None and not new:
@@ -136,18 +139,32 @@ def form_date(value: str) -> date | None:
 
 
 @router.post("/lab/cases", dependencies=[Csrf])
-def register(request: Request, service: Service, chart_no: Annotated[str, Form()] = "",
+def register(request: Request, service: Service, fields: Annotated[dict, Depends(submitted_fields)],
+             chart_no: Annotated[str, Form()] = "",
              patient_name: Annotated[str, Form()] = "", received_date: Annotated[str, Form()] = "",
              exam_kinds: Annotated[list[str], Form()] = (), sex: Annotated[str, Form()] = "",
              age: Annotated[str, Form()] = "", report_ref: Annotated[str, Form()] = "",
              intake_id: Annotated[UUID | None, Form()] = None):
     actor = require(request, "ledger.register")
+    require(request, "ledger.view")  # 기존 후보를 표시하거나 확인하려면 조회 권한도 필요하다.
     with service.transaction():
-        case_id = service.register(chart_no=chart_no, patient_name=patient_name, received_date=form_date(received_date),
+        submission = request.app.state.forms.begin(actor.staff_id, "LAB", fields)
+        if submission.result_id:
+            return case_redirect(submission.result_id)
+        # 구버전 완료 요청은 위에서 그대로 조회한다. 신규 HTTP 접수는 원의뢰 회차가 필요하다.
+        if intake_id is None or intake_id.int == 0:
+            raise UserError("원의뢰 회차 UUID를 확인해 주세요.", 422)
+        day = form_date(received_date)
+        case_id = service.register(chart_no=chart_no, patient_name=patient_name, received_date=day,
                                    exam_kinds=list(exam_kinds), sex=sex, age=age, intake_id=intake_id,
-                                   report_ref=report_ref, registered_by=actor.label)
-        audit(request, "CREATE", "lab_entry", subjects=[service.subject_of(case_id)])
-    return case_redirect(case_id)
+                                   report_ref=report_ref, registered_by=actor.label, submission=submission)
+        if case_id is not None:
+            submission.complete(case_id)
+            audit(request, "CREATE", "lab_entry", subjects=[service.subject_of(case_id)])
+            return case_redirect(case_id)
+    summary = " · ".join(dict.fromkeys(exam_kinds)) + (" · 번호 대조 완료" if report_ref.strip() else " · 번호 대조 전")
+    return submission.prompt(request, "/lab", ledger="혈액 장부", chart_no=chart_no, day=day,
+                             summary=summary, audit_target="lab_list", reference=intake_id)
 
 
 @router.post("/lab/cases/{case_id}/bind-order", dependencies=[Csrf])

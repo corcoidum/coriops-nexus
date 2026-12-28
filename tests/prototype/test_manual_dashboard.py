@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi.testclient import TestClient
 
+from ledger_helpers import request_fields
 from app.main import create_app
 from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
 
@@ -61,6 +62,7 @@ def current_case(app, case_id: UUID):
 
 
 def post(client, app, path: str, **data: str):
+    data = {**request_fields(client, path, data.get("kind")), **data}
     return client.post(path, data={"csrf_token": app.state.csrf_token, **data}, follow_redirects=False)
 
 
@@ -69,8 +71,8 @@ def post_case(client, app, case_id: UUID, action: str, **data: str):
 
 
 def handoff_data(count: str, **overrides: str) -> dict[str, str]:
-    data = {"registered_by": "테스트 접수자", "handed_by": "테스트 인계자",
-            "receiver_name": "테스트 수령인", "confirmed_count": count}
+    data = {"registered_by": "합성 접수자", "handed_by": "합성 인계자",
+            "receiver_name": "합성 수령인", "confirmed_count": count}
     return {**data, **overrides}
 
 
@@ -222,10 +224,10 @@ def test_handoff_moves_all_pending_cases_and_records_three_parties(client, app):
     assert pickup["status"] == "DONE"
     record = pickup["handed_today"][0]
     assert (record.registered_by, record.handed_by, record.receiver_name) == (
-        "테스트 접수자", "테스트 인계자", "테스트 수령인")
+        "합성 접수자", "합성 인계자", "합성 수령인")
     assert (record.case_count, record.specimen_count) == (2, 4)
     page = client.get("/dashboard").text
-    assert "테스트 수령인" in page
+    assert "합성 수령인" in page
     assert "✓ 10:00 2건 4병" in page  # KST 표시
 
 
@@ -257,7 +259,9 @@ def test_count_mismatch_message_shows_both_numbers(client, app):
 def test_second_handoff_without_pending_cases_is_rejected(client, app):
     assert post(client, app, "/ledger/handoff", **handoff_data("4")).status_code == 303
 
-    assert post(client, app, "/ledger/handoff", **handoff_data("0")).status_code == 400
+    assert 'action="/ledger/handoff"' not in client.get("/dashboard").text
+    assert client.post("/ledger/handoff", data={"csrf_token": app.state.csrf_token, "ledger": "tissue",
+                       **handoff_data("0")}).status_code == 422
 
 
 def test_handed_case_starts_counting_result_days_from_handoff(client):

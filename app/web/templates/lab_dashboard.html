@@ -62,6 +62,7 @@
         <div class="detail-header"><span class="eyebrow">NEW LAB</span><h2 id="detail-title">혈액 새 검사 접수</h2></div>
         <div class="detail-body"><form action="/lab/cases" method="post">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="request_id" value="{{ intake_request }}">
           <label for="intake_id">원의뢰 회차 UUID</label>
           <input id="intake_id" name="intake_id" value="{{ intake_id }}" required autocomplete="off">
           <p class="field-help">원의뢰에 회차가 있으면 그대로 입력하세요. 없으면 이 UUID를 의뢰에 기록하세요.</p>

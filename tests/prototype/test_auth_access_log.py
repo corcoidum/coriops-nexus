@@ -8,6 +8,7 @@ from datetime import date, timedelta
 from io import BytesIO
 from itertools import permutations
 import multiprocessing
+import re
 import os
 from pathlib import Path
 import signal
@@ -35,11 +36,11 @@ from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardServ
 from app.modules.screening_lab.dashboard import LabDashboardService
 from app.modules.screening_lab.model import LabOrder
 from app.modules.screening_lab.store import MemoryLabStore, PostgresLabStore, lab_orders
-from ledger_helpers import FixedClock, biopsy_row, period_book, workbook_bytes
+from ledger_helpers import request_fields, FixedClock, biopsy_row, period_book, workbook_bytes
 
 ROOT = Path(__file__).resolve().parents[2]
 PASSWORD = "합성-비밀번호-0001"
-ALL_TABLES = ("lab_holds", "lab_orders", "tasks", "rule_runs", "rules", "access_log_reviews", "access_logs", "auth_sessions", "permission_history", "staff_roles", "staff",
+ALL_TABLES = ("form_events", "lab_holds", "lab_orders", "tasks", "rule_runs", "rules", "access_log_reviews", "access_logs", "auth_sessions", "permission_history", "staff_roles", "staff",
               "followups", "doctor_reviews", "exam_results", "specimens", "exams", "patients", "ledger_exports",
               "ledger_import_batches", "ledger_handoffs")
 
@@ -58,7 +59,7 @@ def engine():
     # 다음 모듈의 빈 DB 이관 시험에 합성 보류가 넘어가지 않도록 전용 시험 DB에서만 정리한다.
     with engine.begin() as connection:
         connection.execute(text("SET LOCAL session_replication_role = replica"))
-        connection.execute(text("TRUNCATE lab_holds"))
+        connection.execute(text("TRUNCATE form_events, lab_holds"))
     engine.dispose()
 
 
@@ -192,8 +193,6 @@ def test_audit_failure_rolls_back_business_tasks_and_outputs(parts, clean, tmp_p
         }[operation]
         paths[operation] = (f"/ledger/cases/{entry_ids[0]}/{action}", data)
     before_entries = {e.id: e for e in service._store.entries()}
-    before_tasks = service.tasks.store.tasks()
-    before_runs = service.tasks.store.runs()
     original = logger.record
     failing = True
 
@@ -206,8 +205,11 @@ def test_audit_failure_rolls_back_business_tasks_and_outputs(parts, clean, tmp_p
     with TestClient(app, base_url="https://testserver", client=OFFICE_PC, raise_server_exceptions=False) as client:
         assert login(client, "atomicdoctor").status_code == 303
         csrf_token = csrf(client)
-        before_logs = len(logs(clean))
         path, data = paths[operation]
+        data.update(request_fields(client, path, data.get("kind")))
+        before_logs = len(logs(clean))
+        before_runs = service.tasks.store.runs()
+        before_tasks = service.tasks.store.tasks()
         if operation.startswith("export"):
             data["request_id"] = str(uuid4())
         response = client.post(path, data={"csrf_token": csrf_token, **data}, follow_redirects=False)
@@ -386,6 +388,7 @@ def test_nurse_can_register_but_not_record_results_or_decisions(parts, clean):
         login(client, "nurse1")
         token = csrf(client)
         created = client.post("/ledger/register", data={
+            **request_fields(client, "/ledger/register", "CLO"),
             "csrf_token": token, "kind": "CLO", "chart_no": "N-0001", "patient_name": "합성환자",
             "exam_date": "2026-11-05"}, follow_redirects=False)
         assert created.status_code == 303
@@ -891,11 +894,17 @@ def ordered_intake(client, token, **changes):
     return lab_intake(client, token, intake_id=str(case_id), report_ref="TEST-LAB-0101", **changes)
 
 
-def lab_intake(client, token, **changes):
-    data = {"csrf_token": token, "chart_no": "T-L0101", "patient_name": "테스트혈액",
+def lab_intake(client, token, *, repeat=False, **changes):
+    data = {"csrf_token": token, "intake_id": str(uuid4()), "chart_no": "T-L0101", "patient_name": "테스트혈액",
             "received_date": "2026-11-05", "exam_kinds": ["일반검진6종"], "sex": "F", "age": "45"}
     data.update(changes)
-    return client.post("/lab/cases", data=data, follow_redirects=False)
+    if "request_id" not in data:
+        data.update(request_fields(client, "/lab/cases"))
+    response = client.post("/lab/cases", data=data, follow_redirects=False)
+    if repeat and response.status_code == 409 and "confirm_repeat" in response.text:
+        data["confirm_repeat"] = re.search(r'name="confirm_repeat" value="([^"]+)"', response.text).group(1)
+        return client.post("/lab/cases", data=data, follow_redirects=False)
+    return response
 
 
 def lab_result(client, token, case_id, **changes):
@@ -975,6 +984,9 @@ def test_lab_audit_failure_rolls_back_changes(parts, monkeypatch, operation, tar
                 lab.mark_critical(case.id, ["AST"], "atomiclab", version=2)
             if operation == "check":
                 lab.mark_critical(case.id, [], "atomiclab", version=2, none=True)
+        # 폼 발급 GET의 목록 조회 감사는 실패시킬 접수 트랜잭션보다 먼저 확정된다.
+        if operation == "register":
+            fields = request_fields(client, "/lab/cases")
         before = lab.snapshot()
         history = logs(service.engine)
         failures = []
@@ -987,7 +999,7 @@ def test_lab_audit_failure_rolls_back_changes(parts, monkeypatch, operation, tar
         monkeypatch.setattr(logger, "record", fail)
         if operation == "register":
             with pytest.raises(RuntimeError, match="SYNTHETIC_AUDIT_FAILURE"):
-                lab_intake(client, token)
+                lab_intake(client, token, **fields)
         else:
             if operation == "result":
                 response = lab_result(client, token, case.id)
@@ -1010,8 +1022,10 @@ def test_lab_nurse_can_register_but_not_result_and_repeat_intake_is_idempotent(p
         login(client, "labnurse")
         token = csrf(client)
         intake_id = str(uuid4())
-        assert lab_intake(client, token, intake_id=intake_id).status_code == 303
-        assert lab_intake(client, token, intake_id=intake_id).status_code == 303
+        fields = request_fields(client, "/lab/cases")
+        assert lab_intake(client, token, intake_id=intake_id, **fields).status_code == 303
+        assert lab_intake(client, token, intake_id=intake_id, **fields).status_code == 303
+        assert lab_intake(client, token, intake_id=intake_id).status_code == 409
         assert app.state.lab_service.snapshot()["total"] == 1
         case = app.state.lab_service.snapshot()["cases"][0]
         assert lab_result(client, token, case.id).status_code == 403
@@ -1629,7 +1643,7 @@ def test_lab_same_day_pdf_cannot_take_another_receipt(parts):
         for case_id, kinds, ref in zip(ids, (["일반검진6종"], ["일반검진6종", "추가b형간염", "추가c형간염"]),
                                        ("TEST-PDF-OTHER", "TEST-PDF-0001")):
             source_order(service.engine, case_id, ref, chart="T-PDF0001", name="테스트PDF", kinds=kinds)
-            assert lab_intake(client, token, chart_no="T-PDF0001", patient_name="테스트PDF",
+            assert lab_intake(client, token, repeat=True, chart_no="T-PDF0001", patient_name="테스트PDF",
                               exam_kinds=kinds, intake_id=str(case_id), report_ref=ref).status_code == 303
         previews = []
         for case_id in ids:
@@ -1728,7 +1742,7 @@ def test_lab_late_order_repeat_manual_dates_and_reference(parts, monkeypatch):
         token = csrf(client)
         first, second = uuid4(), uuid4()
         for case_id in (first, second):
-            assert lab_intake(client, token, intake_id=str(case_id), received_date="2026-01-01").status_code == 303
+            assert lab_intake(client, token, repeat=True, intake_id=str(case_id), received_date="2026-01-01").status_code == 303
         base = f"/lab/cases/{first}/bind-order"
         binding = {"csrf_token": token, "version": 1, "report_ref": "TEST-LAB-0101"}
         assert client.post(base, data=binding).status_code == 422
@@ -1938,12 +1952,15 @@ def test_lab_0006_preserves_unverified_checked_and_critical_rows(parts, clock):
     with client_for(app) as client:
         login(client, "oldlab")
         token = csrf(client)
-        assert ordered_intake(client, token).status_code == 303
-        [first] = app.state.lab_service.snapshot()["cases"]
-        assert lab_result(client, token, first.id).status_code == 303
+        # 과거 자료에는 폼 이력이 없다. 현재 폼을 발급해 놓고 근거를 지우지 않는다.
         second = uuid4()
-        source_order(service.engine, second, "T-LEGACY-2")
-        assert lab_intake(client, token, intake_id=str(second), report_ref="T-LEGACY-2").status_code == 303
+        for case_id, ref in ((uuid4(), "TEST-LAB-0101"), (second, "T-LEGACY-2")):
+            source_order(service.engine, case_id, ref)
+            app.state.lab_service.register(chart_no="T-L0101", patient_name="테스트혈액",
+                                           received_date=date(2026, 11, 5), exam_kinds=["일반검진6종"],
+                                           registered_by="oldlab", intake_id=case_id, report_ref=ref)
+        first = next(c for c in app.state.lab_service.snapshot()["cases"] if c.record.report_ref == "TEST-LAB-0101")
+        assert lab_result(client, token, first.id).status_code == 303
         assert lab_result(client, token, second, report_ref="T-LEGACY-2").status_code == 303
     config = alembic_config()
     before = logger.verify()
@@ -2221,7 +2238,7 @@ def test_lab_unreported_alert_survives_interrupted_review_and_shift(parts, clock
         for n, state in enumerate(states):
             receipt, ref = receipts[n], f"TEST-SHIFT-{n}"
             source_order(service.engine, receipt, ref)
-            assert lab_intake(a, token, intake_id=str(receipt), report_ref=ref).status_code == 303
+            assert lab_intake(a, token, repeat=True, intake_id=str(receipt), report_ref=ref).status_code == 303
             assert lab_result(a, token, receipt, report_ref=ref, item_name=["AST", "Hb"],
                               item_flag=["H", "L"], item_value=["52", "8"]).status_code == 303
             if state == "ordinary":
@@ -2585,7 +2602,7 @@ def test_lab_check_locks_only_the_target_through_audit_and_propagates_other_db_e
         first, second = uuid4(), uuid4()
         for receipt, ref in ((first, "TEST-LOCK-1"), (second, "TEST-LOCK-2")):
             source_order(engine, receipt, ref)
-            assert lab_intake(client, token, intake_id=str(receipt), report_ref=ref).status_code == 303
+            assert lab_intake(client, token, repeat=True, intake_id=str(receipt), report_ref=ref).status_code == 303
             assert lab_result(client, token, receipt, report_ref=ref).status_code == 303
             assert client.post(f"/lab/cases/{receipt}/mark-critical", data={"csrf_token": token, "version": 2,
                                "no_critical": "1"}, follow_redirects=False).status_code == 303
@@ -2704,7 +2721,7 @@ def test_lab_hold_commit_race_and_retry(parts, clock, tmp_path, rollback):
             assert not any(r.target_type == "lab_check" for r in logs(other))
             assert sum(r.target_type == "lab_hold" for r in logs(other)) == 1 and logger.verify()["ok"]
             assert "재검토 시작 저장 여부 불명" in b.get("/lab?stage=HELD").text
-            with pytest.raises(DBAPIError, match="LAB_HOLDS_EXIST"):
+            with pytest.raises(DBAPIError, match="FORM_EVENTS_EXIST"):
                 command.downgrade(alembic_config(), "0007_lab_safety")
             assert PostgresLabStore(other).cases()[0].hold is not None
     finally:
@@ -2790,7 +2807,7 @@ def test_lab_error_return_to_original_receipt(parts, operation):
         first, receipt = UUID(int=100), UUID(int=200)
         assert lab_intake(a, ta, intake_id=str(first)).status_code == 303
         source_order(engine, receipt)
-        assert lab_intake(a, ta, intake_id=str(receipt), report_ref="TEST-LAB-0101").status_code == 303
+        assert lab_intake(a, ta, repeat=True, intake_id=str(receipt), report_ref="TEST-LAB-0101").status_code == 303
         path = f"/lab/cases/{receipt}/"
         a.headers["referer"] = f"https://example.invalid/lab?selected_id={first}"
         if operation == "date":
@@ -2861,7 +2878,7 @@ def test_lab_moved_selection_has_no_form_until_same_case_reopened(parts):
         for n in (1, 2):
             receipt, ref = UUID(int=n), f"TEST-FILTER-{n}"
             source_order(service.engine, receipt, ref)
-            assert lab_intake(a, ta, intake_id=str(receipt), report_ref=ref).status_code == 303
+            assert lab_intake(a, ta, repeat=n > 1, intake_id=str(receipt), report_ref=ref).status_code == 303
             assert lab_result(a, ta, receipt, report_ref=ref).status_code == 303
         url = f"/lab?stage=REVIEW_PENDING&selected_id={receipt}"
         path = f"/lab/cases/{receipt}/"

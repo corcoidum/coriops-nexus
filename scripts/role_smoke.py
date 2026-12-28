@@ -25,6 +25,14 @@ def denied(engine, statement: str) -> None:
     raise RuntimeError("ROLE_UNEXPECTEDLY_ALLOWED: " + statement)
 
 
+def schema_state(db):
+    return db.exec_driver_sql("""
+        SELECT version_num, tablename, tableowner, (SELECT count(*) FROM access_logs),
+               (SELECT count(*) FROM pg_roles WHERE rolname IN ('nexus_app','nexus_backup','nexus_migrator'))
+        FROM alembic_version CROSS JOIN pg_tables WHERE schemaname='public' ORDER BY tablename
+    """).all()
+
+
 def main() -> None:
     if (os.environ.get("CORIOPS_BACKUP_REHEARSAL"), os.environ.get("PGHOST"),
             os.environ.get("PGDATABASE")) != ("1", "source", "coriops_backup_demo"):
@@ -41,19 +49,27 @@ def main() -> None:
     before = AccessLogger(admin).verify()
     if before["count"] != 1:
         raise RuntimeError("UNEXPECTED_SEED_LOG_COUNT")
-    # 0005·0006 직접 준비를 각각 롤백하고 0007에서 실제 이관한다.
-    with admin.connect() as db:
-        prepare_db.prepare(db)
-        if db.scalar(text("SELECT version_num FROM alembic_version")) != "0008_lab_holds":
-            raise RuntimeError("LEGACY_UPGRADE_FAILED")
-        db.rollback()
-    command.upgrade(Config("alembic.ini"), "0006_export_actor")
-    with admin.connect() as db:
-        prepare_db.prepare(db)
-        if db.scalar(text("SELECT version_num FROM alembic_version")) != "0008_lab_holds":
-            raise RuntimeError("LEGACY_UPGRADE_FAILED")
-        db.rollback()
-    command.upgrade(Config("alembic.ini"), "0007_lab_safety")
+    # 전용 tmpfs에서만 각 버전의 직접 이관을 시험하고 0008에서 실제로 커밋한다.
+    for revision in ("0005_lab_cases", "0006_export_actor", "0007_lab_safety"):
+        command.upgrade(Config("alembic.ini"), revision)
+        with admin.connect() as db:
+            prepare_db.prepare(db)
+            if db.scalar(text("SELECT version_num FROM alembic_version")) != "0009_form_events":
+                raise RuntimeError("LEGACY_UPGRADE_FAILED")
+            db.rollback()
+    command.upgrade(Config("alembic.ini"), "0008_lab_holds")
+    for ddl in ("ALTER TABLE lab_holds RENAME TO form_events", "CREATE TABLE form_events (id uuid)"):
+        with admin.connect() as db:
+            db.exec_driver_sql(ddl)
+            before_reject = schema_state(db)
+            try:
+                prepare_db.prepare(db)
+            except ValueError as error:
+                if str(error) != "UNSUPPORTED_LEDGER_SCHEMA" or schema_state(db) != before_reject:
+                    raise
+            else:
+                raise RuntimeError("WRONG_SCHEMA_ACCEPTED")
+            db.rollback()
     prepare_db.main()
     prepare_db.main()
     with admin.begin() as db:
@@ -197,7 +213,7 @@ def restore_roles() -> None:
                 or db.exec_driver_sql("SELECT count(*) FROM pg_database WHERE datname NOT IN "
                                       "(current_database(),'postgres','template0','template1')").scalar_one()
                 or tables != set(prepare_db.TABLES.split(", ")) | {"future_table"}
-                or db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() != "0008_lab_holds"):
+                or db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() != "0009_form_events"):
             raise SystemExit("UNEXPECTED_RESTORE_SCHEMA")
         # 스키마 이관을 실행하지 않고 소유자와 권한만 적용한다.
         prepare_db._configure_owners(db, "coriops_restore_test", tables)

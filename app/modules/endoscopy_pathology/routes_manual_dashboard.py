@@ -12,17 +12,17 @@ from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
+from app.kernel.form_requests import conflict, digest, submitted_fields
 from app.kernel.web import audit, check_csrf, client_ip, render, require
 
 from .excel_io import PAPER_FORMS
-from .ledger_model import KINDS, STAGE_LABELS
+from .ledger_model import KINDS, KST, PROCEDURE_LABELS, STAGE_LABELS
 from .manual_dashboard import DashboardError, ExportAudit, ManualDashboardService, form_date, parse_sex_age
 
 
 router = APIRouter()
 NOTICES = {
     "registered": "새 검사를 접수했습니다.",
-    "handoff": "인계를 기록했습니다.",
     "bulk": "선택한 건에 원장 지시를 기록했습니다.",
     "imported": "가져오기를 마쳤습니다. 신규 행만 저장했습니다.",
     "exported": "지정 폴더에 엑셀을 저장했습니다.",
@@ -84,7 +84,19 @@ def ledger_page(request: Request, service: ManualDashboardService, ledger: str, 
     context.update(new=new, new_kind=new_kind, notice=NOTICES.get(notice, ""))
     _export_forms(context, actor, service)
     # 화면에 나가기 전에 기록한다. 기록이 실패하면 화면도 나가지 않는다.
-    audit(request, "LIST", "ledger_list", subjects=[c.chart_no for c in context["cases"]])
+    subjects = [c.chart_no for c in context["cases"]]
+    forms = request.app.state.forms
+    if new and actor.can("ledger.register"):
+        context["intake_request"] = forms.issue(actor.staff_id, new_kind or "BIOPSY")
+    if ledger == "tissue" and actor.can("ledger.handoff") and context["pending_entries"]:
+        if context["pickup"]["pending_specimens"] is None:
+            context["handoff_blocked"] = True
+        else:
+            targets = service.handoff_targets(context["pending_entries"])
+            context["handoff_request"] = forms.issue(actor.staff_id, "HANDOFF", targets)
+            context["target_digest"] = digest(targets)
+        subjects.extend(e.chart_no for e in context["pending_entries"])
+    audit(request, "LIST", "ledger_list", subjects=subjects)
     if context["selected"] is not None and not new:
         audit(request, "VIEW", "ledger_entry", subjects=[context["selected"].chart_no])
     return render(request, "manual_dashboard.html", context)
@@ -116,42 +128,78 @@ def clo(request: Request, service: Service, stage: str = "ALL", kind: str = "ALL
 
 
 @router.post("/ledger/register", dependencies=[Csrf])
-def register(request: Request, service: Service, kind: Annotated[str, Form()] = "",
+def register(request: Request, service: Service, fields: Annotated[dict, Depends(submitted_fields)],
+             kind: Annotated[str, Form()] = "",
              chart_no: Annotated[str, Form()] = "", patient_name: Annotated[str, Form()] = "",
              exam_date: Annotated[str, Form()] = "", sex: Annotated[str, Form()] = "",
              age: Annotated[str, Form()] = "", sex_age: Annotated[str, Form()] = "",
              procedure_type: Annotated[str, Form()] = "", specimen_count: Annotated[str, Form()] = "",
              site: Annotated[str, Form()] = "", biopsy: Annotated[str, Form()] = ""):
-    require(request, "ledger.register")
+    actor = require(request, "ledger.register")
+    require(request, "ledger.view")  # 기존 후보를 표시하거나 확인하려면 조회 권한도 필요하다.
     with service.transaction():
-        if kind == "ENDOSCOPY":
-            # 화면에서는 조직검사만 접수한다. RUT는 CLO 대장에서 별도로 접수한다(A28).
-            if biopsy != "on":
+        operation = "BIOPSY" if kind == "ENDOSCOPY" else kind
+        if operation not in KINDS:
+            raise DashboardError("장부를 다시 선택해 주세요.", 422)
+        submission = request.app.state.forms.begin(actor.staff_id, operation, fields)
+        entry_id = submission.result_id
+        if entry_id is None:
+            if kind == "ENDOSCOPY" and biopsy != "on":
                 raise DashboardError("조직검사를 선택해 주세요. RUT는 CLO 대장에서 접수합니다.", 422)
-            entry_ids = service.register_endoscopy(chart_no, patient_name, form_date(exam_date), sex_age,
-                                                   procedure_type, True, site, specimen_count.strip(), False)
-        else:
-            if sex_age.strip():
+            if kind == "ENDOSCOPY" or sex_age.strip():
                 sex, age = parse_sex_age(sex_age)
-            entry_ids = [service.register(kind, chart_no, patient_name, form_date(exam_date), sex, age.strip(),
-                                          procedure_type, specimen_count.strip(), site)]
-        audit(request, "CREATE", "ledger_entry", subjects=service.subjects_of(entry_ids))
-        return redirect(service.ledger_path_of(entry_ids[0]), selected_id=entry_ids[0], notice="registered")
+            day = form_date(exam_date)
+            entry_id = service.register(operation, chart_no, patient_name, day, sex, age.strip(),
+                                        procedure_type, specimen_count.strip(), site, submission=submission)
+            if entry_id is not None:
+                submission.complete(entry_id)
+                audit(request, "CREATE", "ledger_entry", subjects=[service.subject_of(entry_id)])
+        if entry_id is not None:
+            return redirect(service.ledger_path_of(entry_id), selected_id=entry_id, notice="registered")
+    back, ledger, summary = {
+        "BIOPSY": ("/dashboard", "조직검체 장부", "조직검사"),
+        "CLO": ("/clo", "CLO 대장", "RUT(CLO) 검사"),
+        "STOOL": ("/fobt", "분변잠혈 대장", "분변잠혈 제출"),
+    }[operation]
+    if operation == "BIOPSY":
+        summary = f"{PROCEDURE_LABELS[procedure_type]} 조직검사 · {int(specimen_count)}병"
+    return submission.prompt(request, back, ledger=ledger, chart_no=chart_no, day=day,
+                             summary=summary, audit_target="ledger_list")
 
 
 @router.post("/ledger/handoff", dependencies=[Csrf])
-def handoff(request: Request, service: Service, registered_by: Annotated[str, Form()] = "",
-            handed_by: Annotated[str, Form()] = "", receiver_name: Annotated[str, Form()] = "",
-            confirmed_count: Annotated[str, Form()] = "", ledger: Annotated[str, Form()] = "tissue"):
-    require(request, "ledger.handoff")
-    if ledger == "fobt":
-        raise DashboardError("분변잠혈은 인계 없이 결과 대기 목록에서 결과를 입력합니다.", 422)
+def handoff(request: Request, service: Service, fields: Annotated[dict, Depends(submitted_fields)],
+            registered_by: Annotated[str, Form()] = "", handed_by: Annotated[str, Form()] = "",
+            receiver_name: Annotated[str, Form()] = "", confirmed_count: Annotated[str, Form()] = "",
+            ledger: Annotated[str, Form()] = ""):
+    actor = require(request, "ledger.handoff")
+    if ledger != "tissue":
+        raise DashboardError("조직검체 장부에서만 인계할 수 있습니다.", 422)
     with service.transaction():
-        if not confirmed_count.isdigit() or len(confirmed_count) > 3:
-            raise DashboardError("확인한 병 수를 숫자로 입력해 주세요.", 422)
-        subjects = service.handoff(registered_by, handed_by, receiver_name, int(confirmed_count))
-        audit(request, "UPDATE", "ledger_handoff", subjects=subjects)
-        return redirect(service.ledger_path(ledger), stage="RESULT_PENDING", notice="handoff")
+        submission = request.app.state.forms.begin(actor.staff_id, "HANDOFF", fields)
+        if (fields.get("target_digest") != [digest(submission.targets)] or
+                set(fields) - {"registered_by", "handed_by", "receiver_name", "confirmed_count",
+                               "ledger", "request_id", "target_digest"}):
+            raise conflict()
+        result = submission.result_id
+        if result is None:
+            if not confirmed_count.isascii() or not confirmed_count.isdigit() or len(confirmed_count) > 3:
+                raise DashboardError("확인한 병 수를 숫자로 입력해 주세요.", 422)
+            result = uuid4()
+            subjects = service.handoff(registered_by, handed_by, receiver_name, int(confirmed_count),
+                                       targets=submission.targets, handoff_id=result)
+            submission.complete(result)
+            audit(request, "UPDATE", "ledger_handoff", subjects=subjects)
+        return redirect(f"/ledger/handoff/{result}")
+
+
+@router.get("/ledger/handoff/{handoff_id}")
+def handoff_receipt(request: Request, service: Service, handoff_id: UUID):
+    actor = require(request, "ledger.view")
+    if not request.app.state.forms.owns_result(actor.staff_id, "HANDOFF", handoff_id):
+        raise conflict()
+    record = service.handoff_receipt(handoff_id)
+    return render(request, "handoff_receipt.html", {"record": record, "kst": KST})
 
 
 @router.post("/ledger/cases/{entry_id}/receive", dependencies=[Csrf])
@@ -274,6 +322,7 @@ def import_preview(request: Request, service: Service, upload: ExcelUpload):
 def import_commit(request: Request, service: Service, token: Annotated[str, Form()] = ""):
     require(request, "excel.import")
     with service.transaction():
+        request.app.state.forms.lock()
         subjects = service.import_subjects(token)
         count = service.commit_import(token)
         audit(request, "IMPORT", "excel_commit", subjects=subjects, count=count)

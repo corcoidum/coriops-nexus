@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import secrets
 from threading import RLock
+import unicodedata
 from uuid import UUID, uuid4
 
 from openpyxl import Workbook
@@ -29,6 +30,7 @@ from app.kernel.calendar import ClinicCalendar
 from app.kernel.clock import Clock, SystemClock
 from app.kernel.database import after_commit, transaction as database_transaction
 from app.kernel.export_path import local_directory
+from app.kernel.form_requests import Submission, conflict
 from app.kernel.tasks import MemoryTaskStore, PostgresTaskStore, RuleBook, TaskEngine, TaskStore
 from app.kernel.recall import RecallItem
 from app.kernel.web import UserError
@@ -336,6 +338,16 @@ class ManualDashboardService:
             return Alert(label, "warn") if positive else Alert("원장 확인", "normal")
         return Alert("재검 완료" if entry.followup_done_on else "재검 불필요", "normal")
 
+    @staticmethod
+    def _specimen_total(entries: list[LedgerEntry]) -> int | None:
+        # 엑셀에서 수량을 비워 가져온 검체가 있으면 전체 병 수도 미상이다.
+        total = 0
+        for entry in entries:
+            if entry.specimen_count is None:
+                return None
+            total += entry.specimen_count
+        return total
+
     def _pickup(self, today: date, now: datetime, pending: list[LedgerEntry], entries: list[LedgerEntry]) -> dict:
         """오늘 수탁기관 수령 시각과 인계 상태. 시각은 config/clinic.yaml이 원천이다."""
         pickup = self._calendar.pickup_time(today)
@@ -347,9 +359,9 @@ class ManualDashboardService:
             if participants:
                 # 과거 합동 인계 기록은 보존하고, 화면의 건수·병 수만 현재 장부 기준으로 보여준다(A31).
                 handed_today.append(replace(handoff, case_count=len(participants),
-                                            specimen_count=sum(e.specimen_count or 1 for e in participants)))
+                                            specimen_count=self._specimen_total(participants)))
         info = {"time": pickup, "pending_cases": len(pending),
-                "pending_specimens": sum(e.specimen_count or 1 for e in pending), "handed_today": handed_today}
+                "pending_specimens": self._specimen_total(pending), "handed_today": handed_today}
         if not pending:
             info.update(status="DONE" if handed_today else "NONE", level="normal",
                         text="오늘 인계 완료" if handed_today else "인계할 검체 없음")
@@ -361,6 +373,8 @@ class ManualDashboardService:
                 info.update(status="OVERDUE", level="danger", text=f"수령 {pickup:%H:%M} 지남 · 인계 확인")
             else:
                 info.update(status="DUE", level="warn", text=f"수령 {pickup:%H:%M}까지 {minutes // 60}시간 {minutes % 60}분")
+        if info["pending_specimens"] is None:
+            info.update(level="danger", text=f"병 수 미상 · 원자료 대조 필요 · {info['text']}")
         return info
 
     @staticmethod
@@ -458,6 +472,8 @@ class ManualDashboardService:
             in_ledger = [e for e in ordered if e.kind in kinds]
             pending = [e for e in in_ledger if stages[e.id] == "HANDOFF_PENDING"]
             pickup = self._pickup(today, now, pending, in_ledger)
+            if pickup["pending_specimens"] is None:
+                stage_actions["HANDOFF_PENDING"] = "병 수 대조"
             alerts = {e.id: self._alert(e, stages[e.id], today, pickup) for e in ordered}
             scoped = [e for e in in_ledger if kind == "ALL" or e.kind == kind]
             counts = {key: sum(stages[e.id] == key for e in scoped) for key in STAGE_LABELS}
@@ -515,7 +531,7 @@ class ManualDashboardService:
                 # 수기 엑셀과 같은 열로 보는 장부(CLO 5열). 이름은 목록이라 가린다.
                 "columns": columns, "cells": {e.id: self._cells(e, columns) for e in cases} if columns else {},
                 "can_export_ledger": self._export_prefix(ledger) is not None,
-                "total": len(in_ledger), "pickup": pickup, "handoff_defaults": self._policy.handoff_defaults,
+                "total": len(in_ledger), "pickup": pickup, "pending_entries": pending,
                 "sydney_text": self._codebook.format_sydney(dict(selected.sydney)) if selected else "",
                 "delay_days": (self._policy.rut_result_delay_business_days if kinds == ("CLO",)
                                else self._policy.result_delay_business_days),
@@ -578,11 +594,17 @@ class ManualDashboardService:
         )
 
     def register(self, kind: str, chart_no: str, patient_name: str, exam_date: date | None, sex: str = "",
-                 age: str = "", procedure_type: str = "", specimen_count: str = "", site: str = "") -> UUID:
+                 age: str = "", procedure_type: str = "", specimen_count: str = "", site: str = "",
+                 *, submission: Submission | None = None) -> UUID | None:
         """새 검사 1건 접수. 같은 차트번호에 다른 이름이면 덮어쓰지 않고 거부한다."""
         with self._lock:
+            stored = self._store.entries()
             entry = self._new_entry(kind, chart_no, patient_name, exam_date, sex, age, procedure_type,
-                                    specimen_count, site, self._clock.now(), self._store.entries())
+                                    specimen_count, site, self._clock.now(), stored)
+            if submission and submission.needs_confirmation([
+                    str(e.id) for e in stored if (e.kind, e.chart_no, e.exam_date) ==
+                    (entry.kind, entry.chart_no, entry.exam_date)]):
+                return None
             self._write(inserted=[entry])
             return entry.id
 
@@ -609,26 +631,58 @@ class ManualDashboardService:
             self._write(inserted=entries)
             return [e.id for e in entries]
 
-    def handoff(self, registered_by: str, handed_by: str, receiver_name: str, confirmed_count: int) -> list[str]:
+    @staticmethod
+    def handoff_targets(pending: list[LedgerEntry]) -> list:
+        return sorted([str(e.id), e.version, e.specimen_count] for e in pending)
+
+    def _handoff_name(self, value: str, label: str) -> str:
+        # strip으로 사라지는 탭·개행도 원문에서 거부한다. 요청 지문은 제출 원문 그대로다.
+        if any(unicodedata.category(char) in {"Cc", "Cf"} or char in "\u115f\u1160\u3164\uffa0" for char in value):
+            raise DashboardError(f"{label}에 제어·서식 문자나 한글 채움 문자를 사용할 수 없습니다.", 422)
+        name = self._text(unicodedata.normalize("NFC", value), label, self._policy.staff_name_max_length)
+
+        def comparable(text: str) -> str:
+            # 비교할 때만 결합 부호·이체자 선택자·공백류를 제외한다. 저장할 이름의 악센트는 보존한다.
+            return "".join(c for c in unicodedata.normalize("NFD", text)
+                           if unicodedata.category(c)[0] not in "CMZ" and c != "\u2800")
+
+        key = comparable(name)
+        if not key:
+            raise DashboardError(f"{label}에 표시되는 이름을 입력해 주세요.", 422)
+        if key in {comparable(v) for v in self._policy.handoff_defaults.values()}:
+            raise DashboardError("시연 기본값을 사용할 수 없습니다. 세 담당자를 직접 확인해 주세요.", 422)
+        return name
+
+    def handoff(self, registered_by: str, handed_by: str, receiver_name: str, confirmed_count: int,
+                *, targets: list | None = None, handoff_id: UUID | None = None) -> list[str]:
         """인계 대기 검체 전체를 한 번에 넘긴다. 확인 병 수가 장부와 다르면 기록하지 않는다."""
         with self._lock:
-            pending = [e for e in self._store.entries() if self._stage(e) == "HANDOFF_PENDING"]
+            pending = [e for e in self._store.entries() if e.kind == "BIOPSY" and self._stage(e) == "HANDOFF_PENDING"]
+            expected = self._specimen_total(pending)
+            if expected is None:
+                raise DashboardError("병 수 미상 검체가 있어 전체 인계를 중지했습니다. 원자료를 대조해 주세요.", 409)
+            if targets is not None and self.handoff_targets(pending) != targets:
+                raise conflict()
             if not pending:
                 raise DashboardError("인계할 검체가 없습니다.")
-            limit = self._policy.staff_name_max_length
-            names = (self._text(registered_by, "접수인", limit), self._text(handed_by, "인계인", limit),
-                     self._text(receiver_name, "수령인", limit))
-            expected = sum(e.specimen_count or 1 for e in pending)
+            names = (self._handoff_name(registered_by, "접수인"), self._handoff_name(handed_by, "인계인"),
+                     self._handoff_name(receiver_name, "수령인"))
             if confirmed_count != expected:
                 raise DashboardError(
                     f"병 수가 맞지 않습니다. 장부 {expected}병 / 확인 {confirmed_count}병. 다시 세어 주세요.", 422)
             now = self._clock.now()
-            record = Handoff(uuid4(), now, *names, specimen_count=expected, case_count=len(pending))
+            record = Handoff(handoff_id or uuid4(), now, *names, specimen_count=expected, case_count=len(pending))
             today = now.astimezone(KST).date()
             self._write(handoff=record, updated=[
                 replace_entry(e, now, handoff_id=record.id, entrusted_on=today, registered_by=names[0],
                               handed_by=names[1], received_by=names[2]) for e in pending])
             return [e.chart_no for e in pending]
+
+    def handoff_receipt(self, handoff_id: UUID) -> Handoff:
+        record = next((h for h in self._store.handoffs() if h.id == handoff_id), None)
+        if record is None:
+            raise DashboardError("인계 기록을 찾을 수 없습니다.", 404)
+        return record
 
     def receive(self, entry_id: UUID, report_ref: str, result_notation: str, site_summary: str,
                 sydney_notation: str = "") -> None:
@@ -1150,13 +1204,20 @@ class ManualDashboardService:
         start, end = self._paper_window(start, end)
         summary = ""
         entries = sorted((e for e in self._store.entries() if start <= e.exam_date <= end),
-                         key=lambda e: (e.exam_date, e.created_at, e.chart_no))
+                         key=lambda e: (e.exam_date, e.created_at, e.chart_no, e.id))
         if form == "specimen":
+            # 여러 회차의 조직과 CLO를 임의로 짝짓지 않는다. 단일 쌍만 기존 양식대로 묶는다.
+            def group_key(e):
+                return e.exam_date, e.chart_no, e.procedure_type or "stomach"
+
+            counts = Counter((group_key(e), e.kind) for e in entries)
+            repeated = {key for (key, kind), n in counts.items() if kind in ("BIOPSY", "CLO") and n > 1}
             grouped: dict[tuple, dict] = {}
             for e in entries:
                 if e.kind not in ("BIOPSY", "CLO"):
                     continue
-                row = grouped.setdefault((e.exam_date, e.chart_no, e.procedure_type or "stomach"), {
+                key = group_key(e)
+                row = grouped.setdefault((*key, e.id if key in repeated else None), {
                     "subject_ref": self._export_subject(e),
                     "exam_date": e.exam_date, "chart_no": e.chart_no, "name": e.patient_name,
                     "display_name": e.display_name, "procedure": e.procedure_type or "stomach",

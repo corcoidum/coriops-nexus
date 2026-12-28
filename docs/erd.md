@@ -1,12 +1,24 @@
 # ERD
 
-> 원천: `ontology/coriops.yaml` · SHA-256 `81f3372dd6f7a5089041f40660b117f767b99c402bc7c9fc7bb25f791750defa`
+> 원천: `ontology/coriops.yaml` · SHA-256 `c9e777d3c4ce2f807b6f3105cdf4357a187743c6f901d339fc32a7829f6fd0c8`
 > `python scripts/gen_docs.py`가 만든 문서다. 직접 고치지 말고 YAML을 고친 뒤 다시 만든다.
 
 공통 필드(id·created_at·updated_at)는 모든 테이블에 있다. 관계는 각 클래스의 `references` 필드에서 만든다. JSONB 안에 들어가는 구성 요소(ReportFinding·SydneyGrading)와 config 등록값(ResultCode)은 그림에서 뺐다.
 
 ```mermaid
 erDiagram
+    FormEvent {
+        uuid id PK
+        timestamptz created_at
+        timestamptz updated_at
+        uuid request_id
+        uuid actor_id FK
+        string operation
+        string phase
+        string fingerprint
+        jsonb targets
+        uuid result_id
+    }
     Staff {
         uuid id PK
         timestamptz created_at
@@ -264,6 +276,7 @@ erDiagram
         string resolved_by
         string resolution_note
     }
+    FormEvent }o--|| Staff : actor_id
     StaffRole }o--|| Staff : roleOf
     PermissionHistory }o--|| Staff : changesPermissionOf
     PermissionHistory }o--o| Staff : changedBy
@@ -288,6 +301,7 @@ erDiagram
 
 | 클래스 | 테이블 | 상태 |
 |---|---|---|
+| FormEvent | `form_events` | 구현됨 |
 | Staff | `staff` | 구현됨 |
 | StaffRole | `staff_roles` | 구현됨 |
 | PermissionHistory | `permission_history` | 구현됨 |
