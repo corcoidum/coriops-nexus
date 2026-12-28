@@ -22,11 +22,13 @@ python scripts/https_smoke.py
 
 마지막에 DB 대조 결과와 `격리 HTTPS 합성 리허설 통과`가 나온다. HTTPX가 쿠키를 관리한다. 브라우저의 실제 SameSite 동작은 별도 확인한다. 같은 문서용 서브넷을 쓰는 리허설을 동시에 실행하지 않는다. 충돌 시 다른 네트워크를 지우거나 허용 대역을 넓히지 않고 시험을 중단한다.
 
+[4D 합성 업무 대조](https-workflow-4d.md)는 정상 요청의 IP·역할별 거부, 업무 불변과 웹 감사를 별도로 확인한다.
+
 ## 요청과 데이터의 경계
 
 - HSTS는 한 번의 로그인·접수 시험 중 HTTPS를 유지하고 임시 CA 교체 뒤 브라우저에 정책이 오래 남지 않도록 마지막 유효 응답부터 5분(`max-age=300`)으로 정했다. 범위를 시험 호스트 하나로 제한하고 `includeSubDomains`와 `preload`는 사용하지 않는다. 이 값은 합성 시험 전용이다. HTTPX는 응답 헤더를 검사하며 브라우저의 정책 저장·만료는 현장 확인 대상이다.
 - [Caddy 2.11.9](https://github.com/caddyserver/caddy/releases/tag/v2.11.9) Alpine 이미지는 격리 시험에서 실제 인증서 발급·리다이렉트·TLS 종료와 전달 헤더 처리를 검증하기 위해 버전을 고정했다. 로컬 앱의 새 Python 의존성은 없다. [내부 CA](https://caddyserver.com/docs/caddyfile/directives/tls)만 사용하고 관리 API와 자동 신뢰 설치를 끈다. 공개 루트만 표준입력으로 시험 클라이언트에 전한다. CA 개인키와 DB는 각각 컨테이너의 tmpfs에 둔다.
-- 세 네트워크 모두 internal이다. 합성 PC → `nexus.test`(Caddy) → 장부 → PostgreSQL 경로만 구성한다. 클라이언트는 앱·DB 망에, Caddy는 DB 망에 붙지 않는다. 장부의 DB 외 발신 차단을 유지한다. 호스트 방화벽과 외부 통신 차단의 현장 검증은 별도다.
+- 세 네트워크 모두 internal이다. 합성 PC → `nexus.test`(Caddy) → 장부 → PostgreSQL 경로만 구성한다. 클라이언트는 앱·DB 망에, Caddy는 DB 망에 붙지 않는다. 장부의 Python socket 감사 훅을 유지한다. 호스트 방화벽과 외부 통신 차단의 현장 검증은 별도다.
 - [Caddy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#defaults)는 클라이언트가 보낸 전달 헤더를 지우고 현재 연결로 다시 만든다. Uvicorn의 프록시 자동 처리를 끈다. 앱은 TCP 상대가 `198.51.100.2/32`인 경우에만 단일 IP를 받고, `192.0.2.16/28` 안의 허용 목록과 대조한다. 이 주소들은 격리 시험의 상한이다. 로컬 Docker·루프백 허용 목록을 가져오지 않는다.
 - Host와 X-Forwarded-Host는 `nexus.test`, X-Forwarded-Proto는 `https`, Origin은 `https://nexus.test`로 한정한다. GET·HEAD만 Origin 생략을 허용한다. 세션 쿠키는 Secure·HttpOnly·SameSite=Strict다. 앱의 경계 검사는 로그인 전에 동작한다. 확인할 수 없는 주소는 TCP 상대만 기록한다. TLS나 SNI 단계에서 끝난 요청은 앱의 DENIED에 포함되지 않는다. 프록시 일반 로그와 Uvicorn 접근 로그에는 요청 경로·쿼리를 남기지 않는다.
 - `config/security.yaml`의 `retention.live_data_enabled: false`는 승인 상태 표시다. 리허설은 이 값이 false가 아니면 시작을 거부한다. **이 값은 폼·파일의 실제 개인정보를 식별하거나 저장을 차단하지 않는다.** 별도 합성 DB, 임시 계정, 호스트 미게시와 합성 입력 절차를 함께 유지한다. 운영 DB 연결·실자료 입력은 금지한다.

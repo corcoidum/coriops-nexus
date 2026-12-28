@@ -179,7 +179,7 @@ DB 자료는 Docker 볼륨 `ledger-data`에 남는다. `down -v`는 볼륨을 �
 | `ledger_db.py` | 저장소 계약. `MemoryStore`(합성 시연) / `PostgresStore`(version 검사로 동시 수정 방지, 한 업무 = 한 트랜잭션) |
 | `excel_io.py` | 엑셀 읽기(메모리, 셀 값 없는 오류 보고)·출력 workbook |
 | `migrations/` | Alembic 스키마. 업그레이드·다운그레이드·재업그레이드를 시험한다 |
-| `app/ledger_server.py` | DB 주소 외 발신 차단 → 비소유 앱 역할·스키마 확인 → 서버 |
+| `app/ledger_server.py` | DB 이름 사전 해석 → [Python socket 감사 이벤트 제한](https-workflow-4d.md) → 비소유 앱 역할·스키마 확인 → 서버 |
 | `app/kernel/auth.py`·`access_log.py`·`routes_auth.py` | 로그인·세션·권한·계정 관리, 추가 전용 해시 체인 접속기록·점검 |
 | `app/manage.py` | 오프라인 초기 계정 생성 |
 

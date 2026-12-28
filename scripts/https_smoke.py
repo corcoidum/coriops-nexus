@@ -92,7 +92,7 @@ def check_client(role: str) -> None:
         require(client.post("/ledger/register", data=form).status_code == 303, "합성 접수 실패")
 
 
-def main() -> None:
+def main(*, workflow: bool = False) -> None:
     project = f"nexus-https-{uuid4().hex[:12]}"
     env = dict(os.environ, CORIOPS_APP_PASSWORD=secrets.token_hex(24), CORIOPS_BACKUP_PASSWORD=secrets.token_hex(24),
                REHEARSAL_PASSWORD=secrets.token_hex(24))
@@ -123,6 +123,10 @@ def main() -> None:
             compose("up", "-d", "--no-build", "--wait", "--wait-timeout", "120")
             # Caddy의 공개 루트만 읽는다. 개인키와 DB는 컨테이너 tmpfs에서만 유지한다.
             root = compose("exec", "-T", "caddy", "cat", "/data/caddy/pki/authorities/local/root.crt", capture=True)
+            if workflow:
+                from https_workflow import check_workflow
+                check_workflow(compose, root)
+                return
             password = secrets.token_hex(24)
             compose("exec", "-T", "ledger", "python", "-m", "app.manage", "create-staff", "--username", USERNAME,
                     "--display-name", "테스트 담당자", "--roles", "DOCTOR", stdin=f"{password}\n{password}\n")
@@ -154,7 +158,9 @@ def main() -> None:
 if __name__ == "__main__":
     if len(sys.argv) == 1:
         main()
+    elif sys.argv[1:] == ["--workflow"]:
+        main(workflow=True)
     elif sys.argv[1:] in (["allowed"], ["denied"]):
         check_client(sys.argv[1])
     else:
-        raise SystemExit("python scripts/https_smoke.py")
+        raise SystemExit("python scripts/https_smoke.py [--workflow]")

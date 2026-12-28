@@ -1,4 +1,4 @@
-"""DB 저장 장부 서버. 비소유 앱 역할을 확인하고, DB 외 발신 연결은 막는다."""
+"""DB 저장 장부 서버. 비소유 역할을 확인하고 Python의 발신 socket 호출을 제한한다."""
 
 import os
 import socket
