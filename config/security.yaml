@@ -59,6 +59,7 @@ import_limits:
   maximum_rows: 2000
   maximum_expanded_bytes: 52428800
   preview_ttl_minutes: 15
+  maximum_previews: 16
   spool_to_disk: false
   allow_macros: false
   allow_formulas: false

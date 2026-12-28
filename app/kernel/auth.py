@@ -22,7 +22,7 @@ from sqlalchemy import delete, insert, select, update
 from sqlalchemy.engine import Engine
 import yaml
 
-from app.kernel.database import transaction
+from app.kernel.database import connection as database_connection, transaction
 from app.kernel.clock import Clock, SystemClock
 from app.kernel.security_db import ROLES, auth_sessions, permission_history, staff, staff_roles
 
@@ -324,6 +324,21 @@ class AuthService:
                                .values(last_activity_at=now, updated_at=now))
             return Actor(row.id, row.username, row.display_name, self._roles(connection, row.id), csrf_for(token),
                          self.policy.permissions, row.must_change_password)
+
+    def still_authorized(self, token: str, actor: Actor, *permissions: str) -> bool:
+        """긴 처리 뒤 세션을 연장하지 않고 재검사한다. 업무 트랜잭션 안에서는 그 연결을 쓴다."""
+        now = self._clock.now()
+        session, account = auth_sessions.c, staff.c
+        with database_connection(self._engine) as db:
+            active = db.scalar(select(session.id).join(staff, account.id == session.staff_id).where(
+                session.token_hash == _token_hash(token), session.staff_id == actor.staff_id,
+                session.revoked_at.is_(None), session.expires_at > now,
+                session.last_activity_at >= now - timedelta(minutes=self.policy.idle_minutes),
+                account.active, ~account.must_change_password))
+            if not active:
+                return False
+            roles = self._roles(db, actor.staff_id)
+            return all(roles & self.policy.permissions.get(permission, frozenset()) for permission in permissions)
 
     def logout(self, token: str) -> None:
         now = self._clock.now()

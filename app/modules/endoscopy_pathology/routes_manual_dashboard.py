@@ -5,6 +5,7 @@
 """
 
 from contextlib import contextmanager
+from hashlib import sha256
 from typing import Annotated
 from urllib.parse import urlencode
 from uuid import UUID, uuid4
@@ -14,7 +15,7 @@ from fastapi.responses import RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from app.kernel.form_requests import conflict, digest, submitted_fields
-from app.kernel.web import UserError, audit, current_actor, check_csrf, client_ip, render, require
+from app.kernel.web import SESSION_COOKIE, UserError, audit, current_actor, check_csrf, client_ip, render, require
 
 from .excel_io import PAPER_FORMS
 from .ledger_model import KINDS, KST, PROCEDURE_LABELS, STAGE_LABELS
@@ -25,7 +26,6 @@ router = APIRouter()
 NOTICES = {
     "registered": "새 검사를 접수했습니다.",
     "bulk": "선택한 건에 원장 지시를 기록했습니다.",
-    "imported": "가져오기를 마쳤습니다. 신규 행만 저장했습니다.",
     "exported": "지정 폴더에 엑셀을 저장했습니다.",
     "followups_exported": "재검 대상자 목록을 지정 폴더에 저장했습니다.",
     "paper_exported": "종이 대장 양식으로 지정 폴더에 저장했습니다.",
@@ -272,16 +272,11 @@ def followup_done(request: Request, entry_id: UUID, service: Service, done_on: A
 
 
 @router.get("/ledger/excel")
-def excel_page(request: Request, service: Service, token: str = "", notice: str = ""):
+def excel_page(request: Request, service: Service, notice: str = ""):
     actor = require(request, "ledger.view")
-    preview = None
-    if token:
-        require(request, "excel.import")
-        preview = service.preview(token)
-        _audit_excel(request, preview)
-    context = service.snapshot()
-    context.update(token=token, preview=preview, notice=NOTICES.get(notice, ""), choices=service.ledger_choices(),
-                   can_import=actor.can("excel.import"),
+    context = service.excel_context()
+    context.update(preview=None, notice=NOTICES.get(notice, ""), choices=service.ledger_choices(),
+                   can_import=actor.can("excel.import"), saving=request.app.state.synthetic_imports,
                    max_upload_mb=service.max_upload_bytes // (1024 * 1024))
     _export_forms(context, actor, service)
     return render(request, "ledger_excel.html", context)
@@ -296,21 +291,26 @@ def unconfirmed_exports(request: Request, service: Service):
 
 
 def _audit_excel(request: Request, preview: dict) -> None:
-    shown = [item["entry"].chart_no for group in ("differences", "missing") for item in preview[group]]
+    shown = [str(item["entry"].patient_id) for group in ("differences", "missing") for item in preview[group]]
     audit(request, "LIST", "excel_reconcile", subjects=shown)
 
 
 async def _excel_upload(request: Request, service: Service) -> tuple[bytes, str, str, str]:
     # 크기 제한을 넘는 요청은 본문을 읽기 전에 거절한다. 파일은 메모리에서만 다룬다.
     length = request.headers.get("content-length", "")
-    if not length.isdigit() or int(length) > service.max_upload_bytes + 64 * 1024:
+    if (request.headers.get("transfer-encoding") or not length.isdigit() or len(length) > 10
+            or int(length) > service.max_upload_bytes + 64 * 1024):
         raise DashboardError("파일이 너무 큽니다. 5MB 이하로 올려 주세요.", 413)
     form = await request.form(max_files=1, max_fields=5)
     try:
         check_csrf(request, str(form.get("csrf_token", "")))
         # 거부 시 감사 순번을 기다리므로 이벤트 루프에서 실행하지 않는다.
         await run_in_threadpool(require, request, "excel.import")
-        if any(len(form.getlist(key)) > 1 for key in ("start", "end", "ledger")):
+        await run_in_threadpool(require, request, "ledger.view")
+        allowed = {"ledger", "ledger_file", "csrf_token"}
+        if request.url.path == "/ledger/reconcile":
+            allowed.update(("start", "end"))
+        if request.query_params or set(form) - allowed or any(len(form.getlist(k)) != 1 for k in form):
             raise DashboardError("장부와 날짜를 한 번씩만 입력해 주세요.", 422)
         ledger = str(form.get("ledger", ""))
         upload = form.get("ledger_file")
@@ -325,34 +325,98 @@ async def _excel_upload(request: Request, service: Service) -> tuple[bytes, str,
 ExcelUpload = Annotated[tuple[bytes, str, str, str], Depends(_excel_upload)]
 
 
+@contextmanager
+def excel_errors():
+    # 라이브러리·DB 예외에는 입력값이 섞일 수 있다. 성공 여부를 추측하거나 그대로 기록하지 않는다.
+    try:
+        yield
+    except UserError:
+        raise
+    except Exception:
+        raise DashboardError("처리 결과를 확인할 수 없습니다. 담당자와 원기록을 다시 조회하세요.", 500) from None
+
+
+def _recheck(request: Request) -> None:
+    auth = request.app.state.auth
+    if auth and not auth.still_authorized(request.cookies.get(SESSION_COOKIE, ""), current_actor(request),
+                                          "excel.import", "ledger.view"):
+        raise DashboardError("로그인과 권한을 다시 확인하세요.", 403)
+
+
+def _import_owner(request: Request) -> str:
+    actor = require(request, "excel.import")
+    require(request, "ledger.view")
+    if not request.app.state.synthetic_imports:
+        raise DashboardError("저장용 가져오기는 중지되어 있습니다.", 403)
+    # CSRF 값은 해당 로그인 쿠키에서 유도된다. 세션 원문을 보관하지 않는다.
+    return sha256(f"{actor.staff_id}:{actor.csrf_token}".encode()).hexdigest()
+
+
 @router.post("/ledger/reconcile")
 def reconcile(request: Request, service: Service, upload: ExcelUpload):
     data, ledger, start, end = upload
-    require(request, "ledger.view")
-    preview = service.reconcile(data, ledger, form_date(start), form_date(end))
-    _audit_excel(request, preview)
-    return render(request, "ledger_excel.html", {"preview": preview, "reconciling": True})
+    with excel_errors():
+        preview = service.reconcile(data, ledger, form_date(start), form_date(end))
+        _audit_excel(request, preview)
+        _recheck(request)
+        return render(request, "ledger_excel.html", {"preview": preview, "reconciling": True})
+
+
+@router.post("/ledger/preview")
+def inspect_excel(request: Request, service: Service, upload: ExcelUpload):
+    data, ledger, _, _ = upload
+    with excel_errors():
+        preview = service.inspect_excel(data, ledger)
+        audit(request, "LIST", "excel_inspect", count=preview["new_total"])
+        _recheck(request)
+        return render(request, "ledger_excel.html", {"preview": preview})
 
 
 @router.post("/ledger/import/preview")
 def import_preview(request: Request, service: Service, upload: ExcelUpload):
     data, ledger, _, _ = upload
-    # 단일 미리보기와 해당 건수의 감사를 묶어 동시 요청이 토큰을 바꾸지 않게 한다.
-    with service.transaction():
-        token = service.preview_import(data, ledger)
-        audit(request, "IMPORT", "excel_preview", count=service.preview(token)["new_total"], outcome="PREVIEW")
-        return redirect("/ledger/excel", token=token)
+    owner = _import_owner(request)
+    with excel_errors(), service.issuing_import(data, ledger, owner) as (token, preview):
+        audit(request, "IMPORT", "excel_preview", count=preview["new_total"], outcome="PREVIEW")
+        _recheck(request)
+        return render(request, "ledger_excel.html", {"preview": preview, "token": token, "saving": True})
+
+
+def _import_form(request: Request, fields: Annotated[dict, Depends(submitted_fields)]) -> tuple[str, str]:
+    owner = _import_owner(request)
+    if request.query_params or set(fields) != {"token"} or len(fields["token"]) != 1:
+        raise DashboardError("확인 양식을 사용할 수 없습니다. 다시 대조하세요.", 410)
+    return fields["token"][0], owner
+
+
+ImportForm = Annotated[tuple[str, str], Depends(_import_form)]
+
+
+@router.post("/ledger/import/review", dependencies=[Csrf])
+def import_review(request: Request, service: Service, form: ImportForm):
+    token, owner = form
+    with excel_errors():
+        service.preview(token, owner)
+        audit(request, "VIEW", "excel_preview")
+        preview = service.review_import(token, owner)
+        _recheck(request)
+        return render(request, "ledger_excel.html", {"preview": preview, "token": token, "saving": True})
 
 
 @router.post("/ledger/import/commit", dependencies=[Csrf])
-def import_commit(request: Request, service: Service, token: Annotated[str, Form()] = ""):
-    require(request, "excel.import")
-    with service.transaction():
-        request.app.state.forms.lock()
-        subjects = service.import_subjects(token)
-        count = service.commit_import(token)
-        audit(request, "IMPORT", "excel_commit", subjects=subjects, count=count)
-        return redirect("/ledger/excel", notice="imported")
+def import_commit(request: Request, service: Service, form: ImportForm):
+    with excel_errors():
+        with service.confirming_import(*form) as (count, subjects, reference):
+            audit(request, "IMPORT", "excel_commit", subjects=subjects, count=count)
+            _recheck(request)
+        # COMMIT 반환 후 같은 POST에만 응답한다. URL·세션 공용 알림으로 다른 탭에 전달하지 않는다.
+        try:
+            _recheck(request)
+        except DashboardError:
+            request.state.import_unverified = True
+            raise DashboardError("저장됐을 수 있으니 재전송·재입력하지 마세요. 권한 있는 담당자와 원장부·기존 엑셀·"
+                                 "이관 묶음·성공 감사를 대조하고 미확인 사항을 인계하세요.", 403) from None
+        return render(request, "excel_receipt.html", {"count": count, "reference": reference})
 
 
 def _export_source(request: Request, request_id: str, reviewed_id: str) -> ExportAudit | None:

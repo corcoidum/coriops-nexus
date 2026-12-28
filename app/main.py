@@ -55,11 +55,14 @@ def default_service() -> ManualDashboardService:
 
 def create_app(service: ManualDashboardService | None = None, csrf_token: str | None = None,
                auth: AuthService | None = None, access_log: AccessLogger | None = None,
-               lab_service: LabDashboardService | None = None, network: NetworkPolicy | None = None) -> FastAPI:
+               lab_service: LabDashboardService | None = None, network: NetworkPolicy | None = None,
+               *, synthetic_imports: bool = False) -> FastAPI:
     app = FastAPI(title="CoriOps Nexus · 조직검체 장부", docs_url=None, redoc_url=None, openapi_url=None)
     service = service or default_service()
     app.state.forms = FormJournal(service.engine if service.persistent else None, service.clock)
     app.state.dashboard_service = service
+    # 기본 기동·운영 설정에서는 저장용 엑셀 발급과 확정을 모두 닫는다. 격리 합성 시험만 명시적으로 연다.
+    app.state.synthetic_imports = synthetic_imports and service.persistent
     app.state.task_service = TaskDashboardService(service.tasks, service.task_source, service.transaction)
     app.state.recalls = RecallRegistry(service.clock)
     app.state.recalls.register("ENDOSCOPY", service.recall_items)
@@ -116,6 +119,13 @@ def create_app(service: ManualDashboardService | None = None, csrf_token: str | 
         if request.method == "POST" and not same_origin(request):
             return error_page(request, "다른 사이트에서 보낸 요청은 받지 않습니다.", 403)
         path = request.url.path
+        if path.rstrip("/") in ("/ledger/excel", "/ledger/preview", "/ledger/reconcile") or path.startswith("/ledger/import/"):
+            # 자동 슬래시 리다이렉트에도 이전 토큰이 반사되지 않게 먼저 거부한다.
+            if "token" in request.query_params:
+                return error_page(request, "이전 주소는 사용할 수 없습니다. 본인 세션에서 다시 대조하세요.", 410)
+            if request.method == "POST" and path.rstrip("/") in ("/ledger/import/review", "/ledger/import/commit"):
+                if request.headers.get("content-type", "").split(";")[0] != "application/x-www-form-urlencoded":
+                    return error_page(request, "확인 양식을 다시 열어 주세요.", 422)
         if request.method == "POST" and path.startswith("/lab/pdf/"):
             # multipart이 파일을 임시 디스크로 넘기기 전에 요청 크기를 제한한다.
             length = request.headers.get("content-length", "")

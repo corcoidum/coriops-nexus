@@ -59,6 +59,8 @@ sexes: {M: M, F: F, 남: M, 여: F}
 # CLO·Stool 결과는 짧은 판정 코드만(예: +, -, 양성, 음성). 문장은 검토 대상으로 돌린다.
 short_result_pattern: '^[0-9A-Za-z가-힣+\-/.()# ]{1,20}$'
 max_rows_per_sheet: 3000
+# 격리 합성 앱의 저장용 엑셀 확정에만 적용한다. 공용 DB 풀·감사 설정은 유지한다.
+import_confirmations: {maximum_in_flight: 2, lock_timeout_ms: 6000}
 export:
   # 지정 원내 폴더. 컨테이너에서는 /exports, 호스트 폴더는 .env의 CORIOPS_EXPORT_HOST_DIR로 연결한다.
   directory_env: CORIOPS_EXPORT_DIR

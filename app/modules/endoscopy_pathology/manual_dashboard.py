@@ -12,7 +12,7 @@ from collections import Counter, defaultdict
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
-from hashlib import sha256
+from hashlib import blake2s, sha256
 import json
 import os
 from pathlib import Path
@@ -23,6 +23,7 @@ import unicodedata
 from uuid import UUID, uuid4
 
 from openpyxl import Workbook
+from sqlalchemy.exc import DBAPIError
 import yaml
 
 from app.kernel.access_log import AccessLogger
@@ -30,7 +31,7 @@ from app.kernel.calendar import ClinicCalendar
 from app.kernel.clock import Clock, SystemClock
 from app.kernel.database import after_commit, on_rollback, transaction as database_transaction
 from app.kernel.export_path import local_directory
-from app.kernel.form_requests import Submission, conflict
+from app.kernel.form_requests import FormJournal, Submission, conflict
 from app.kernel.tasks import MemoryTaskStore, PostgresTaskStore, RuleBook, TaskEngine, TaskStore
 from app.kernel.recall import RecallItem
 from app.kernel.web import UserError
@@ -95,6 +96,7 @@ class SecurityPolicy:
     retention_status: str
     max_upload_bytes: int
     preview_ttl_minutes: int
+    maximum_previews: int
     forbidden_path_components: tuple[str, ...]
 
     @classmethod
@@ -104,6 +106,7 @@ class SecurityPolicy:
         return cls(int(raw["retention"]["closed_business_years"]), raw["retention"]["approval_status"],
                    int(raw["import_limits"]["maximum_upload_bytes"]),
                    int(raw["import_limits"]["preview_ttl_minutes"]),
+                   int(raw["import_limits"]["maximum_previews"]),
                    tuple(raw["backup"]["forbidden_path_components"]))
 
 
@@ -115,8 +118,10 @@ class Alert:
 
 @dataclass
 class _Preview:
-    token: str
-    created_at: datetime
+    batch_id: UUID
+    owner: str
+    expires_at: datetime
+    targets: dict
     parsed: ParsedWorkbook
     summary: dict
     new_rows: list[RowDraft]
@@ -156,7 +161,10 @@ class ManualDashboardService:
         self._handoff_kinds = self._config.handoff_kinds
         self._review_kinds = self._config.review_kinds
         self._lock = RLock()
-        self._preview: _Preview | None = None
+        self._preview_lock = RLock()
+        self._previews: dict[bytes, _Preview] = {}
+        self._confirming: set[bytes] = set()
+        self._marker_key = secrets.token_bytes(32)
         self._store = store if store is not None else MemoryStore()
         # 규칙·할 일(Stage B). 저장은 커널 실행기가, 후보 계산은 이 모듈의 rules.py가 맡는다.
         if task_store is None:
@@ -199,12 +207,10 @@ class ManualDashboardService:
             if not self.persistent:
                 yield
                 return
-            previous_preview = self._preview
             try:
                 with database_transaction(self.engine):
                     yield
             except BaseException:
-                self._preview = previous_preview
                 self._tasks.invalidate_sync()
                 raise
 
@@ -269,10 +275,6 @@ class ManualDashboardService:
     def pending_handoff_subjects(self) -> list[str]:
         return [e.chart_no for e in self._store.entries() if self._stage(e) == "HANDOFF_PENDING"]
 
-    def import_subjects(self, token: str) -> list[str]:
-        with self._lock:
-            return [d.chart_no for d in self._current_preview(token).new_rows]
-
     # ---------- 공통
 
     def _today(self) -> date:
@@ -307,7 +309,7 @@ class ManualDashboardService:
         # 바뀐 검사의 할 일만 바로 열고 닫는다. 출력 기록처럼 검사가 바뀌지 않으면 돌리지 않는다.
         subjects = {e.id for e in (*changes.get("inserted", ()), *changes.get("updated", ()))}
         if subjects:
-            self._tasks.run(subjects)
+            self._tasks.run(subjects, atomic=self.persistent and changes.get("import_batch") is not None)
 
     @staticmethod
     def _text(value: str, label: str, maximum: int, required: bool = True) -> str:
@@ -855,6 +857,25 @@ class ManualDashboardService:
             conflicts[key] = ", ".join(sorted(fields))
         return conflicts
 
+    @staticmethod
+    def _mixed_keys(parsed: ParsedWorkbook) -> set[tuple]:
+        """번호가 다 있거나 검사종류로 구분되는 반복은 허용한다. 빈칸을 회차 근거로 쓰지 않는다."""
+        groups = defaultdict(list)
+        for sheet in parsed.sheets:
+            for draft in sheet.rows:
+                groups[draft.kind, draft.chart_no, draft.exam_date].append(draft)
+        mixed = set()
+        for rows in groups.values():
+            blanks = {row.procedure_type for row in rows if not row.report_ref}
+            for row in rows:
+                for procedure in blanks:
+                    if procedure and row.procedure_type and procedure != row.procedure_type:
+                        continue
+                    if row.report_ref or procedure != row.procedure_type:
+                        mixed.add(row.key)
+                        mixed.add((row.kind, row.chart_no, row.exam_date, procedure))
+        return mixed
+
     def _classify(self, parsed: ParsedWorkbook, existing: list[LedgerEntry], *,
                   reconcile: bool = False) -> tuple[dict, list[RowDraft]]:
         by_ref = {(e.kind, e.report_ref): e for e in existing if e.report_ref}
@@ -869,52 +890,63 @@ class ManualDashboardService:
         matched: set[UUID] = set()
         pending: set[UUID] = set()
         pairs: list[tuple[RowDraft, LedgerEntry, dict]] = []
-        duplicates = self._duplicate_fields(parsed) if reconcile else {}
+        duplicates = self._duplicate_fields(parsed)
+        mixed = self._mixed_keys(parsed)
         review_rows = {(i.sheet, i.row) for i in issues if i.row}
+        invalid_rows = {(i.sheet, i.row) for i in issues if i.code in ("INVALID_DATE", "INVALID_VALUE", "UNNAMED_COLUMN")}
         name_conflicts = {(i.sheet, i.row) for i in issues if i.code == "NAME_MISMATCH"}
         result_reviews = {(i.sheet, i.row) for i in issues if i.code in ("REVIEW_SYDNEY", "REVIEW_RESULT")}
         for sheet in parsed.sheets:
             counts = {
                 "new": 0, "same": 0, "different": 0,
-                "invalid": sum(issue_counts[sheet.sheet, code] for code in (
-                    "REQUIRED_MISSING", "INVALID_REQUIRED", "NAME_MISMATCH", "UNREADABLE_CELL")),
                 "errors": sum(issue_counts[sheet.sheet, code] for code in (
-                    "INVALID_REQUIRED", "INVALID_VALUE", "UNREADABLE_CELL", "UNNAMED_COLUMN")),
-                "duplicates": issue_counts[sheet.sheet, "DUPLICATE_IN_FILE"],
+                    "INVALID_REQUIRED", "INVALID_VALUE", "INVALID_DATE", "UNREADABLE_CELL", "UNNAMED_COLUMN")),
+                "duplicates": 0,
                 "outside": issue_counts[sheet.sheet, "OUTSIDE"],
             }
-            if not reconcile:
-                matched.clear()
             for draft in sheet.rows:
                 # 중복은 첫 행도 보류한다. 연결된 DB 건을 엑셀 누락으로 중복 집계하지 않는다.
                 duplicate = draft.key in duplicates
                 if duplicate:
                     issues.append(Issue(sheet.sheet, draft.row, "DUPLICATE_REVIEW", duplicates[draft.key]))
                     counts["duplicates"] += 1
-                review = reconcile and (duplicate or (sheet.sheet, draft.row) in review_rows)
-                if (sheet.sheet, draft.row) in name_conflicts:
-                    continue
-                if draft.chart_no in names and names[draft.chart_no] != draft.patient_name:
-                    issues.append(Issue(sheet.sheet, draft.row, "NAME_MISMATCH", "수진자명"))
-                    counts["invalid"] += 1
-                    continue
+                location = (sheet.sheet, draft.row)
                 match = by_ref.get((draft.kind, draft.report_ref)) if draft.report_ref else None
+                if not reconcile and draft.key in mixed:
+                    issues.append(Issue(sheet.sheet, draft.row, "MIXED_IDENTITY"))
+                    if match:
+                        pending.add(match.id)
+                    continue
+                review = duplicate or location in invalid_rows or (reconcile and location in review_rows)
+                name_conflict = (sheet.sheet, draft.row) in name_conflicts
+                if not name_conflict and draft.chart_no in names and names[draft.chart_no] != draft.patient_name:
+                    issues.append(Issue(sheet.sheet, draft.row, "NAME_MISMATCH", "수진자명"))
+                    name_conflict = True
+                if name_conflict:
+                    review = True
                 if match is not None and (match.chart_no != draft.chart_no or match.exam_date != draft.exam_date
                                           or (match.procedure_type and draft.procedure_type
                                               and match.procedure_type != draft.procedure_type)):
+                    # 식별 정보가 충돌한 원행은 다른 무번호 행에도 배정하거나 누락으로 노출하지 않는다.
+                    pending.add(match.id)
                     issues.append(Issue(sheet.sheet, draft.row, "IDENTITY_MISMATCH", "접수번호"))
-                    counts["invalid"] += 1
                     continue
                 if match is None:
                     candidates = [e for e in by_natural[(draft.kind, draft.chart_no, draft.exam_date)]
                                   if (not draft.procedure_type or not e.procedure_type
                                       or e.procedure_type == draft.procedure_type)
                                   and (not e.report_ref or not draft.report_ref)]
-                    if reconcile and len(candidates) > 1:
+                    if len(candidates) > 1:
+                        pending.update(e.id for e in candidates)
                         issues.append(Issue(sheet.sheet, draft.row, "AMBIGUOUS"))
-                        counts["invalid"] += 1
                         continue
-                    match = next((e for e in candidates if reconcile or e.id not in matched), None)
+                    match = candidates[0] if candidates else None
+                    if reconcile and draft.key in mixed and not review:
+                        issues.append(Issue(sheet.sheet, draft.row, "AMBIGUOUS" if match else "MIXED_IDENTITY"))
+                        review = True
+                if not reconcile and match and match.correction_pending:
+                    issues.append(Issue(sheet.sheet, draft.row, "PENDING_CORRECTION"))
+                    continue
                 if review:
                     if match is not None:
                         pending.add(match.id)
@@ -923,8 +955,6 @@ class ManualDashboardService:
                     counts["new"] += 1
                     new_rows.append(draft)
                     continue
-                if not reconcile:
-                    matched.add(match.id)  # 가져오기 미리보기는 기존처럼 시트 안에서 즉시 배정한다.
                 pairs.append((draft, match, counts))
             if reconcile:
                 review_count = sum((sheet.sheet, d.row) in result_reviews for d in sheet.rows)
@@ -933,14 +963,24 @@ class ManualDashboardService:
             sheets.append({"kind": sheet.kind, "sheet": sheet.sheet, "counts": counts, "skipped": sheet.skipped,
                            "ignored_headers": sheet.ignored_headers, "unknown_headers": sheet.unknown_headers,
                            "review": review_count})
-        # 대조는 모든 시트의 보류 건을 먼저 정한다. 번호 없는 행도 보류된 DB 건을 쓸 수 없다.
+        # 번호가 다른 여러 행이 하나의 무번호 원접수에 걸려도 첫 행을 임의 배정하지 않는다.
+        hits = Counter(match.id for _, match, _ in pairs)
+        pending.update(key for key, count in hits.items() if count > 1)
+        if reconcile:
+            # 전체 시트의 후보를 먼저 보류한다. 검증된 독립 번호 일치만 남기고
+            # 다회차의 나머지 후보는 소거법으로 배정하지 않는다.
+            pending.difference_update(match.id for draft, match, _ in pairs
+                                      if draft.report_ref and draft.report_ref == match.report_ref)
+        # 세 경로 모두에서 제외된 행의 동일 번호는 유효한 후보보다 먼저 보류한다.
+        for sheet in parsed.sheets:
+            if not sheet.skipped:
+                pending.update(by_ref[sheet.kind, ref].id for ref in sheet.excluded_refs
+                               if (sheet.kind, ref) in by_ref)
         for draft, match, counts in pairs:
-            if reconcile:
-                if match.id in pending or match.id in matched:
-                    issues.append(Issue(draft.sheet, draft.row, "AMBIGUOUS"))
-                    counts["invalid"] += 1
-                    continue
-                matched.add(match.id)
+            if match.id in pending:
+                issues.append(Issue(draft.sheet, draft.row, "AMBIGUOUS"))
+                continue
+            matched.add(match.id)
             fields = self._diff(draft, match, reconcile=reconcile)
             if fields:
                 counts["different"] += 1
@@ -951,9 +991,19 @@ class ManualDashboardService:
         if reconcile:
             missing = [{"entry": e, "path": self._config.ledger_path(e.kind)}
                        for e in existing if e.id not in matched and e.id not in pending]
+        # 오류 항목은 빠짐없이 보여주되 같은 시트의 한 행은 제외 건수에 한 번만 더한다.
+        exclusions = {"REQUIRED_MISSING", "INVALID_REQUIRED", "INVALID_DATE", "INVALID_VALUE", "UNNAMED_COLUMN",
+                      "NAME_MISMATCH", "UNREADABLE_CELL",
+                      "MIXED_IDENTITY", "IDENTITY_MISMATCH", "AMBIGUOUS", "PENDING_CORRECTION"}
+        excluded = defaultdict(set)
+        for issue in issues:
+            if issue.row and issue.code in exclusions:
+                excluded[issue.sheet].add(issue.row)
+        for detail in sheets:
+            detail["counts"]["invalid"] = len(excluded[detail["sheet"]])
         sheet_order = {s.sheet: index for index, s in enumerate(parsed.sheets)}
         summary = {
-            "sheets": sheets, "other_sheets": parsed.other_sheets,
+            "sheets": sheets, "other_sheets": parsed.other_sheets, "blocked": bool(issues), "pending_total": len(pending),
             "issues": sorted(issues, key=lambda i: (sheet_order[i.sheet], i.row))[:PREVIEW_LIST_MAX], "issue_total": len(issues),
             "differences": differences[:PREVIEW_LIST_MAX], "difference_total": len(differences),
             "missing": missing[:PREVIEW_LIST_MAX], "missing_total": len(missing), "new_total": len(new_rows),
@@ -963,7 +1013,7 @@ class ManualDashboardService:
                               for e in existing)
             db_duplicates = sum(n - 1 for n in db_keys.values())
             summary.update(
-                pending_total=len(pending), db_duplicates=db_duplicates, db_total=len(existing),
+                db_duplicates=db_duplicates, db_total=len(existing),
                 excel_total=len(new_rows) + len(matched),
                 same_total=len(matched) - len(differences),
                 new_locations=[(d.sheet, d.row, d.exam_date) for d in new_rows[:PREVIEW_LIST_MAX]],
@@ -996,60 +1046,193 @@ class ManualDashboardService:
             raise DashboardError("대조할 조직검체 장부 또는 CLO 대장을 선택해 주세요.", 422)
         if start is None or end is None or start > end:
             raise DashboardError("검사 시작일과 종료일을 빠짐없이 순서대로 입력해 주세요.", 422)
-        with self._lock:
-            parsed = self._read_excel(data, ledger, (start, end))
-            kinds = self._ledger_kinds(ledger)
-            existing = [e for e in self._store.entries() if e.kind in kinds and start <= e.exam_date <= end]
-            summary, _ = self._classify(parsed, existing, reconcile=True)
-            summary.update(start=start, end=end, ledger=ledger, label=self._config.ledgers[ledger]["label"])
-            return summary
+        parsed = self._read_excel(data, ledger, (start, end))
+        kinds = self._ledger_kinds(ledger)
+        existing = [e for e in self._store.entries() if e.kind in kinds and start <= e.exam_date <= end]
+        summary, _ = self._classify(parsed, existing, reconcile=True)
+        summary.update(start=start, end=end, ledger=ledger, label=self._config.ledgers[ledger]["label"])
+        return summary
+
+    def _import_state(self, parsed: ParsedWorkbook) -> tuple[dict, list[RowDraft], dict]:
+        entries = self._store.import_entries() if self.persistent else self._store.entries()
+        drafts = [d for sheet in parsed.sheets for d in sheet.rows]
+        days = {(d.kind, d.chart_no, d.exam_date) for d in drafts}
+        refs = {(d.kind, d.report_ref) for d in drafts if d.report_ref}
+        # 신규 목록만 같아도 비교했던 기존 회차·버전·근거가 바뀌면 전체를 다시 확인한다.
+        targets = {e.id: (e, e.patient_id, e.correction_pending) for e in entries
+                   if (e.kind, e.chart_no, e.exam_date) in days or (e.kind, e.report_ref) in refs}
+        if any(entry.site is None for entry, _, _ in targets.values()):
+            raise DashboardError("검체 근거가 없는 원접수입니다. 저장을 중지하고 담당자와 대조하세요.", 409)
+        summary, rows = self._classify(parsed, entries)
+        return summary, rows, targets
+
+    def excel_context(self) -> dict:
+        """엑셀 진입은 할 일 재계산과 원접수 상세 선정을 하지 않는다."""
+        entries, history, today = self._store.entries(), self._store.exports(), self._today()
+        return {
+            "today": today, "persistent": self.persistent,
+            "total": sum(e.kind in self._ledger_kinds("tissue") for e in entries),
+            "retention": self._retention(entries, today), "export_ready": bool(self._export_dir),
+            "exports": history[-3:][::-1],
+            "unconfirmed": [row for row in reversed(history) if row.publication is None],
+        }
+
+    def inspect_excel(self, data: bytes, ledger: str) -> dict:
+        """조회 전용 경로는 저장용 발급·예약에 접근하지 않는다."""
+        return self._import_state(self._read_excel(data, ledger))[0]
+
+    def _target_marker(self, value: str, domain: bytes) -> str:
+        # 같은 끝자리도 구별하되 차트와 접수번호는 서로 다른 표식을 쓴다.
+        suffix = value[-2:] if len(value) > 2 else ""
+        tag = blake2s(value.encode(), key=self._marker_key, person=domain, digest_size=4).hexdigest()
+        return f"••{suffix} · {tag}"
+
+    def _import_destination(self, row: RowDraft) -> dict:
+        procedure = (self._config.procedure_types.get(row.procedure_type, "종류 미상")
+                     if row.kind == "BIOPSY" else self._config.kinds[row.kind]["label"])
+        return dict(ledger=self._config.kind_ledger(row.kind)["label"], sheet=row.sheet, row=row.row,
+                    day=row.exam_date, procedure=procedure, chart=self._target_marker(row.chart_no, b"chart"),
+                    report=self._target_marker(row.report_ref, b"report") if row.report_ref else "번호 없음")
+
+    @contextmanager
+    def issuing_import(self, data: bytes, ledger: str, owner: str):
+        parsed = self._read_excel(data, ledger)
+        summary, rows, targets = self._import_state(parsed)
+        if owner and (summary["blocked"] or not rows):
+            # HTTP 보류 화면에는 저장 키와 이관 묶음 번호 자체를 발급하지 않는다.
+            yield "", summary
+            return
+        token = secrets.token_urlsafe(32)
+        batch_id = uuid4()
+        if owner:
+            days = [row.exam_date for row in rows]
+            summary.update(reference=batch_id.hex[:12], earliest=min(days), latest=max(days),
+                           destinations=[self._import_destination(r) for r in rows])
+        # 감사 COMMIT과 화면 생성까지 성공한 뒤에만 공개한다. 기존 폼은 교체하지 않는다.
+        yield token, summary
+        with self._preview_lock:
+            now = self._clock.now()
+            self._previews = {k: v for k, v in self._previews.items() if v.expires_at > now}
+            if len(self._previews) >= self._security.maximum_previews:
+                raise DashboardError("미리보기 한도에 도달했습니다. 만료 후 다시 대조하세요.", 409)
+            expires = now + timedelta(minutes=self._security.preview_ttl_minutes)
+            self._previews[sha256(token.encode()).digest()] = _Preview(batch_id, owner, expires, targets, parsed, summary, rows)
 
     def preview_import(self, data: bytes, ledger: str = "") -> str:
-        """업로드 엑셀을 메모리에서 읽어 DB와 대조한다. 아무것도 저장하지 않는다.
-        ledger를 고르면 시트 이름과 관계없이 그 장부 파일로 읽는다(A27)."""
-        with self._lock:
-            parsed = self._read_excel(data, ledger)
-            summary, new_rows = self._classify(parsed, self._store.entries())
-            token = secrets.token_urlsafe(24)
-            # 미리보기는 1개만 메모리에 둔다. 새로 올리면 이전 것은 버린다.
-            self._preview = _Preview(token, self._clock.now(), parsed, summary, new_rows)
+        """HTTP 발급과 분리된 내부 합성 시험용."""
+        with self.issuing_import(data, ledger, "") as (token, _):
             return token
 
-    def _current_preview(self, token: str) -> _Preview:
-        preview = self._preview
-        if (preview is None or not secrets.compare_digest(preview.token.encode(), token.encode())
-                or self._clock.now() - preview.created_at > timedelta(minutes=self._security.preview_ttl_minutes)):
-            raise DashboardError("미리보기가 만료됐습니다. 파일을 다시 올려 주세요.", 410)
+    def _owned_preview(self, key: bytes, owner: str) -> _Preview:
+        preview = self._previews.get(key)
+        if not preview or preview.owner != owner or preview.expires_at <= self._clock.now():
+            raise DashboardError("이 미리보기를 사용할 수 없습니다. 본인 세션에서 다시 대조하세요.", 410)
+        if key in self._confirming:
+            raise DashboardError("이미 확인 중입니다. 원기록을 다시 조회하세요.", 409)
         return preview
 
-    def preview(self, token: str) -> dict:
-        with self._lock:
-            return self._current_preview(token).summary
+    def preview(self, token: str, owner: str = "") -> dict:
+        key = sha256(token.encode()).digest()
+        with self._preview_lock:
+            return self._owned_preview(key, owner).summary
 
-    def commit_import(self, token: str) -> int:
-        """미리보기의 '신규' 행만 저장한다. 차이 행은 덮어쓰지 않는다. 미리보기는 1회만 쓴다."""
-        with self._lock:
-            preview = self._current_preview(token)
-            self._preview = None
+    def _check_import_state(self, preview: _Preview) -> None:
+        summary, rows, targets = self._import_state(preview.parsed)
+        if summary["blocked"] or targets != preview.targets or rows != preview.new_rows:
+            raise DashboardError("대조 대상이 달라졌습니다. 전체 저장을 중지하고 원기록을 다시 대조하세요.", 409)
+
+    def review_import(self, token: str, owner: str) -> dict:
+        key = sha256(token.encode()).digest()
+        with self._preview_lock:
+            preview = self._owned_preview(key, owner)
+        try:
+            self._check_import_state(preview)
+        except Exception:
+            with self._preview_lock:
+                self._previews.pop(key, None)
+            raise
+        # 조회 도중의 만료·다른 탭 확정도 확인한다. 최종 판정은 확정 트랜잭션에서 한다.
+        return self.preview(token, owner)
+
+    @contextmanager
+    def confirming_import(self, token: str, owner: str):
+        key = sha256(token.encode()).digest()
+        with self._preview_lock:
+            preview = self._owned_preview(key, owner)
+            # DB 연결을 대기열로 쓰지 않는다. 로그인·다른 업무의 풀 여유를 남긴다.
+            if len(self._confirming) >= self._config.maximum_confirmations:
+                raise DashboardError("다른 가져오기 처리 중입니다. 원기록을 확인하고 다시 대조하세요.", 409)
+            self._confirming.add(key)
+        committing = retryable = False
+        try:
+            if preview.summary["blocked"]:
+                raise DashboardError("파일 전체 저장을 보류했습니다. 원접수와 다시 대조하세요.", 409)
             if not preview.new_rows:
                 raise DashboardError("새로 저장할 행이 없습니다.", 422)
-            digest = sha256(json.dumps(sorted(d.normalized() for d in preview.new_rows), default=str,
-                                       ensure_ascii=False).encode()).hexdigest()
-            now = self._clock.now()
-            batch = ImportBatch(uuid4(), now, digest, accepted=len(preview.new_rows),
-                                skipped=preview.summary["issue_total"],
-                                sheet_counts={s["sheet"]: s["counts"]["new"] for s in preview.summary["sheets"]})
-            rows = [LedgerEntry(
-                id=uuid4(), kind=d.kind, chart_no=d.chart_no, patient_name=d.patient_name, exam_date=d.exam_date,
-                created_at=now, updated_at=now, source="IMPORT", sex=d.sex, age=d.age,
-                procedure_type=d.procedure_type, specimen_count=d.specimen_count, site=d.site,
-                report_ref=d.report_ref, registered_by=d.registered_by, handed_by=d.handed_by,
-                received_by=d.received_by, entrusted_on=d.entrusted_on, reported_on=d.reported_on,
-                findings=tuple(d.findings), sydney=tuple(d.sydney.items()), result_code=d.result_code,
-                review_codes=tuple(d.review_codes), import_batch_id=batch.id,
-            ) for d in preview.new_rows]
-            self._write(inserted=rows, import_batch=batch)
-            return len(rows)
+            # 1B 수기 접수와 같은 집합 잠금. DB·규칙·감사 대기 중 서비스 잠금을 잡지 않는다.
+            with (database_transaction(self.engine) if self.persistent else self._lock) as db:
+                if self.persistent:
+                    db.exec_driver_sql("SELECT set_config('lock_timeout', %s, true)",
+                                       (f"{self._config.confirmation_lock_ms}ms",))
+                    on_rollback(self._tasks.invalidate_sync)
+                    FormJournal(self.engine, self._clock).lock()
+                    try:
+                        self._store.lock_entries(preview.targets)
+                    except ConcurrentUpdate:
+                        raise DashboardError("대조 대상이 처리 중입니다. 원접수를 다시 대조하세요.", 409) from None
+                self._check_import_state(preview)
+                self._check_expiry(preview)
+                ids = self._insert_import(preview)
+                subjects = [str(e.patient_id) for e in self._store.entries() if e.id in ids and e.patient_id]
+                if self.persistent and len(subjects) != len(ids):
+                    raise UserError("감사 대상이 일치하지 않습니다. 원접수를 다시 대조하세요.", 500)
+                yield len(ids), subjects, preview.batch_id.hex[:12]
+                if self.persistent:
+                    self._check_expiry(preview)
+                committing = True
+        except Exception as error:
+            if isinstance(error, DBAPIError) and getattr(error.orig, "sqlstate", None) == "55P03":
+                raise DashboardError("잠금 대기 시간을 넘겼습니다. 원기록을 확인하고 다시 대조하세요.", 409) from None
+            # COMMIT 직전까지는 업무 예외로 롤백된다. 이후에는 PostgreSQL이 거부를
+            # 명시한 지연 제약 오류만 재시도한다. 연결 단절·반환 뒤 예외는 결과 불명이다.
+            disconnected = isinstance(error, DBAPIError) and error.connection_invalidated
+            rejected = (isinstance(error, DBAPIError)
+                        and getattr(error.orig, "sqlstate", None) in {"P0001", "23503", "23505", "23514"})
+            retryable = (self.persistent and not isinstance(error, DashboardError) and not disconnected
+                         and (not committing or rejected))
+            raise
+        finally:
+            with self._preview_lock:
+                if not retryable:
+                    self._previews.pop(key, None)
+                self._confirming.discard(key)
+
+    def _check_expiry(self, preview: _Preview) -> None:
+        if preview.expires_at <= self._clock.now():
+            raise DashboardError("미리보기가 만료됐습니다. 다시 대조하세요.", 410)
+
+    def commit_import(self, token: str) -> int:
+        with self.confirming_import(token, "") as (count, _, _):
+            return count
+
+    def _insert_import(self, preview: _Preview) -> set[UUID]:
+        digest = sha256(json.dumps(sorted((d.normalized() for d in preview.new_rows), key=repr), default=str,
+                                   ensure_ascii=False).encode()).hexdigest()
+        now = self._clock.now()
+        batch = ImportBatch(preview.batch_id, now, digest, accepted=len(preview.new_rows),
+                            skipped=preview.summary["issue_total"],
+                            sheet_counts={s["sheet"]: s["counts"]["new"] for s in preview.summary["sheets"]})
+        rows = [LedgerEntry(
+            id=uuid4(), kind=d.kind, chart_no=d.chart_no, patient_name=d.patient_name, exam_date=d.exam_date,
+            created_at=now, updated_at=now, source="IMPORT", sex=d.sex, age=d.age,
+            procedure_type=d.procedure_type, specimen_count=d.specimen_count, site=d.site,
+            report_ref=d.report_ref, registered_by=d.registered_by, handed_by=d.handed_by,
+            received_by=d.received_by, entrusted_on=d.entrusted_on, reported_on=d.reported_on,
+            findings=tuple(d.findings), sydney=tuple(d.sydney.items()), result_code=d.result_code,
+            review_codes=tuple(d.review_codes), import_batch_id=batch.id,
+        ) for d in preview.new_rows]
+        self._write(inserted=rows, import_batch=batch)
+        return {row.id for row in rows}
 
     # ---------- 엑셀 출력
 
@@ -1366,7 +1549,8 @@ class ManualDashboardService:
                                            "no_followup_reason": extra.get("reason", "")})
                 seed.append(entry)
             self._store.replace_all(seed)
-            self._preview = None
+            with self._preview_lock:
+                self._previews.clear()
             if isinstance(self._tasks.store, MemoryTaskStore):
                 self._tasks.store.clear()
             self._tasks.run()

@@ -206,3 +206,22 @@ def test_pdf_confirmation_does_not_queue_behind_unrelated_audit(logged, loopback
         else:
             assert b.post(commit_x, data=data_x).status_code == 422
             assert lab.case(x) == after
+
+
+def test_pdf_deferred_audit_failure_releases_reservation_for_one_manual_retry(logged, loopback_listener):
+    client, service = logged
+    lab = client.app.state.lab_service
+    with (loopback_server(client.app, {}, loopback_listener) as url,
+          loopback_client(url, "firstshift", auth.PASSWORD) as a):
+        key, path, body = pdf_preview(a, service.engine, 1)
+        before = lab.case(key)
+        with auth.delayed_review_rollback(service.engine, "lab_pdf_commit"):
+            failed = a.post(path, data=body)
+            assert failed.status_code == 500 and "자동 재전송" in failed.text
+        assert lab.case(key) == before
+        assert not any(r.target_type == "lab_pdf_commit" for r in auth.logs(service.engine))
+        assert path in a.get(path.replace("/commit/", "/preview/")).text
+        assert a.post(path, data=body).status_code == 303
+        assert a.post(path, data=body).status_code == 404
+        assert lab.case(key).version == before.version + 1 and lab.case(key).record.received
+        assert sum(r.target_type == "lab_pdf_commit" for r in auth.logs(service.engine)) == 1
