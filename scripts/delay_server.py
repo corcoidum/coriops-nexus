@@ -9,6 +9,7 @@ from threading import Event
 from time import monotonic_ns, sleep
 
 import anyio
+from sqlalchemy import event
 import uvicorn
 
 from app.kernel.diagnostics import protect_server_logs
@@ -29,6 +30,13 @@ async def main():
     get = pool._pool.get
     service = app.state.lab_service
     check = service.check
+
+    @event.listens_for(app.state.dashboard_service.engine, "handle_error")
+    def observe_session_conflict(context):
+        # SQL 원문과 인수는 내보내지 않는다. 시간 초과로 같은 503을 받은 경우와 구별한다.
+        if (context.statement == "LOCK TABLE auth_sessions IN ROW EXCLUSIVE MODE NOWAIT"
+                and getattr(context.original_exception, "sqlstate", None) == "55P03"):
+            times["session_nowait"] = monotonic_ns()
 
     def after_commit(*args, **kwargs):
         check(*args, **kwargs)

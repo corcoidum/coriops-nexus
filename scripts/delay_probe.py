@@ -15,7 +15,7 @@ import httpx
 
 from app.kernel.access_log import AccessLogger, LOCK_KEY
 from app.kernel.auth import AuthService
-from scripts.hold_probe import Database, receipt, ref, hold, check
+from scripts.hold_probe import Database, GATE, receipt, ref, hold, check
 from scripts.privacy_probe import sign_in
 import test_auth_access_log as auth
 
@@ -23,7 +23,7 @@ import test_auth_access_log as auth
 # 모두 별도 원의뢰로 시작한다. 확정·보류 대조군 외에는 v3, 미종결, 감사 0건이어야 한다.
 CASES = {"normal": "01", "control": "02", "pool": "03", "worker": "04", "commit": "05", "hold": "06",
          "business": "07", "audit": "08", "hold_audit": "09", "unknown": "10", "expired": "11",
-         "service": "12", "session": "13"}
+         "service": "12", "session": "13", "table_short": "14", "table_long": "15"}
 
 
 @contextmanager
@@ -67,7 +67,8 @@ def returned(db, command):
     state = command()
     assert not any(state[k] for k in ("queued", "borrowed", "used", "reserved", "held"))
     assert db.read("""SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING(pid)
-        WHERE a.usename='nexus_app' AND (l.locktype='advisory' OR l.mode='RowExclusiveLock' OR NOT l.granted)""") == [(0,)]
+        WHERE a.usename='nexus_app' AND (l.locktype='advisory' OR l.mode='RowExclusiveLock'
+            OR l.relation='auth_sessions'::regclass OR NOT l.granted)""") == [(0,)]
 
 
 def guidance(result, expected, code=500):
@@ -247,6 +248,73 @@ def preflight(db, a, b, command, name, key):
     print(name, result.status_code, "not_started")
 
 
+def activity(db, username):
+    [(last,)] = db.read("""SELECT s.last_activity_at FROM auth_sessions s JOIN staff t ON s.staff_id=t.id
+        WHERE t.username=%s AND s.revoked_at IS NULL""", username)
+    return last
+
+
+def session_table(db, a, b, command, name, key):
+    """활동 UPDATE를 막는 SHARE 잠금. 검사 순서는 시계 대신 PG 차단 관계와 HTTP 완료로 정한다."""
+    path = f"/lab/cases/{key}/"
+    mark = dict(csrf_token=auth.csrf(a), version=3, critical_items=["AST"])
+    close = fresh(b, key, 3)
+    before, last = db.business(), activity(db, "closer")
+    times = {}
+    with auth.delayed_review_rollback(db.owner), ThreadPoolExecutor(2) as workers:
+        with db.owner.begin() as blocker:
+            with db.owner.begin() as gate:
+                first = auth.wait_for_review_commit(gate, workers, a, path, mark)
+                times["review_wait"] = monotonic_ns()
+                blocker.exec_driver_sql("LOCK TABLE auth_sessions IN SHARE MODE")
+                command("control")
+                result = b.post(path + "check", data=close)
+                times["rejected"] = monotonic_ns()
+                guidance(result, 0, 503)
+                times.update(command()["times"])
+                assert times["review_wait"] < times["arrival"] < times["session_nowait"] < times["rejected"]
+                assert not first.done() and db.read("""SELECT 1 FROM pg_locks WHERE locktype='advisory'
+                    AND objid=%s AND NOT granted""", GATE) == [(1,)]
+                verify(db, name, key)
+            assert first.result(timeout=3).status_code == 500 and db.business() == before
+            times["rolled_back"] = monotonic_ns()
+            # 일반 조회는 같은 SHARE 아래에서 이전처럼 활동 갱신을 기다려야 한다.
+            ordinary = workers.submit(a.get, "/account/password")
+            pid = blocker.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+            until = monotonic() + 3
+            while not db.read("""SELECT 1 FROM pg_locks JOIN pg_stat_activity USING(pid)
+                    WHERE usename='nexus_app' AND relation='auth_sessions'::regclass AND NOT granted
+                    AND mode='RowExclusiveLock' AND %s=ANY(pg_blocking_pids(pid))""", pid):
+                assert not ordinary.done() and monotonic() < until
+                sleep(.005)
+            # 긴 대조군만 기존 1초 후보 제한보다 길게 유지한다. 거절은 이미 양쪽 모두 확인했다.
+            if name == "table_long":
+                sleep(1.1)
+            assert not ordinary.done()
+            times["release"] = monotonic_ns()
+        assert ordinary.result(timeout=3).status_code == 200
+    returned(db, command)
+    assert db.business() == before and activity(db, "closer") == last
+    verify(db, name, key)
+    times["verified"] = monotonic_ns()
+    print(name, result.status_code, "late 0 us",
+          {k: (v - times["review_wait"]) // 1000 for k, v in sorted(times.items(), key=lambda p: p[1])})
+    recover(db, a, b, name, key, review=True)
+
+
+def compatible(db, a, b, key):
+    form = fresh(b, key, 3)
+    last = activity(db, "closer")
+    # 다른 갱신자가 이미 보유한 모드와 호환돼야 한다. 더 강한 표 잠금으로 직렬화하지 않는다.
+    with db.app.begin() as writer, ThreadPoolExecutor(2) as workers:
+        writer.exec_driver_sql("LOCK TABLE auth_sessions IN ROW EXCLUSIVE MODE")
+        close = workers.submit(b.post, f"/lab/cases/{key}/check", data=form)
+        assert a.get("/account/password").status_code == 200
+        assert close.result(timeout=3).status_code == 303
+        assert activity(db, "closer") > last
+    verify(db, "normal", key, 4, closed=1)
+
+
 def unrelated(db, b, command):
     # 살려 둔 별도 세션의 로그인과 조회는 기존 대기 방식을 유지한다.
     with httpx.Client(base_url=b.base_url, trust_env=False, timeout=10) as c, ThreadPoolExecutor(2) as workers:
@@ -286,8 +354,9 @@ def main():
             key = receipt(db, a, tail, "T-4C" + tail)
             verify(db, name, key)
             if name == "normal":
-                assert check(b, key).status_code == 303
-                verify(db, name, key, 4, closed=1)
+                compatible(db, a, b, key)
+            elif name in ("table_short", "table_long"):
+                session_table(db, a, b, command, name, key)
             elif name == "hold":
                 assert hold(a, key).status_code == 303
                 assert check(b, key, 4).status_code == 409
