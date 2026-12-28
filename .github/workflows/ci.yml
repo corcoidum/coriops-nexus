@@ -74,6 +74,10 @@ jobs:
         run: python3 scripts/delay_rehearsal.py
       - name: 별도 합성 PG16 출력 동시 한도·준비 취소·게시와 접수 경합 대조
         run: python3 scripts/output_wait_rehearsal.py
+      - name: 새 격리 PG16 수기 장부·합성 가져오기·규칙 잠금과 대용량 대조
+        run: |
+          python3 scripts/ledger_wait_rehearsal.py
+          python3 scripts/close_rehearsal.py manual_wait
 
   # 구버전의 실제 서버로 복원본의 쓰기 차단을 확인한다. 고정 커밋이 필요해 전체 이력을 받는다.
   restore-isolation:

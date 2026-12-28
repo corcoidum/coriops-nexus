@@ -22,15 +22,30 @@ async def main():
         raise RuntimeError("SYNTHETIC_ONLY")
     block_outbound_sockets(*database_address())
     check_runtime()
-    from app.main import app
+    from app.main import app as default_app, create_app
+    imports = sys.argv[2:] == ["imports"]
+    app = create_app(synthetic_imports=True) if imports else default_app
 
     pool = app.state.dashboard_service.engine.pool
     limiter = anyio.to_thread.current_default_thread_limiter()
     times = {}
+    if imports:
+        from scripts.ledger_wait_probe import instrument
+        instrument(app.state.dashboard_service, times)
     get = pool._pool.get
     service = app.state.lab_service
     check = service.check
     record = app.state.access_log.record
+
+    def lose_result_reply(**kwargs):
+        from app.kernel.database import after_commit
+
+        def lost():
+            raise ConnectionError("SYNTHETIC_AFTER_RESULT")
+
+        record(**kwargs)
+        if kwargs["target_type"] == "ledger_result":
+            after_commit(app.state.dashboard_service.engine, lost)
 
     def lose_publication_reply(**kwargs):
         record(**kwargs)
@@ -113,6 +128,8 @@ async def main():
                 service.check = expired
             elif command == "unknown":
                 service.check = after_commit
+            elif command == "result_unknown" and imports:
+                app.state.access_log.record = lose_result_reply
             elif command == "output_unknown":
                 app.state.access_log.record = lose_publication_reply
             elif command == "release":

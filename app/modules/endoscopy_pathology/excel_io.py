@@ -80,6 +80,7 @@ class LedgerAppConfig:
     sexes: dict[str, str]
     short_result_pattern: re.Pattern
     max_rows_per_sheet: int
+    manual_writes: dict[str, int]
     maximum_confirmations: int
     confirmation_lock_ms: int
     export: dict
@@ -98,12 +99,15 @@ class LedgerAppConfig:
             value = raw["export"][key]
             if type(value) is not int or value <= 0:
                 raise ValueError("INVALID_EXPORT_LIMIT")
+        writes = raw["manual_writes"]
+        if any(type(writes[k]) is not int or writes[k] <= 0 for k in ("maximum_in_flight", "lock_ms", "request_ms")):
+            raise ValueError("INVALID_MANUAL_WRITES")
         confirmations = raw["import_confirmations"]
         capacity, timeout = int(confirmations["maximum_in_flight"]), int(confirmations["lock_timeout_ms"])
         if min(capacity, timeout) <= 0:
             raise ValueError("INVALID_IMPORT_CONFIRMATIONS")
         return cls(
-            maximum_confirmations=capacity, confirmation_lock_ms=timeout,
+            manual_writes=writes, maximum_confirmations=capacity, confirmation_lock_ms=timeout,
             kinds=raw["kinds"], fields={k: tuple(v) for k, v in raw["fields"].items()},
             required_fields=tuple(raw["required_fields"]), ignored_headers=frozenset(raw["ignored_headers"]),
             procedure_types=raw["procedure_types"], sexes=raw["sexes"],

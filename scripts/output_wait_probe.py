@@ -130,18 +130,18 @@ def wave(db, command, plan, staff, observer, baseline, locked):
     return elapsed
 
 
-def publication(db, command, plan, staff, observer):
+def publication(db, command, plan, staff, observer, *, serialized=False):
     # 준비 SHARE 뒤에 쓰기를 먼저 줄 세운다. 업무 코드를 멈추거나 게시 경로를 대체하지 않는다.
     item, client, fields = issue(plan, staff, 32)
     _, second, csrf = staff[1]
     new = dict(intake(second, "BIOPSY", "T-4C34", str(DAYS[-1])), csrf_token=csrf)
     plan.check()
-    for name, path in (("dashboard", "/dashboard"), ("lab", "/lab")):
+    for name, path in (("dashboard", "/dashboard"), ("clo", "/clo"), ("lab", "/lab")):
         page, ms = timed(client.get, path)
         assert page.status_code == 200
         print("idle", name, ms)
     row = "relation='exams'::regclass AND mode='RowExclusiveLock'"
-    with ThreadPoolExecutor(6) as workers:
+    with ThreadPoolExecutor(7) as workers:
         with db.app.begin() as writer:
             with db.owner.begin() as gate:
                 gate.exec_driver_sql("SELECT pg_advisory_xact_lock(%s)", (LOCK_KEY,))
@@ -156,18 +156,24 @@ def publication(db, command, plan, staff, observer):
             registration = workers.submit(timed, second.post, REGISTER, data=new)
             wait_for(1, db, row)
             view = workers.submit(timed, client.get, "/dashboard")
+            clo = workers.submit(timed, second.get, "/clo")
             other = workers.submit(timed, second.get, "/lab")
             unrelated = workers.submit(login, observer)
             sleep(1)
-            assert not any(job.done() for job in (view, output, registration))
+            state = command()
+            print("publication_used_workers", state["used"], state["borrowed"])
+            assert not output.done() and not registration.done()
+            assert view.done() == clo.done() == (not serialized)
             assert other.done() and unrelated.done()
         page, publish_ms = output.result()
         item.response(page, 303, "PUBLISHED")
         registered, intake_ms = registration.result()
         dashboard, view_ms = view.result()
+        clo_page, clo_ms = clo.result()
+        assert clo_page.status_code == 200
         lab, lab_ms = other.result()
         assert registered.status_code == 303 and dashboard.status_code == lab.status_code == 200
-        print("overlap_ms", dict(output=publish_ms, intake=intake_ms, dashboard=view_ms,
+        print("overlap_ms", dict(output=publish_ms, intake=intake_ms, dashboard=view_ms, clo=clo_ms,
                                  lab=lab_ms, login=unrelated.result()))
     assert db.read("""SELECT p.chart_no,e.exam_date,e.version,f.actor_id,a.actor_id
         FROM patients p JOIN exams e ON p.id=e.patient_id JOIN form_events f ON f.result_id=e.id
@@ -227,7 +233,7 @@ def main():
             item.response(client.post(PATH, data=fields), 303, "PUBLISHED")
             plan.check()
             print("fresh request published 1")
-        publication(db, command, plan, staff, observer)
+        publication(db, command, plan, staff, observer, serialized=baseline)
         if not baseline:
             unknown(db, command, plan, staff)
         returned(db, command)

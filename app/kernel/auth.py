@@ -317,7 +317,8 @@ class AuthService:
         # 요청마다의 활동 시각 갱신이다. 업무 저장 결과(WriteOutcome)에는 넣지 않는다.
         with self._engine.begin() as connection:
             apply_limits(connection)
-            guarded = limit.get() is not None
+            active = limit.get()
+            guarded = active is not None and active.session_nowait
             if guarded:
                 # 행 NOWAIT만으로는 활동 시각 UPDATE의 테이블 잠금 대기를 막지 못한다.
                 # 같은 거래에서 갱신에 필요한 모드를 먼저 잡는다. 다른 세션의 갱신과는 호환된다.

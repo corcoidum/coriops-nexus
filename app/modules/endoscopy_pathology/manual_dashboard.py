@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Callable
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from hashlib import blake2s, sha256
@@ -24,13 +24,13 @@ import unicodedata
 from uuid import UUID, uuid4
 
 from openpyxl import Workbook
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, TimeoutError as PoolTimeout
 import yaml
 
 from app.kernel.access_log import AccessLogger
 from app.kernel.calendar import ClinicCalendar
 from app.kernel.clock import Clock, SystemClock
-from app.kernel.database import after_commit, on_rollback, transaction as database_transaction
+from app.kernel.database import after_commit, in_transaction, on_rollback, transaction as database_transaction
 from app.kernel.export_path import local_directory
 from app.kernel.form_requests import FormJournal, Submission, conflict
 from app.kernel.tasks import MemoryTaskStore, PostgresTaskStore, RuleBook, TaskEngine, TaskStore
@@ -168,7 +168,9 @@ class ManualDashboardService:
             self._config.export["directory_env"], "")
         self._handoff_kinds = self._config.handoff_kinds
         self._review_kinds = self._config.review_kinds
-        self._lock = RLock()
+        self._local_lock = RLock()
+        self.manual_writes = self._config.manual_writes
+        self._write_slots = BoundedSemaphore(self.manual_writes["maximum_in_flight"])
         self.maximum_outputs = self._config.export["maximum_in_flight"]
         self._output_slots = BoundedSemaphore(self.maximum_outputs)
         self._preview_lock = RLock()
@@ -210,6 +212,35 @@ class ManualDashboardService:
         """DB 저장소의 연결. 로그인·접속기록이 같은 DB를 쓴다."""
         return self._store._engine
 
+    @property
+    def _lock(self):
+        # DB 업무 안에서는 원행 NOWAIT·버전과 접수 집합 잠금으로 보호한다.
+        # 메모리 시연과 직접 호출, 장부 조회 간 전체 규칙 실행은 기존처럼 직렬화한다.
+        if self.persistent and in_transaction(self.engine):
+            return nullcontext()
+        return self._local_lock
+
+    @contextmanager
+    def manual_transaction(self):
+        if not self.persistent:
+            with self.transaction():
+                yield
+            return
+        if not self._write_slots.acquire(blocking=False):
+            raise DashboardError("동시 저장 한도로 이번 요청은 시작하지 않았습니다. 재전송을 중지하고 원기록과 대조하세요.", 409)
+        try:
+            with database_transaction(self.engine):
+                on_rollback(self._tasks.invalidate_sync)
+                yield
+        except (PoolTimeout, TimeoutError) as error:
+            raise DashboardError("장부 처리 시간이 지났습니다.", 503) from error
+        except DBAPIError as error:
+            if getattr(error.orig, "sqlstate", None) in ("55P03", "57014"):
+                raise DashboardError("장부 대기 시간이 지났습니다.", 503) from error
+            raise
+        finally:
+            self._write_slots.release()
+
     @contextmanager
     def transaction(self):
         """장부 변경·할 일·접속기록을 같은 업무로 저장한다. HTTP 핸들러 안에서 사용한다."""
@@ -243,7 +274,7 @@ class ManualDashboardService:
     @contextmanager
     def edit_transaction(self, entry_ids=(), *, handoff_form=None):
         """중지와 겹친 쓰기는 공용 잠금을 기다리기 전에 원접수에서 거부한다."""
-        with ExitStack() as locks, database_transaction(self.engine) if self.persistent else self.transaction():
+        with self.manual_transaction():
             form = handoff_form() if handoff_form else None
             if self.persistent and not (form and form.result_id):
                 if form:
@@ -252,9 +283,6 @@ class ManualDashboardService:
                     self._store.lock_entries(entry_ids)
                 except ConcurrentUpdate:
                     raise DashboardError("다른 작업이 진행 중입니다. 중지하고 담당자와 원접수를 다시 대조하세요.", 409) from None
-                # 서비스 잠금은 COMMIT까지 유지한다. 인계 대상 전체는 이후 집합 잠금 아래 다시 읽는다.
-                locks.enter_context(self._lock)
-                on_rollback(self._tasks.invalidate_sync)
                 if form:
                     form.journal.lock()
             yield form
@@ -1245,8 +1273,10 @@ class ManualDashboardService:
             # 1B 수기 접수와 같은 집합 잠금. DB·규칙·감사 대기 중 서비스 잠금을 잡지 않는다.
             with (database_transaction(self.engine) if self.persistent else self._lock) as db:
                 if self.persistent:
-                    db.exec_driver_sql("SELECT set_config('lock_timeout', %s, true)",
-                                       (f"{self._config.confirmation_lock_ms}ms",))
+                    db.exec_driver_sql("""
+                        SELECT set_config(name, least(NULLIF(setting::int, 0), %s)::text, true)
+                        FROM pg_settings WHERE name='lock_timeout'
+                    """, (self._config.confirmation_lock_ms,))
                     on_rollback(self._tasks.invalidate_sync)
                     FormJournal(self.engine, self._clock).lock()
                     try:
@@ -1264,8 +1294,9 @@ class ManualDashboardService:
                     self._check_expiry(preview)
                 committing = True
         except Exception as error:
-            if isinstance(error, DBAPIError) and getattr(error.orig, "sqlstate", None) == "55P03":
-                raise DashboardError("잠금 대기 시간을 넘겼습니다. 이 폼은 폐기했습니다. 원기록 확인 후 새로 대조하세요.", 409) from None
+            if (not committing and isinstance(error, DBAPIError) and not error.connection_invalidated
+                    and getattr(error.orig, "sqlstate", None) in ("55P03", "57014")):
+                raise DashboardError("DB 대기 시간이 끝났거나 처리가 중단됐습니다. 이 폼은 폐기했습니다. 원기록 확인 후 새로 대조하세요.", 409) from None
             # COMMIT 직전까지는 업무 예외로 롤백된다. 이후에는 PostgreSQL이 거부를
             # 명시한 지연 제약 오류만 재시도한다. 연결 단절·반환 뒤 예외는 결과 불명이다.
             disconnected = isinstance(error, DBAPIError) and error.connection_invalidated

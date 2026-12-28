@@ -1,7 +1,9 @@
 """진료일·씨젠 수령 시각 계산. config/clinic.yaml이 원천이다."""
 
-from datetime import date, time
+from dataclasses import replace
+from datetime import date, time, timedelta
 
+import holidays
 import pytest
 
 from app.kernel.calendar import ClinicCalendar
@@ -41,6 +43,20 @@ def test_business_days_skip_the_anchor_day_and_closed_days(calendar):
     # 10/02(금) → 10/03 토 공휴일, 10/04 일, 10/05 대체공휴일, 10/06·10/07 → 2진료일
     assert calendar.business_days_between(date(2026, 10, 2), date(2026, 10, 7)) == 2
     assert calendar.business_days_between(date(2026, 11, 5), date(2026, 11, 5)) == 0
+
+
+def test_cached_holidays_match_each_year_and_keep_clinic_overrides(calendar):
+    for year in (2025, 2026, 2027, 2028):
+        published = holidays.country_holidays(calendar.country, years=year)
+        day = date(year, 1, 1)
+        while day.year == year:
+            expected = (calendar.closing_times[day.weekday()] is not None
+                        and day not in published and day not in calendar.temporary_closures)
+            assert calendar.is_clinic_day(day) == expected
+            day += timedelta(days=1)
+    day = date(2026, 11, 5)
+    assert calendar.is_clinic_day(day)
+    assert not replace(calendar, temporary_closures=frozenset({day})).is_clinic_day(day)
 
 
 def test_subtract_business_days_is_the_inverse_on_clinic_days(calendar):
