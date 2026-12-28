@@ -27,11 +27,11 @@ CASES = {"normal": "01", "control": "02", "pool": "03", "worker": "04", "commit"
 
 
 @contextmanager
-def server(port):
+def server(port, *, imports=False):
     env = {k: os.environ[k] for k in ("PATH", "PYTHONPATH", "SYNTHETIC_PROBE", "PGHOST", "PGDATABASE")}
     env.update(PGUSER="nexus_app", PGPASSWORD=os.environ["CORIOPS_APP_PASSWORD"],
                CORIOPS_DATABASE_URL="postgresql+psycopg://", CORIOPS_EXPORT_DIR="/tmp", PYTHONDONTWRITEBYTECODE="1")
-    with subprocess.Popen([sys.executable, "-m", "scripts.delay_server", str(port)], env=env, text=True,
+    with subprocess.Popen([sys.executable, "-m", "scripts.delay_server", str(port), *(["imports"] if imports else [])], env=env, text=True,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
         def line():
             assert select.select([process.stdout], [], [], 10)[0]
