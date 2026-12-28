@@ -12,11 +12,12 @@ from app.modules.endoscopy_pathology.ledger_db import PostgresStore
 from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
 from app.modules.screening_lab.dashboard import LabDashboardService
 from app.modules.screening_lab.store import PostgresLabStore
+from scripts.backup_lab_check import check_lab_app, check_lab_sql
 from scripts.backup_seed import FixedClock
 from scripts.prepare_db import TABLES
 
 
-AUDIT_TABLES = ("access_logs", "access_log_reviews", "permission_history", "ledger_exports")
+PROTECTED_TABLES = ("access_logs", "access_log_reviews", "permission_history", "ledger_exports", "lab_orders", "lab_holds")
 
 
 # 접수 순서와 이월·회신을 먼저 정한 대조용 원본. seed·DB·출력 파일로부터 만들지 않는다.
@@ -27,7 +28,13 @@ ORIGINAL = (
     ("CLO", "T-2001", "2026-10-31", "RESULT_PENDING", None, None, None, None),
     ("CLO", "T-2002", "2026-11-05", "CLOSED", None, "2026-11-05", None, None),
     ("LAB", "T-3001", "2026-10-31", "RESULT_PENDING", None, None, None, ""),
-    ("LAB", "T-BACKUP0001", "2026-11-05", "CHECK_PENDING", None, "2026-11-05", None, "TEST-BACKUP-0001"),
+    ("LAB", "T-BACKUP0001", "2026-11-05", "REVIEW_PENDING", None, "2026-11-05", None, "TEST-BACKUP-0001"),
+    ("LAB", "T-3101", "2026-11-05", "CRITICAL_PENDING", None, "2026-11-05", None, "TEST-LAB-01"),
+    ("LAB", "T-3102", "2026-11-05", "CHECK_PENDING", None, "2026-11-05", None, "TEST-LAB-02"),
+    ("LAB", "T-3103", "2026-11-05", "CRITICAL_PENDING", None, "2026-11-05", None, "TEST-LAB-03"),
+    ("LAB", "T-3104", "2026-11-05", "REVIEW_PENDING", None, "2026-11-05", None, "TEST-LAB-04"),
+    ("LAB", "T-3105", "2026-11-05", "HOLD", None, "2026-11-05", None, "TEST-LAB-05"),
+    ("LAB", "T-3106", "2026-11-05", "HOLD", None, "2026-11-05", None, "TEST-LAB-06"),
 )
 
 
@@ -43,6 +50,7 @@ def check_handoffs(rows):
 
 
 def database_rows(db):
+    check_lab_sql(db)
     check_handoffs(db.exec_driver_sql("""
         SELECT h.case_count, h.specimen_count, count(s.exam_id), sum(s.specimen_count)
         FROM ledger_handoffs h LEFT JOIN specimens s ON s.handoff_id=h.id GROUP BY h.id
@@ -58,16 +66,23 @@ def database_rows(db):
         LEFT JOIN exam_results r ON r.exam_id=e.id
         UNION ALL
         SELECT 'LAB', p.chart_no, l.received_date::text,
-          CASE WHEN NOT l.result_received AND l.items='[]' THEN 'RESULT_PENDING'
-               WHEN l.checked_at IS NULL AND l.result_entered_by='backup-check'
+          CASE WHEN EXISTS(SELECT FROM lab_holds WHERE case_id=l.id) THEN 'HOLD'
+               WHEN NOT l.result_received AND l.items='[]' THEN 'RESULT_PENDING'
+               WHEN l.checked_at IS NULL AND l.review_history->-1->>'action'='REVIEW_STARTED'
+                 THEN 'REVIEW_PENDING'
+               WHEN l.checked_at IS NULL AND l.reviewed_at IS NOT NULL AND l.critical_marked_at IS NOT NULL
+                 THEN CASE WHEN l.critical_reported_at IS NULL THEN 'CRITICAL_PENDING' ELSE 'CHECK_PENDING' END
+               WHEN l.checked_at IS NULL AND l.reviewed_at IS NULL AND l.reviewed_by IS NULL
+                 AND l.review_history='[]' AND l.result_entered_by='backup-check'
                  AND ((l.items->0->>'value'='52' AND l.report_ref='TEST-BACKUP-0001') OR
-                      (l.result_received AND l.items='[]' AND l.report_ref='TEST-RECOVERY-02')) THEN 'CHECK_PENDING' END,
+                      (l.result_received AND l.items='[]' AND l.report_ref='TEST-RECOVERY-02')) THEN 'REVIEW_PENDING' END,
           l.entrusted_date::text, l.report_date::text, NULL, l.report_ref
         FROM lab_cases l LEFT JOIN patients p ON l.patient_id=p.id
     """).tuples().all()
 
 
 def app_rows(engine, clock=None):
+    check_lab_app(engine, clock or FixedClock())
     store = PostgresStore(engine)
     service = ManualDashboardService(clock=clock or FixedClock(), store=store)
     lab = LabDashboardService(clock=clock or FixedClock(), store=PostgresLabStore(engine))
@@ -106,7 +121,7 @@ def check_owners(rows):
 def check_triggers(rows):
     # PostgreSQL 16 tgtype 플래그. BEFORE(2), ROW(1), DELETE(8), UPDATE(16), TRUNCATE(32).
     expected = {(table, f"{table}_{suffix}", flags, "O", True, True)
-                for table in AUDIT_TABLES
+                for table in PROTECTED_TABLES
                 for suffix, flags in (("no_update", 2 | 1 | 8 | 16), ("no_truncate", 2 | 32))}
     if {tuple(row) for row in rows} != expected:
         raise ValueError("APPEND_ONLY_TRIGGER_MISMATCH")
@@ -212,7 +227,7 @@ def main():
     if mode == "snapshot":
         with engine.connect() as db:
             print(json.dumps(snapshot(db)))
-    elif mode == "app" and target[0] == "restore" and os.environ.get("PGUSER") == "nexus_app":
+    elif mode == "app" and os.environ.get("PGUSER") == "nexus_app":
         check_rows(app_rows(engine))
         print("APP_CHECK_OK")
     else:

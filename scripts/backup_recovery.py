@@ -5,6 +5,7 @@ from io import BytesIO
 import json
 import os
 import sys
+from uuid import UUID
 
 from openpyxl import Workbook
 from sqlalchemy import create_engine, text
@@ -110,7 +111,7 @@ def review_clo(service):
 # 시험자가 독립 원접수와 수기 장부에서 각각 확인한 합성 증빙. 운영 입력을 받지 않는다.
 INTAKE = ("T-3002", date(2026, 11, 5))
 EXCEL = ("T-3002", date(2026, 11, 5), "TEST-RECOVERY-02", date(2026, 11, 6))
-RECOVERED = (*ORIGINAL, ("LAB", "T-3002", "2026-11-05", "CHECK_PENDING", None, "2026-11-06", None,
+RECOVERED = (*ORIGINAL, ("LAB", "T-3002", "2026-11-05", "REVIEW_PENDING", None, "2026-11-06", None,
                          "TEST-RECOVERY-02"))
 
 
@@ -144,8 +145,9 @@ def rehearse(engine, anchor, baseline, *, intake=INTAKE, excel=EXCEL):
         holds.extend(["취소 근거 확인", "과거 인계일 보존 불가"])
         staff = db.execute(text("SELECT id FROM staff WHERE username='backup-check'")).scalar_one()
         case = lab.register(chart_no=intake[0], patient_name="합성보충", received_date=intake[1],
-                            exam_kinds=["일반검진6종"], registered_by="backup-check")
-        lab.enter_result(case, report_ref=excel[2], report_date=excel[3],
+                            exam_kinds=["일반검진6종"], registered_by="backup-check",
+                            intake_id=UUID("00000000-0000-0000-0000-000000003002"), report_ref=ref)
+        lab.enter_result(case, version=1, report_ref=excel[2], report_date=excel[3],
                          rows=[], qualitative={}, no_flagged=True, entered_by="backup-check")
         logger.record(actor_id=staff, actor_label="backup-check", client_ip="local",
                       action="CREATE", target_type="synthetic_supplement", subjects=[intake[0]], detail_count=1)
@@ -184,11 +186,13 @@ def recheck(db, baseline_count):
 
 def main():
     if (os.environ.get("CORIOPS_BACKUP_REHEARSAL"), os.environ.get("PGHOST"),
-            os.environ.get("PGDATABASE")) != ("1", "restore", "coriops_restore_test"):
+            os.environ.get("PGDATABASE")) != ("1", "restore", "trial_supplement_restore_test"):
         raise SystemExit("SYNTHETIC_RESTORE_DB_REQUIRED")
     engine = create_engine("postgresql+psycopg://", hide_parameters=True)
     with engine.connect() as db:
-        role = db.exec_driver_sql("SELECT session_user").scalar_one()
+        database, role = db.exec_driver_sql("SELECT current_database(), session_user").one()
+        if database != "trial_supplement_restore_test":
+            raise SystemExit("SYNTHETIC_RESTORE_DB_REQUIRED")
     if role == "nexus_app":
         context = json.load(sys.stdin)
         rehearse(engine, context["anchor"], context["tables"])

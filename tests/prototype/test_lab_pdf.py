@@ -1,9 +1,13 @@
 """PDF 추출·환자 대조·직원 확정·만료와 중복 방지. 합성 파일만 쓴다."""
 
+from asyncio import CancelledError
 from dataclasses import replace
 from datetime import date, timedelta
+from io import BytesIO
+from types import SimpleNamespace
 from uuid import uuid4
 
+from fastapi import UploadFile
 from fastapi.testclient import TestClient
 import pytest
 
@@ -12,7 +16,10 @@ from app.kernel.web import UserError
 from app.main import create_app
 from app.modules.endoscopy_pathology.manual_dashboard import ManualDashboardService
 from app.modules.screening_lab.dashboard import LabDashboardService
+from app.modules.screening_lab.model import LabOrder
+from app.modules.screening_lab.store import MemoryLabStore
 from app.modules.screening_lab.pdf_assist import PdfAssist, extract_pdf, parse_text
+from app.modules.screening_lab import routes_pdf
 from ledger_helpers import FixedClock
 from pdf_helpers import TEXT, pdf_bytes
 
@@ -20,8 +27,11 @@ from pdf_helpers import TEXT, pdf_bytes
 @pytest.fixture
 def setup():
     clock = FixedClock()
-    lab = LabDashboardService(clock=clock)
-    case_id = lab.register(chart_no="T-PDF0001", patient_name="테스트PDF", received_date=date(2026, 11, 5),
+    order = LabOrder(uuid4(), "T-PDF0001", "테스트PDF", date(2026, 11, 5),
+                     ("일반검진6종", "추가b형간염", "추가c형간염"), "TEST-PDF-0001")
+    lab = LabDashboardService(clock=clock, store=MemoryLabStore((order,)))
+    case_id = lab.register(intake_id=order.id, report_ref=order.report_ref,
+        chart_no="T-PDF0001", patient_name="테스트PDF", received_date=date(2026, 11, 5),
         exam_kinds=["일반검진6종", "추가b형간염", "추가c형간염"], registered_by="테스트접수")
     actor = Actor(uuid4(), "testpdf", "테스트PDF직원", frozenset({"ADMIN"}), "test-csrf")
     return clock, lab, PdfAssist(lab), actor, case_id
@@ -35,6 +45,25 @@ def test_real_pdf_text_extraction_preserves_values(setup):
     assert parsed.rows == (("AST", "52", "H"),)
     assert parsed.qualitative == {"HBsAg": "Neg", "Anti-HBs": "Pos", "Anti-HCV": "Neg"}
     assert parsed.unflagged_count == 1 and parsed.issues == ()
+
+
+def test_pdf_preview_cancelled_at_audit_closes_file_and_discards_only_new_token(setup, monkeypatch):
+    _, lab, assist, actor, case_id = setup
+    actor = replace(actor, permissions={"ledger.result": frozenset({"ADMIN"})})
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(pdf_assist=assist)),
+                              state=SimpleNamespace(actor=actor))
+    prior = assist.create(actor, case_id, pdf_bytes())
+    upload = UploadFile(BytesIO(pdf_bytes()))
+
+    def interrupt(*args, **kwargs):
+        assert upload.file.closed and len(assist._previews) == 2
+        raise CancelledError()
+
+    monkeypatch.setattr(routes_pdf, "audit", interrupt)
+    with pytest.raises(CancelledError):
+        routes_pdf.preview_pdf(request, lab, case_id, upload)
+    assert list(assist._previews) == [prior]
+    assert assist.get(prior, actor).case_id == case_id and lab.case(case_id).stage == "RESULT_PENDING"
 
 
 @pytest.mark.parametrize("data", [b"not-pdf", b"%PDF-broken", pdf_bytes(blank=True), pdf_bytes(encrypted=True)])
@@ -108,9 +137,9 @@ def test_preview_kept_on_failed_write_and_consumed_only_after_success(setup):
     assert assist.get(token, actor)
     with assist.confirmed(token, actor, True, False) as preview:
         result = preview.parsed
-        lab.enter_result(case_id, report_ref=result.identity["report_ref"], report_date=result.report_date,
+        lab.enter_result(case_id, version=preview.version, report_ref=result.identity["report_ref"], report_date=result.report_date,
             rows=list(result.rows), qualitative=result.qualitative, no_flagged=False, entered_by=actor.label)
-    assert lab.case(case_id).stage == "CHECK_PENDING" and not lab.case(case_id).critical
+    assert lab.case(case_id).stage == "REVIEW_PENDING" and not lab.case(case_id).critical
     with pytest.raises(UserError):
         assist.get(token, actor)
     new_token = assist.create(actor, case_id, pdf_bytes())
@@ -141,7 +170,7 @@ def test_pdf_http_preview_does_not_save_until_confirmation(setup):
         path = f"/lab/pdf/commit/{token}"
         assert client.post(path, data={"csrf_token": app.state.csrf_token}).status_code == 422
         assert client.post(path, data={"csrf_token": app.state.csrf_token, "acknowledged": "1"}).status_code == 200
-        assert lab.case(case_id).stage == "CHECK_PENDING"
+        assert lab.case(case_id).stage == "REVIEW_PENDING"
         assert client.post(path, data={"csrf_token": app.state.csrf_token, "acknowledged": "1"}).status_code == 404
 
 
@@ -178,3 +207,20 @@ def test_no_csrf_no_extraction_and_oversized_request_rejected(setup, monkeypatch
         path = f"/lab/pdf/preview/{case_id}"
         assert client.post(path, files={"file": ("synthetic.pdf", pdf_bytes())}).status_code == 403
         assert client.post(path, content=b"", headers={"content-length": "6000000"}).status_code == 413
+
+
+@pytest.mark.parametrize("content", [
+    TEXT.replace("REPORT_DATE: 2026-11-05", "REPORT_DATE: 2025-12-31"),
+    TEXT.replace("REPORT_DATE: 2026-11-05", "REPORT_DATE: 2026-11-06"),
+    TEXT.replace("TEST-PDF-0001", "TEST-PDF-OTHER"),
+    TEXT + "EXAM_KINDS: 일반검진6종\n",
+    TEXT + "INTAKE_ID: 00000000-0000-0000-0000-000000000123\n",
+])
+def test_pdf_order_conflicts_cannot_be_confirmed(setup, content):
+    _, lab, assist, actor, case_id = setup
+    token = assist.create(actor, case_id, pdf_bytes(content))
+    assert assist.get(token, actor).issues
+    with pytest.raises(UserError):
+        with assist.confirmed(token, actor, True, False):
+            pytest.fail("회차 대조 실패")
+    assert lab.case(case_id).stage == "RESULT_PENDING"

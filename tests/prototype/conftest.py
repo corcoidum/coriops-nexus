@@ -1,4 +1,4 @@
-"""시험은 내부 PostgreSQL만 허용하고 외부 연결은 즉시 거부한다."""
+"""시험은 내부 PostgreSQL과 명시적으로 연 시험용 루프백 리스너만 허용한다."""
 
 import os
 import socket
@@ -37,32 +37,44 @@ def allowed_database():
     return frozenset(allowed), port
 
 
+@pytest.fixture
+def loopback_listener():
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        yield listener
+
+
 @pytest.fixture(autouse=True)
-def restrict_network(monkeypatch, allowed_database):
-    """허용된 DB 주소 외의 DNS와 직접 socket을 제한한다."""
+def restrict_network(monkeypatch, allowed_database, request):
+    """단일 서버 시험에서만 해당 fixture가 선점한 임시 포트를 추가한다."""
     allowed, port = allowed_database
+    listener = request.getfixturevalue("loopback_listener") if "loopback_listener" in request.fixturenames else None
+
+    def local(address):
+        return listener is not None and listener.fileno() >= 0 and address == listener.getsockname()
+
     original_resolve = socket.getaddrinfo
     original_connect = socket.socket.connect
     original_connect_ex = socket.socket.connect_ex
 
-    def check(address):
-        # Windows asyncio·TestClient의 socketpair 대체 구현이 만드는 loopback 연결만 예외로 둔다.
-        if is_socketpair_loopback(address):
+    def check(sock, address):
+        # Windows asyncio·TestClient의 socketpair 대체 구현과 선점한 TCP 소켓만 예외로 둔다.
+        if is_socketpair_loopback(address) or (sock.type == socket.SOCK_STREAM and local(address)):
             return
         if not isinstance(address, tuple) or address[0] not in allowed or address[1] != port:
             raise PermissionError("EXTERNAL_NETWORK_DISABLED")
 
     def resolve(node, service, *args, **kwargs):
-        if node not in allowed or int(service) != port:
+        if not local((node, service)) and (node not in allowed or int(service) != port):
             raise PermissionError("EXTERNAL_NETWORK_DISABLED")
         return original_resolve(node, service, *args, **kwargs)
 
     def connect(sock, address):
-        check(address)
+        check(sock, address)
         return original_connect(sock, address)
 
     def connect_ex(sock, address):
-        check(address)
+        check(sock, address)
         return original_connect_ex(sock, address)
 
     monkeypatch.setattr(socket, "socketpair", scoped_socketpair(socket.socketpair))

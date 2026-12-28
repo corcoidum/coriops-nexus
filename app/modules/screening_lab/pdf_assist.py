@@ -1,7 +1,7 @@
 """로컬 PDF를 대조해 세션에 묶인 미리보기로 보관한다. 직원 확정 전에는 업무 자료를 바꾸지 않는다."""
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from hashlib import sha256
 import json
@@ -41,6 +41,10 @@ def parse_text(content: str) -> ParsedResult:
     config = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
     policy = load_policy()
     headers = {alias: key for key, aliases in config["headers"].items() for alias in aliases}
+    headers.update({alias: key for key, aliases in config["optional_headers"].items() for alias in aliases})
+    # 값·검사 항목은 그대로 두고 알려진 헤더의 구분자만 동일하게 해석한다.
+    header = re.compile(r"(?<!\w)((?ai:" + "|".join(map(re.escape, headers)) + r"))(?!\w)")
+    headers = {alias.casefold(): field for alias, field in headers.items()}
     names = {name.casefold(): name for name in (*policy.item_names, *policy.qualitative_names)}
     names.update({code.casefold(): name for code, name in config["insurance_codes"].items()})
     identity: dict[str, str] = {}
@@ -53,13 +57,18 @@ def parse_text(content: str) -> ParsedResult:
         match = re.fullmatch(r"([A-Za-z][A-Za-z0-9_-]*)\s*:?\s+(.+)", line)
         name = names.get(match[1].casefold()) if match else None
         # 등록 항목 끝의 판정만 아래에서 검증한다. 다른 열·머리글에 섞인 독립 H/L은 추측하지 않는다.
-        tokens = line.replace(":", " ").split()
+        tokens = line.replace(":", " ").replace("：", " ").split()
         if {"H", "L"}.intersection(tokens[:-1] if name else tokens):
             issues.append("배치를 해석할 수 없는 H/L 항목이 있습니다.")
-        key, delimiter, value = line.partition(":")
-        if delimiter and key.strip() in headers:
-            field = headers[key.strip()]
-            value = value.strip()
+        label = header.search(line)
+        if label:
+            body = line[label.end():].lstrip()
+            if (label.start() or not body.startswith((":", "：")) or not body[1:].strip()
+                    or header.search(body)):
+                issues.append("식별정보 머리글과 값의 배치를 확인해 주세요.")
+                continue
+            field = headers[label[1].casefold()]
+            value = body[1:].strip()
             if field in identity and identity[field] != value:
                 issues.append("서로 다른 식별정보가 함께 있습니다.")
             identity[field] = value
@@ -153,11 +162,20 @@ class PdfAssist:
         if identity.get("chart_no") != record.chart_no or identity.get("patient_name") != record.patient_name:
             issues.append("선택한 환자와 PDF 식별정보가 일치하지 않습니다.")
         if identity.get("received_date", "").replace(".", "-") != record.received_date.isoformat():
-            issues.append("접수일이 일치하지 않습니다.")
+            issues.append("원의뢰의 원내 접수일이 불명확하거나 일치하지 않습니다. 원본 날짜를 고치지 말고 원의뢰를 대조한 뒤 수기로 입력하세요.")
         if case.stage != "RESULT_PENDING":
             issues.append("이미 결과가 입력된 접수입니다.")
-        if record.report_ref and identity.get("report_ref") != record.report_ref:
-            issues.append("접수번호가 일치하지 않습니다.")
+        else:
+            try:
+                self.lab.validate_result(case, identity.get("report_ref", ""), parsed.report_date)
+            except UserError as error:
+                issues.append(error.message)
+        if "intake_id" in identity and identity["intake_id"] != str(case.id):
+            issues.append("원의뢰 회차가 일치하지 않습니다.")
+        if "exam_kinds" in identity and sorted(k.strip() for k in identity["exam_kinds"].split(",")) != sorted(record.exam_kinds):
+            issues.append("접수 분류가 일치하지 않습니다.")
+        if set(parsed.qualitative) - set(self.lab.required_qualitative(record.exam_kinds)):
+            issues.append("분류 외 간염 결과는 회차와 추가 의뢰를 대조한 후 수기 입력해 주세요.")
         if not set(self.lab.required_qualitative(record.exam_kinds)) <= set(parsed.qualitative):
             issues.append("접수 분류에 해당하는 간염 결과가 빠져 있습니다.")
         return tuple(dict.fromkeys(issues))
@@ -181,6 +199,17 @@ class PdfAssist:
                 now + timedelta(minutes=self.limits["preview_minutes"]), parsed, issues)
             return token
 
+    @contextmanager
+    def issuing(self, actor: Actor, case_id: UUID, data: bytes):
+        """발급 중 감사 실패·취소 시 이번 토큰만 없앤다. 기존 확정 재시도 토큰은 유지한다."""
+        token = self.create(actor, case_id, data)
+        try:
+            yield token
+        except BaseException:
+            with self._lock:
+                self._previews.pop(token, None)
+            raise
+
     def get(self, token: str, actor: Actor) -> Preview:
         with self._lock:
             preview = self._previews.get(token)
@@ -189,17 +218,18 @@ class PdfAssist:
             if preview.expires_at <= self.lab.now():
                 self._previews.pop(token)
                 raise UserError("미리보기 시간이 지났습니다. 다시 올려 주세요.", 410)
-            return preview
+            case = self.lab.case(preview.case_id)
+            issues = preview.issues or self._issues(case, preview.parsed)
+            if case.version != preview.version:
+                issues = (*issues, "미리보기 이후 접수가 바뀌었습니다. 다시 올려 주세요.")
+            return replace(preview, issues=issues)
 
     @contextmanager
     def confirmed(self, token: str, actor: Actor, confirmed: bool, no_flagged: bool):
         with self._lock:
             preview = self.get(token, actor)
-            case = self.lab.case(preview.case_id)
-            if preview.issues or self._issues(case, preview.parsed):
-                raise UserError("대조 오류를 직접 확인한 후 결과를 수기 입력해 주세요.", 422)
-            if case.version != preview.version:
-                raise UserError("미리보기 이후 접수가 바뀌었습니다. 다시 올려 주세요.", 409)
+            if preview.issues:
+                raise UserError("저장할 수 없습니다. 원의뢰와 접수일·분류·회차·번호를 다시 대조해 주세요.", 422)
             if not confirmed or (not preview.parsed.rows and not no_flagged):
                 raise UserError("원본 대조와 H/L 표시 없음 여부를 확인해 주세요.", 422)
             yield preview

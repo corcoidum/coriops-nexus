@@ -18,7 +18,7 @@
 
 현재 첫 구현은 내시경 검체 채취 → 수탁 의뢰 → 결과 수신 → 원장 확인 → F/U 등록을 관리하는 보조 업무대장이다. 진단·치료·F/U 주기는 원장이 결정한다. 조직검사 결과는 등록된 결과 코드(예: `TA#2(L)`)와 Sydney 등급만 구조화해 저장하고 판독문 원문은 저장하지 않는다(A11, 정식 앱 설계). 연락처, 주소, 주민등록번호, 보험정보는 저장하지 않는다.
 
-**합성 자료로 업무 흐름을 확인한다.** 씨젠 자동 로그인·약어 자동 해석은 하지 않는다. 조직검체·CLO·분변잠혈·혈액 접수, 담당별 Task, 원본 기반 Recall 조회를 제공한다. 혈액 PDF는 지원 배치를 로컬 추출·대조한 뒤 직원이 확정한다. 결과 설명은 EMR에서 관리한다(A12).
+**합성 자료로 업무 흐름을 확인한다.** 씨젠 자동 로그인·약어 자동 해석은 하지 않는다. 조직검체·CLO·분변잠혈·혈액 접수, 담당별 Task, 원본 기반 Recall 조회를 제공한다. 혈액 PDF와 수기는 [원의뢰 회차 대조와 위급 여부 검토](docs/lab-safety-1a.md)를 거친다. 원의뢰 공급은 합성 검증 전용이다. 결과 설명은 EMR에서 관리한다(A12).
 
 ```sh
 docker compose -f docker-compose.prototype.yml --profile dashboard up -d --build dashboard
@@ -70,7 +70,7 @@ Get-Content -Encoding UTF8 .\ontology\coriops.yaml
 docker version
 ```
 
-합성 시연은 `docker-compose.prototype.yml`, DB 저장은 `docker-compose.ledger.yml`을 사용한다. DB 장부의 Alembic 0001~0006와 upgrade/downgrade 시험을 유지한다. 전체 검증 계획은 [검증 계획](docs/verification-plan.md)을 참고한다. 암호화 백업·복원은 [독립 합성 리허설](docs/backup-rehearsal.md)로 확인한다.
+합성 시연은 `docker-compose.prototype.yml`, DB 저장은 `docker-compose.ledger.yml`을 사용한다. DB 장부의 Alembic 0001~0007과 upgrade/downgrade 시험을 유지한다. 전체 검증 계획은 [검증 계획](docs/verification-plan.md)을 참고한다. 암호화 백업·복원은 [독립 합성 리허설](docs/backup-rehearsal.md)로 확인한다.
 
 ## 테스트 DB 보호
 

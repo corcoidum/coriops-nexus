@@ -245,6 +245,12 @@ h1 {
   margin-bottom:26px;
 }
 
+@media (min-width: 1200px) {
+  .stat-grid.lab-stages {
+    grid-template-columns:repeat(6,minmax(0,1fr));
+  }
+}
+
 .stat-card {
   background:#fff;
   border:1px solid var(--line);
@@ -1007,6 +1013,21 @@ input:focus,select:focus {
   margin-bottom:18px;
 }
 
+.review-notice {
+  background:#fff6e6;
+  border-color:#e8ca94;
+  color:#744509;
+  font-size:13px;
+  line-height:1.8;
+}
+
+.review-notice a {
+  color:inherit;
+  font-weight:700;
+  text-decoration:underline;
+  margin-left:6px;
+}
+
 .bulk-bar {
   display:flex;
   align-items:center;
@@ -1270,6 +1291,11 @@ input:focus,select:focus {
 /* 혈액검체 탭 */
 .stat-grid.four {
   grid-template-columns:repeat(4,minmax(0,1fr));
+}
+
+.lab-receipt {
+  overflow-wrap:anywhere;
+  white-space:normal;
 }
 
 .stage-pill.critical_pending {

@@ -11,7 +11,7 @@ from sqlalchemy.exc import DBAPIError
 from app.kernel.access_log import AccessLogger
 from app.kernel.database import transaction
 from scripts import backup_seed, prepare_db
-from scripts.backup_check import AUDIT_TABLES
+from scripts.backup_check import PROTECTED_TABLES
 
 
 def denied(engine, statement: str) -> None:
@@ -41,12 +41,43 @@ def main() -> None:
     before = AccessLogger(admin).verify()
     if before["count"] != 1:
         raise RuntimeError("UNEXPECTED_SEED_LOG_COUNT")
+    # 0005·0006 직접 준비를 각각 롤백하고 0007에서 실제 이관한다.
+    with admin.connect() as db:
+        prepare_db.prepare(db)
+        if db.scalar(text("SELECT version_num FROM alembic_version")) != "0008_lab_holds":
+            raise RuntimeError("LEGACY_UPGRADE_FAILED")
+        db.rollback()
+    command.upgrade(Config("alembic.ini"), "0006_export_actor")
+    with admin.connect() as db:
+        prepare_db.prepare(db)
+        if db.scalar(text("SELECT version_num FROM alembic_version")) != "0008_lab_holds":
+            raise RuntimeError("LEGACY_UPGRADE_FAILED")
+        db.rollback()
+    command.upgrade(Config("alembic.ini"), "0007_lab_safety")
     prepare_db.main()
     prepare_db.main()
     with admin.begin() as db:
         if db.scalar(text("SELECT count(*) FROM ledger_exports WHERE actor_id IS NULL")) != 1:
             raise RuntimeError("LEGACY_EXPORT_CHANGED")
         db.exec_driver_sql("SET LOCAL ROLE nexus_migrator")
+        # 보충 및 위급 검토 시험의 합성 원의뢰를 앱 접수 전에 별도로 준비한다.
+        db.exec_driver_sql("""
+            INSERT INTO lab_orders (id, chart_no, patient_name, received_date, exam_kinds, report_ref, created_at, updated_at)
+            VALUES ('00000000-0000-0000-0000-000000003002', 'T-3002', '합성보충', '2026-11-05',
+                    '["일반검진6종"]', 'TEST-RECOVERY-02', now(), now()),
+                   ('00000000-0000-0000-0000-000000003101', 'T-3101', '합성혈액1', '2026-11-05',
+                    '["일반검진6종"]', 'TEST-LAB-01', now(), now()),
+                   ('00000000-0000-0000-0000-000000003102', 'T-3102', '합성혈액2', '2026-11-05',
+                    '["일반검진6종"]', 'TEST-LAB-02', now(), now()),
+                   ('00000000-0000-0000-0000-000000003103', 'T-3103', '합성혈액3', '2026-11-05',
+                    '["일반검진6종"]', 'TEST-LAB-03', now(), now()),
+                   ('00000000-0000-0000-0000-000000003104', 'T-3104', '합성혈액4', '2026-11-05',
+                    '["일반검진6종"]', 'TEST-LAB-04', now(), now()),
+                   ('00000000-0000-0000-0000-000000003105', 'T-3105', '합성혈액5', '2026-11-05',
+                    '["일반검진6종"]', 'TEST-LAB-05', now(), now()),
+                   ('00000000-0000-0000-0000-000000003106', 'T-3106', '합성혈액6', '2026-11-05',
+                    '["일반검진6종"]', 'TEST-LAB-06', now(), now())
+        """)
         # 업무 표는 UUID를 쓴다. 소유 시퀀스도 실제 덤프·복원하도록 시험 표에만 둔다.
         db.exec_driver_sql("CREATE TABLE future_table (id int GENERATED ALWAYS AS IDENTITY)")
         db.exec_driver_sql("CREATE FUNCTION future_function() RETURNS int LANGUAGE sql AS 'SELECT 1'")
@@ -87,6 +118,8 @@ def check_roles(before):
             for statement in (f"UPDATE {table} SET id=id WHERE false", f"DELETE FROM {table} WHERE false",
                               f"TRUNCATE {table}"):
                 denied(engine, statement)
+        for statement in ("UPDATE lab_orders SET id=id", "DELETE FROM lab_orders", "INSERT INTO lab_orders DEFAULT VALUES"):
+            denied(engine, statement)
     denied(backup, "UPDATE lab_cases SET id=id")
     denied(backup, "INSERT INTO access_logs DEFAULT VALUES")
     denied(app, "SET ROLE nexus_backup")
@@ -128,7 +161,7 @@ def restore_admin():
 def probe_triggers() -> None:
     """복원본 전용. 소유 역할로 실제 행을 겨냥하고 성공·실패 모두 명시적으로 롤백한다."""
     admin = restore_admin()
-    for table in AUDIT_TABLES:
+    for table in PROTECTED_TABLES:
         with admin.connect() as db:
             try:
                 db.exec_driver_sql("SET LOCAL ROLE nexus_migrator")
@@ -164,7 +197,7 @@ def restore_roles() -> None:
                 or db.exec_driver_sql("SELECT count(*) FROM pg_database WHERE datname NOT IN "
                                       "(current_database(),'postgres','template0','template1')").scalar_one()
                 or tables != set(prepare_db.TABLES.split(", ")) | {"future_table"}
-                or db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() != "0006_export_actor"):
+                or db.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() != "0008_lab_holds"):
             raise SystemExit("UNEXPECTED_RESTORE_SCHEMA")
         # 스키마 이관을 실행하지 않고 소유자와 권한만 적용한다.
         prepare_db._configure_owners(db, "coriops_restore_test", tables)
