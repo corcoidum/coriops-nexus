@@ -168,7 +168,7 @@
 | Unit | Rule, 파서(결과 표기·엑셀), 상태 전이, 진료일 계산 | ✅ 결과 표기·진료일·상태 / 🔴 Rule·Task(Stage B) |
 | Integration | PostgreSQL, Alembic up/down/up, 화면·권한·CSRF, 엑셀 가져오기 | ✅ |
 | Scenario | 가상 환자: 접수 → 인계 → 결과 → 원장 지시 → 재검 도래 | ✅ 브라우저 확인 / 🟡 자동 시나리오 시험은 Stage B에서 고정 시계 E2E로 |
-| CI | PR마다 pyflakes·생성 문서·Compose 구성·pytest(PostgreSQL 16), 루프백 장부(`scripts/ledger_smoke.py`), 격리 HTTPS·HSTS와 PC 허용·거부(`scripts/https_smoke.py`), 합성 백업·복원, [복원본 봉인·대조](docs/restore-isolation-4a.md), Windows PDF 추출 | ✅ 합성 TECH 검증 / 원내 HTTPS 배포 미구현 |
+| CI | PR마다 pyflakes·생성 문서·Compose 구성·pytest(PostgreSQL 16), 루프백 장부(`scripts/ledger_smoke.py`), 격리 HTTPS·HSTS와 PC 허용·거부(`scripts/https_smoke.py`), 합성 백업·복원, [복원본 봉인·대조](docs/restore-isolation-4a.md), [이관 중지·재접속 통제](docs/migration-cutover-4b.md), Windows PDF 추출 | ✅ 합성 TECH 검증 / 원내 HTTPS 배포 미구현 |
 
 ## 8. 오래 남을 질문 — 지금 답할 수 있는가
 

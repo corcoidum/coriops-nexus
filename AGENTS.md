@@ -50,6 +50,7 @@ GitHub Actions(`.github/workflows/ci.yml`)가 PR마다 위 검사와 다음 합�
 - `python scripts/https_smoke.py`는 호스트 포트를 게시하지 않는 `docker-compose.https-test.yml`에서 Caddy 내부 TLS·HSTS, 허용·거부 PC와 실제 IP 기록을 확인한다. [격리 리허설](docs/https-rehearsal.md)은 TECH 검증에 한정한다. 원내 HTTPS 배포는 미구현이며 현장 OPS 확인이 필요하다.
 - `python scripts/verify_backup.py`는 합성 DB 암호화 백업·복원을 확인한다. 별도 Windows 작업에서는 PDF 추출과 출력 승인 폴더·junction 거부 시험을 실행한다.
 - `python scripts/restore_rehearsal.py`는 별도 작업에서 main·#35·#36의 실제 서버로 [복원본 봉인과 외부 근거 대조](docs/restore-isolation-4a.md)를 확인한다. 합성 환경 전용이며 결과는 항상 `HOLD_EXCEL`이다.
+- `python scripts/cutover_rehearsal.py`는 별도 작업에서 #29~#35와 현재 서버로 [이관 전 앱 중지·재접속 통제와 새 앱 기동](docs/migration-cutover-4b.md)을 확인한다. 합성 환경 전용이며 운영 준비 절차에는 연결하지 않았다.
 
 빨간 CI는 병합하지 않는다. 시험을 건너뛰거나 지워서 통과시키지 않는다.
 

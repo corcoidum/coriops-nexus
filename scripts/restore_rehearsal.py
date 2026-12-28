@@ -133,6 +133,8 @@ def existing():
 
 
 class Rehearsal:
+    SAFE = ("RESTORE_PROBE_FAILED ", "RESTORE_VARIANT ", "RESTORE_STOPPED ")
+
     def __init__(self, project, config, passwords):
         self.project, self.passwords = project, passwords
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("CORIOPS_", "PG", "COMPOSE_"))}
@@ -143,7 +145,7 @@ class Rehearsal:
         if check and done.returncode:
             # 합성 자료라도 예외 원문은 옮기지 않는다. 시험 클라이언트와 도구가 정한 고정 표시만 보여 준다.
             safe = [line for line in done.stderr.splitlines()
-                    if line.startswith(("RESTORE_PROBE_FAILED ", "RESTORE_VARIANT ", "RESTORE_STOPPED "))]
+                    if line.startswith(self.SAFE)]
             step = next((arg for arg in args if arg.startswith(("db-", "app-", "asreader-", "admin-", "reader-", "prepare-", "archive-"))), args[0])
             raise RuntimeError("RESTORE_REHEARSAL_STEP_FAILED: " + " ".join([step, args[-1][:40], *safe]))
         return done
