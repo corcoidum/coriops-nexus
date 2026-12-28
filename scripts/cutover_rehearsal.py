@@ -34,7 +34,7 @@ APPS = {f"app-{version}-chain-{n}": (version, "chain", n) for n, (version, _) in
 APPS |= {f"idle-{version}-chain-{n}": (version, "chain", n) for n, (version, _) in enumerate(cases.STAGES[:-1])}
 APPS |= {"reuse-pr31-chain-3": ("pr31", "chain", 3), "app-pr35-stall-0": ("pr35", "stall", 0),
          "app-pr35-stall-1": ("pr35", "stall", 1), "app-now-stall-2": ("now", "stall", 2),
-         "app-now-stall-1": ("now", "stall", 1), "app-now-fresh-1": ("now", "fresh", 1)}
+         "app-now-stall-1": ("now", "stall", 1), "app-now-fresh-1": ("now", "fresh", 1), "app-now-fresh-2": ("now", "fresh", 2)}
 KEYS = 5
 NO_LOGIN, BAD_PASSWORD = 'role "nexus_app" is not permitted to log in', 'password authentication failed for user "nexus_app"'
 TOOL = ("python", "-m", "scripts.migration_cutover")
@@ -268,13 +268,24 @@ def check_fresh(r):
     r.start_refused(name, "app-now-fresh-1", BAD_PASSWORD)
     r.stopped(name, "APP_PASSWORD_REUSED", "open", "--version", ready["to"], value=ready, key=0)
     r.done(name, "open", "--version", ready["to"], value=ready, key=1)
-    opened = r.state(name)
     r.started("app-now-fresh-1", "now")
     context = r.probe("admin-fresh", "seed", dict(stage=0, host="app-now-fresh-1"))
     r.probe("reader-fresh", "compare", dict(stage=0, resumed=False, fresh=True))
     r.probe("admin-fresh", "excel_blocked", dict(context, host="app-now-fresh-1"))
     print("새 DB→0011: 닫힌 채 생성, 지정한 앱만 기동, 접수·결과·보류·종결 대조", flush=True)
-    return opened
+    # 연 뒤에 앱을 다시 막아야 할 때. 버전은 그대로 두고 닫은 뒤 다음 암호로만 연다.
+    same = ("--from", ready["to"], "--to", ready["to"])
+    r.stopped(name, "APP_CONNECTED", "close", *same, "--wait", "1")
+    r.compose("stop", "-t", "5", "app-now-fresh-1")
+    before = r.state(name)
+    closed = r.done(name, "close", *same)
+    r.start_refused(name, "app-now-fresh-1", NO_LOGIN)
+    r.done(name, "open", "--version", ready["to"], value=closed, key=2)
+    assert r.state(name) == before, "RECLOSE_CHANGED"
+    r.start_refused(name, "app-now-fresh-1", BAD_PASSWORD)
+    r.started("app-now-fresh-2", "now")
+    r.probe("reader-fresh", "compare", dict(stage=0, resumed=False, fresh=True))
+    print("같은 0011에서 다시 닫고 새 암호로 재기동", flush=True)
 
 
 def check_stall(r):

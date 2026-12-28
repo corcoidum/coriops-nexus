@@ -38,10 +38,10 @@ def single(clean):
 
 def test_steps_follow_the_existing_migration_chain():
     script = ScriptDirectory.from_config(auth.alembic_config())
-    for start, target in cutover.STEPS - {(cutover.EMPTY, HEAD), (cutover.SAME, cutover.SAME)}:
+    for start, target in cutover.STEPS - {(cutover.EMPTY, HEAD), (cutover.SAME, cutover.SAME), (HEAD, HEAD)}:
         assert script.get_revision(target).down_revision == start
     versions = [version for _, version in cases.STAGES]
-    assert set(zip(versions, versions[1:])) == cutover.STEPS - {(cutover.EMPTY, HEAD)}
+    assert set(zip(versions, versions[1:])) == cutover.STEPS - {(cutover.EMPTY, HEAD), (HEAD, HEAD)}
 
 
 def test_grants_at_head_are_the_same_table_as_before():

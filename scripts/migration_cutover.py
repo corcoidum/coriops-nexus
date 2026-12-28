@@ -32,7 +32,8 @@ from scripts.prepare_db import (
 DATABASE = "rehearsal"
 EMPTY = "EMPTY"  # 표와 앱 계정이 아직 없는 새 DB
 SAME = "0010_corrections"  # DB 버전은 같고 앱만 다른 세대가 있다(#31~#35)
-STEPS = {("0008_lab_holds", "0009_form_events"), ("0009_form_events", SAME), (SAME, SAME), (SAME, HEAD), (EMPTY, HEAD)}
+STEPS = {("0008_lab_holds", "0009_form_events"), ("0009_form_events", SAME), (SAME, SAME), (SAME, HEAD), (EMPTY, HEAD),
+         (HEAD, HEAD)}  # 마지막은 새 앱 기동에 실패했을 때 다시 닫는 경로다.
 PREPARE_LOCK = 7340012  # prepare_db와 같은 번호. 앱의 규칙 실행(kernel/tasks.py)도 이 번호를 쓴다.
 LOCK_WAIT, STEP_LIMIT, MAX_WAIT = "3s", "60s", 60
 SQLSTATES = {"55P03": "LOCK_WAIT_EXCEEDED", "57014": "TIME_LIMIT_EXCEEDED"}
