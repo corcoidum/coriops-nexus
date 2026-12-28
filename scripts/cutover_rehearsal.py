@@ -19,6 +19,7 @@ from uuid import uuid4
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts import cutover_cases as cases  # noqa: E402  외부 패키지가 없는 사전 원장
+from scripts.cutover_guard import OLD, NEW, check_guard  # noqa: E402
 from scripts.restore_rehearsal import Rehearsal, existing, subnets, together  # noqa: E402
 
 
@@ -29,12 +30,13 @@ VERSIONS = {"main": "800ba1661bf7e5ca43aa470a2a1649673cf1b789",  # 0005. 관리 
             "pr35": "e5b93726519b5537af68cb2392d9133b3a16318c",  # 0010_corrections
             "now": None}
 # chain: 세대를 차례로 이관, stall: 중단·경합, fresh: 새 DB, native: 각 세대의 기존 준비가 만든 비교 기준
-CLUSTERS = ("chain", "stall", "fresh", "native")
+CLUSTERS = ("chain", "stall", "fresh", "native", "guard")
 APPS = {f"app-{version}-chain-{n}": (version, "chain", n) for n, (version, _) in enumerate(cases.STAGES)}
 APPS |= {f"idle-{version}-chain-{n}": (version, "chain", n) for n, (version, _) in enumerate(cases.STAGES[:-1])}
 APPS |= {"reuse-pr31-chain-3": ("pr31", "chain", 3), "app-pr35-stall-0": ("pr35", "stall", 0),
          "app-pr35-stall-1": ("pr35", "stall", 1), "app-now-stall-2": ("now", "stall", 2),
          "app-now-stall-1": ("now", "stall", 1), "app-now-fresh-1": ("now", "fresh", 1), "app-now-fresh-2": ("now", "fresh", 2)}
+APPS |= {OLD: ("pr31", "guard", 0), NEW: ("pr35", "guard", 1)}
 KEYS = 5
 NO_LOGIN, BAD_PASSWORD = 'role "nexus_app" is not permitted to log in', 'password authentication failed for user "nexus_app"'
 TOOL = ("python", "-m", "scripts.migration_cutover")
@@ -75,6 +77,10 @@ def stack(project, passwords, exports, nets):
                 services[app] = dict(server, image=f"{project}-{version}", command=["python", "-m", "app.ledger_server"],
                                      environment=dict(base, PGUSER="nexus_app", PGPASSWORD=secret["app"][number],
                                                       CORIOPS_EXPORT_DIR="/exports"))
+                if app == NEW:
+                    # 사전 검사 전에는 새 앱에 전달할 설정이 없다. 통과 뒤 고정한 ID만 사용한다.
+                    services[app].update(image="${GUARD_IMAGE:-unselected}", pull_policy="never")
+                    services[app]["environment"]["PGPASSWORD"] = "${GUARD_PASSWORD:-}"
         # main은 0008 이후 DB에서 새로 뜨지 못한다. 이미 떠 있던 상태만 기동 검사를 건너뛰어 만든다.
         services["idle-main-" + name] = dict(
             server, image=f"{project}-main", environment=dict(base, **admin),
@@ -88,6 +94,8 @@ def build(project):
     def one(item):
         version, sha = item
         cmd = ["docker", "build", "-q", "-f", "Dockerfile.prototype", "-t", f"{project}-{version}"]
+        if version in ("pr31", "pr35"):
+            cmd.extend(["--label", f"org.opencontainers.image.revision={sha}"])
         source = None if sha is None else subprocess.run(["git", "archive", sha], cwd=ROOT, check=True, stdout=subprocess.PIPE).stdout
         subprocess.run([*cmd, "." if sha is None else "-"], cwd=ROOT, input=source, check=True, stdout=subprocess.DEVNULL)
         return version, subprocess.check_output(["docker", "image", "inspect", "-f", "{{.Id}}", f"{project}-{version}"], text=True).strip()
@@ -500,13 +508,14 @@ def main():
     print("준비:", round(monotonic() - started), "s", flush=True)
     try:
         r = Cutover(project, config, passwords, build(project), exports)
-        wanted = sys.argv[1:] or ["chain", "stall", "fresh"]  # 고칠 때는 한 흐름만 골라 돌릴 수 있다. CI는 전부 돌린다.
-        r.up(*(kind + name for name in CLUSTERS for kind in ("db-", "admin-", "reader-")))
+        wanted = sys.argv[1:] or ["chain", "stall", "fresh", "guard"]
+        active = [*wanted, *(["native"] if "chain" in wanted else [])]
+        r.up(*(kind + name for name in active for kind in ("db-", "admin-", "reader-")))
         # 서로 다른 클러스터만 쓰므로 함께 돌린다.
-        with ThreadPoolExecutor(4) as pool:
-            native = pool.submit(check_native, r)
-            checks = dict(chain=(check_chain, r, native), stall=(check_stall, r), fresh=(check_fresh, r))
-            tracks = [native, *(pool.submit(*checks[name]) for name in wanted)]
+        with ThreadPoolExecutor(5) as pool:
+            native = pool.submit(check_native, r) if "chain" in wanted else None
+            checks = dict(chain=(check_chain, r, native), stall=(check_stall, r), fresh=(check_fresh, r), guard=(check_guard, r))
+            tracks = ([native] if native else []) + [pool.submit(*checks[name]) for name in wanted]
             failed = [str(error)[:300] for track in tracks if (error := track.exception())]
         if failed:  # 한 흐름의 실패가 다른 흐름의 실패를 가리지 않게 모두 보인다.
             raise RuntimeError("CUTOVER_REHEARSAL_FAILED\n" + "\n".join(failed)) from next(
@@ -514,7 +523,7 @@ def main():
         assert sha256((ROOT / "scripts/cutover_cases.py").read_bytes()).hexdigest() == ledger, "LEDGER_CHANGED"
     finally:
         cmd = ["docker", "compose", "--env-file", os.devnull, "-p", project, "-f", str(config)]
-        subprocess.run([*cmd, "down", "--timeout", "2"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run([*cmd, "down", "--timeout", "-1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["docker", "image", "rm", *(f"{project}-{v}" for v in VERSIONS)],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         # 삭제 직전 실제 절대 경로가 이번 리허설 디렉터리인지 다시 확인한다.

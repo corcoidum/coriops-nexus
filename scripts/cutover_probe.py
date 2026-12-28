@@ -290,6 +290,46 @@ def one_write(context):
         return dict(status=submit(browser, context, context["name"]).status_code)
 
 
+def guard_login(context):
+    auth.make_staff(AuthService(engine()), OFFICER, ["ADMIN"])
+    with client(context["host"]) as browser:
+        sign_in(browser, OFFICER)
+        return dict(session=browser.headers["Cookie"].split("=", 1)[1])
+
+
+def guard_save(context):
+    with browser_for(context, context["host"]) as browser:
+        data = intake.intake(browser, "BIOPSY", "T-4BG1", day=DAY)
+        saved(intake.send(browser, intake.REGISTER, data))
+    return {}
+
+
+def guard_compare(context):
+    """별도 읽기 연결에서 전체 건수와 접수·요청·감사 대상·담당자를 함께 대조한다."""
+    with engine().connect() as db:
+        db.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        assert db.exec_driver_sql("SELECT current_user").scalar_one() == "nexus_backup"
+        counts = db.exec_driver_sql("""
+            SELECT (SELECT count(*) FROM exams), (SELECT count(*) FROM form_events WHERE phase='DONE'),
+                   (SELECT count(*) FROM access_logs WHERE action='CREATE'),
+                   (SELECT count(*) FROM patients), (SELECT count(*) FROM lab_cases),
+                   (SELECT count(*) FROM ledger_exports)""").one()
+        n = int(context["saved"])
+        assert tuple(counts) == (n, n, n, n, 0, 0)
+        found = db.exec_driver_sql("""
+            SELECT p.chart_no, e.exam_date::text, e.kind, e.procedure_type,
+                   sp.specimen_count, s.username, a.action, a.target_type, a.outcome
+            FROM exams e JOIN patients p ON p.id=e.patient_id
+            JOIN specimens sp ON sp.exam_id=e.id
+            JOIN form_events f ON f.result_id=e.id AND f.phase='DONE' AND f.operation=e.kind
+            JOIN staff s ON s.id=f.actor_id
+            JOIN access_logs a ON a.actor_id=s.id AND a.subject_ref=p.chart_no AND a.action='CREATE'
+            WHERE e.source='MANUAL'""").all()
+        assert [tuple(row) for row in found] == [cases.GUARD_ENTRY] * n
+    assert AccessLogger(engine()).verify()["ok"]
+    return dict(saved=n, audited=n)
+
+
 def main_write(context):
     """관리 계정으로 뜬 main의 접수. 표 이름이 같아 DB가 막지 않으면 저장된다."""
     with browser_for(context, context["host"]) as browser:
@@ -367,7 +407,8 @@ def closed_reader(_):
 
 MODES = {f.__name__: f for f in (
     state, audit_prefix, seed, late_writes, compare, resume, excel_blocked, refused_login, install_gate, gate,
-    remove_gate, slow_commit, one_write, main_write, sneaked, damage, prepared, closed_reader)}
+    remove_gate, slow_commit, one_write, main_write, sneaked, damage, prepared, closed_reader,
+    guard_login, guard_save, guard_compare)}
 
 
 def main(mode):

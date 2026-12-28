@@ -6,6 +6,11 @@ STAGES = (("pr29", "0008_lab_holds"), ("pr30", "0009_form_events"), ("pr31", "00
           ("pr35", "0010_corrections"), ("now", "0011_lab_hold_guard"))
 LAST = len(STAGES) - 1
 
+# 같은 0010을 쓰는 두 서버. 빌드 입력을 바꿔도 기대 커밋과 정상 접수는 따라 바뀌지 않는다.
+OLD_COMMIT = "99638c6c9631062d8a38317752e068c58a995859"
+NEW_COMMIT = "e5b93726519b5537af68cb2392d9133b3a16318c"
+GUARD_ENTRY = ("T-4BG1", "2026-11-05", "BIOPSY", "stomach", 2, "cutoveradmin", "CREATE", "ledger_entry", "OK")
+
 
 # #35부터는 이전 출력에 준비 근거가 없으면 같은 장부의 새 출력을 보류한다. #30·#31이 만든 출력 두 건에는 그 근거가 없다.
 # 이관이 이 차단을 풀거나 근거를 만들어 내면 안 된다.
